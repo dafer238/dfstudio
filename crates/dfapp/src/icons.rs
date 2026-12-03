@@ -5,7 +5,7 @@ use eframe::egui::{self, ImageSource, Vec2};
 
 /// Names of all icons.
 #[cfg(test)]
-pub const NAMES: [&str; 41] = [
+pub const NAMES: [&str; 46] = [
     "turbine",
     "compressor",
     "pump",
@@ -47,6 +47,11 @@ pub const NAMES: [&str; 41] = [
     "tab_analysis",
     "tab_plots",
     "tab_cycle",
+    "copy",
+    "image",
+    "chart",
+    "report",
+    "table",
 ];
 
 /// Icon by name; unknown names give the text icon.
@@ -80,6 +85,11 @@ pub fn source(name: &str) -> ImageSource<'static> {
         "book" => egui::include_image!("../assets/icons/book.svg"),
         "bug" => egui::include_image!("../assets/icons/bug.svg"),
         "download" => egui::include_image!("../assets/icons/download.svg"),
+        "copy" => egui::include_image!("../assets/icons/copy.svg"),
+        "image" => egui::include_image!("../assets/icons/image.svg"),
+        "chart" => egui::include_image!("../assets/icons/chart.svg"),
+        "report" => egui::include_image!("../assets/icons/report.svg"),
+        "table" => egui::include_image!("../assets/icons/table.svg"),
         "sun" => egui::include_image!("../assets/icons/sun.svg"),
         "moon" => egui::include_image!("../assets/icons/moon.svg"),
         "monitor" => egui::include_image!("../assets/icons/monitor.svg"),
@@ -99,6 +109,16 @@ pub fn source(name: &str) -> ImageSource<'static> {
 /// Icon image of `size` points in the current text colour.
 pub fn image(ui: &egui::Ui, name: &str, size: f32) -> egui::Image<'static> {
     egui::Image::new(source(name)).tint(ui.visuals().text_color()).fit_to_exact_size(Vec2::splat(size))
+}
+
+/// Button with an icon and a text.
+pub fn button(ui: &mut egui::Ui, icon: &str, text: &str) -> egui::Response {
+    ui.add(egui::Button::image_and_text(image(ui, icon, 14.0), text))
+}
+
+/// Small icon-only button (with a hover text).
+pub fn small(ui: &mut egui::Ui, icon: &str, hint: &str) -> egui::Response {
+    ui.add(egui::Button::image(image(ui, icon, 13.0)).small()).on_hover_text(hint)
 }
 
 /// Menu entry with an icon and, right-aligned, its keyboard shortcut.

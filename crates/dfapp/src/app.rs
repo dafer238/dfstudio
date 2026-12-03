@@ -175,6 +175,9 @@ pub struct Settings {
     /// View > Numbers: decimal places of the values in result tables.
     #[serde(default = "default_decimals")]
     pub decimals: u8,
+    /// Figure export settings (format, resolution, ...), kept between exports.
+    #[serde(default)]
+    pub export: crate::export_ui::ExportOpts,
 }
 
 fn default_decimals() -> u8 {
@@ -250,6 +253,7 @@ impl Default for Settings {
             var_names_both: false,
             unit_style: Default::default(),
             decimals: default_decimals(),
+            export: Default::default(),
         }
     }
 }
@@ -279,6 +283,8 @@ pub struct DfApp {
     show_files: bool,
     /// File > Export simplified script: the exported text while its window is open.
     export: Option<dfcore::ees_export::Export>,
+    /// Figure export window.
+    fig_export: Option<crate::export_ui::ExportWindow>,
     /// Variable under study (canonical name): highlighted in the editor and
     /// analysed in the Dependencies view.
     focus: Option<String>,
@@ -362,6 +368,7 @@ impl DfApp {
             meta: Meta::default(),
             show_files: false,
             export: None,
+            fig_export: None,
             focus: None,
             eq_view: EqView::Editor,
             sol_view: SolView::Variables,
@@ -756,6 +763,202 @@ impl DfApp {
             }
             Err(e) => self.status = format!("Cannot save: {e}"),
         }
+    }
+
+    // ------------------------------------------------------------ figures
+
+    /// The figure the Export menu acts on: the selected plot (Plots tab) or
+    /// the cycle diagram (Define cycle tab).
+    fn current_figure(&self) -> Option<crate::export_ui::Target> {
+        use crate::export_ui::Target;
+        match self.tab {
+            Tab::Plots => self.s.plots.plots.get(self.s.plots.sel).filter(|p| p.kind != crate::plots::PlotKind::Surface).map(|_| Target::Plot(self.s.plots.sel)),
+            Tab::Cycle if !self.s.cycle.comps.is_empty() => Some(Target::Cycle),
+            _ => None,
+        }
+    }
+
+    fn figure_name(&self, t: &crate::export_ui::Target) -> String {
+        use crate::export_ui::Target;
+        match t {
+            Target::Plot(i) => self.s.plots.plots.get(*i).map(|p| p.name.clone()).unwrap_or_default(),
+            Target::Cycle => {
+                if self.s.cycle.title.is_empty() {
+                    "Cycle diagram".into()
+                } else {
+                    self.s.cycle.title.clone()
+                }
+            }
+            Target::Chart(id, key) => format!("{} {key}", self.s.cycle.comps.iter().find(|c| c.id == *id).map(|c| c.label.as_str()).unwrap_or("component")),
+        }
+    }
+
+    /// Build a figure with the current style and export settings.
+    fn build_figure(&mut self, t: &crate::export_ui::Target) -> Option<crate::figure::Figure> {
+        use crate::export_ui::Target;
+        use crate::figplot::{mm_to_pt, render};
+        let a = self.analysis.clone()?;
+        match t {
+            Target::Plot(i) => {
+                let def = self.s.plots.plots.get(*i)?.clone();
+                let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
+                let st = &self.s.plots.style;
+                let spec = self.plots.spec(&def, &inp, st, self.s.export.zoomed)?;
+                Some(render(&spec, st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
+            }
+            Target::Cycle => {
+                let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
+                crate::cycle::diagram_figure(&self.s.cycle, &inp, self.s.export.diagram_scale)
+            }
+            Target::Chart(id, key) => {
+                let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
+                let r = self.cycle.report(&self.s.cycle, &inp, *id);
+                let ch = r.charts.iter().find(|c| crate::components::chart_key(c) == *key && c.missing.is_empty())?;
+                let st = &self.s.plots.style;
+                Some(render(&crate::components::chart_spec(ch, st), st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
+            }
+        }
+    }
+
+    fn figure_request(&mut self, t: crate::export_ui::Target, req: crate::export_ui::Request, ctx: &egui::Context) {
+        let name = self.figure_name(&t);
+        match req {
+            crate::export_ui::Request::Dialog => self.fig_export = Some(crate::export_ui::ExportWindow::new(t, name)),
+            crate::export_ui::Request::Copy => self.copy_figure(t, true, ctx),
+        }
+    }
+
+    fn copy_figure(&mut self, t: crate::export_ui::Target, vector: bool, ctx: &egui::Context) {
+        self.status = match self.build_figure(&t) {
+            Some(f) => crate::clipboard::copy(ctx, &f, self.s.export.dpi, vector).map(|s| s.to_string()).unwrap_or_else(|e| format!("Could not copy: {e}")),
+            None => "Nothing to copy yet: solve the model first".into(),
+        };
+    }
+
+    fn figure_window(&mut self, ctx: &egui::Context) {
+        use crate::export_ui::{Action, PlotFlags, Target};
+        let Some(mut w) = self.fig_export.take() else { return };
+        let fig = self.build_figure(&w.target);
+        let mut flags = match w.target {
+            Target::Plot(i) => self.s.plots.plots.get(i).map(|p| PlotFlags { grid: p.grid, legend: p.legend }),
+            _ => None,
+        };
+        let before = (self.s.plots.style.clone(), self.s.export.clone());
+        let action = crate::export_ui::show(ctx, &mut w, fig.as_ref(), &mut self.s.export, &mut self.s.plots.style, flags.as_mut());
+        if let (Target::Plot(i), Some(f)) = (&w.target, flags) {
+            if let Some(p) = self.s.plots.plots.get_mut(*i) {
+                p.grid = f.grid;
+                p.legend = f.legend;
+            }
+        }
+        match action {
+            Action::Preset(p) => {
+                let mut st = crate::plotstyle::PlotStyle::preset(p);
+                st.dark = self.s.plots.style.dark;
+                self.s.plots.apply_style(st, true);
+            }
+            Action::Restyle => {
+                let st = self.s.plots.style.clone();
+                self.s.plots.apply_style(st, false);
+            }
+            Action::None => {}
+        }
+        if before != (self.s.plots.style.clone(), self.s.export.clone()) || action != Action::None {
+            ctx.request_repaint();
+        }
+        if w.open {
+            self.fig_export = Some(w);
+        }
+    }
+
+    /// View > Plot style.
+    fn plot_style_menu(&mut self, ui: &mut egui::Ui) {
+        use crate::plotstyle::{PlotStyle, Preset};
+        ui.label(egui::RichText::new("Colours, lines, markers and fonts of every plot, on screen and exported").small().weak());
+        for p in Preset::ALL {
+            if ui.radio(self.s.plots.style.preset == p, p.label()).on_hover_text(p.hint()).clicked() {
+                let mut st = PlotStyle::preset(p);
+                st.dark = self.s.plots.style.dark;
+                self.s.plots.apply_style(st, true);
+            }
+        }
+        ui.separator();
+        ui.checkbox(&mut self.s.plots.style.dark, "Dark plot background");
+        if ui.button("Customize…").on_hover_text("All the style settings, with a preview of the exported figure").clicked() {
+            let t = self.current_figure().or_else(|| (!self.s.plots.plots.is_empty()).then_some(crate::export_ui::Target::Plot(self.s.plots.sel)));
+            if let Some(t) = t {
+                let name = self.figure_name(&t);
+                self.fig_export = Some(crate::export_ui::ExportWindow::new(t, name));
+            } else {
+                self.status = "Add a plot first (Plots tab)".into();
+            }
+        }
+    }
+
+    /// Export menu.
+    fn export_menu(&mut self, ui: &mut egui::Ui) {
+        use crate::figure::Format;
+        let cur = self.current_figure();
+        let what = match &cur {
+            Some(t) => self.figure_name(t),
+            None => String::new(),
+        };
+        ui.label(egui::RichText::new(if cur.is_some() { format!("Figure: {what}") } else { "Open a plot or the cycle diagram to export it".into() }).small().weak());
+        ui.add_enabled_ui(cur.is_some(), |ui| {
+            if crate::icons::menu_item(ui, "download", "Export figure…", "").on_hover_text("Format, size and style with a preview").clicked() {
+                if let Some(t) = cur.clone() {
+                    self.fig_export = Some(crate::export_ui::ExportWindow::new(t, what.clone()));
+                }
+            }
+            ui.menu_button("Save figure as", |ui| {
+                for f in Format::ALL {
+                    if ui.button(f.label()).clicked() {
+                        if let Some(t) = cur.clone() {
+                            match self.build_figure(&t) {
+                                Some(fig) => {
+                                    if let Some(m) = crate::export_ui::save(&fig, &what, f, &mut self.s.export) {
+                                        self.status = m;
+                                    }
+                                }
+                                None => self.status = "Nothing to export yet: solve the model first".into(),
+                            }
+                        }
+                    }
+                }
+            });
+            if crate::icons::menu_item(ui, "copy", "Copy figure", "").on_hover_text(crate::export_ui::COPY_HINT).clicked() {
+                if let Some(t) = cur.clone() {
+                    self.copy_figure(t, true, &ui.ctx().clone());
+                }
+            }
+            if crate::clipboard::VECTOR && crate::icons::menu_item(ui, "image", "Copy figure as image", "").clicked() {
+                if let Some(t) = cur.clone() {
+                    self.copy_figure(t, false, &ui.ctx().clone());
+                }
+            }
+        });
+        ui.separator();
+        let plot = if self.tab == Tab::Plots { self.s.plots.plots.get(self.s.plots.sel).cloned() } else { None };
+        ui.add_enabled_ui(plot.is_some(), |ui| {
+            ui.menu_button("Python script (matplotlib)", |ui| {
+                let Some(def) = plot.clone() else { return };
+                let Some(a) = self.analysis.clone() else { return };
+                let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
+                if ui.button("Save…").on_hover_text("Self-contained matplotlib script with the data embedded").clicked() {
+                    let code = self.plots.python(&def, &inp, &self.s.plots.style);
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Python", &["py"]).set_file_name(format!("{}.py", crate::export_ui::stem(&def.name))).save_file() {
+                        self.status = match std::fs::write(&p, code) {
+                            Ok(()) => format!("Saved {}", p.display()),
+                            Err(e) => format!("Could not save: {e}"),
+                        };
+                    }
+                }
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(self.plots.python(&def, &inp, &self.s.plots.style));
+                    self.status = "Python script copied to the clipboard".into();
+                }
+            });
+        });
     }
 
     /// File > Export simplified script: the text, with Copy and Save.
@@ -2035,6 +2238,8 @@ impl eframe::App for DfApp {
                          Copied tables and exports keep full precision.",
                     );
                     ui.separator();
+                    ui.menu_button("Plot style", |ui| self.plot_style_menu(ui));
+                    ui.separator();
                     ui.label("Theme");
                     let cur = ui.ctx().options(|o| o.theme_preference);
                     ui.horizontal(|ui| {
@@ -2047,6 +2252,7 @@ impl eframe::App for DfApp {
                         }
                     });
                 });
+                ui.menu_button("Export", |ui| self.export_menu(ui));
                 ui.menu_button("Help", |ui| {
                     if crate::icons::menu_item(ui, "book", "Language reference", "").clicked() {
                         self.show_help = true;
@@ -2272,6 +2478,13 @@ impl eframe::App for DfApp {
         if self.export.is_some() {
             self.export_window(&ctx);
         }
+        if let Some(req) = self.plots.request.take() {
+            self.figure_request(crate::export_ui::Target::Plot(self.s.plots.sel), req, &ctx);
+        }
+        if let Some((t, req)) = self.cycle.fig_request.take() {
+            self.figure_request(t, req, &ctx);
+        }
+        self.figure_window(&ctx);
         // drag and drop a project or script onto the window
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) {
             self.load_path(p);

@@ -1232,6 +1232,8 @@ pub struct CycleUi {
     side_tab: SideTab,
     /// State table, cached on the solution and the diagram streams.
     table_cache: Option<(u64, std::sync::Arc<StateTable>)>,
+    /// Export or copy of the diagram or of a component chart (taken by the app).
+    pub fig_request: Option<(crate::export_ui::Target, crate::export_ui::Request)>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -1423,6 +1425,9 @@ impl CycleUi {
                     if crate::components::show_report(ui, &r, None, &mut d.path_diagram, ("popup", id)) {
                         self.cache = None;
                     }
+                    if let Some((key, req)) = crate::components::take_chart_request(ui) {
+                        self.fig_request = Some((crate::export_ui::Target::Chart(id, key), req));
+                    }
                 });
             });
             if !open || d.comp(id).is_none() {
@@ -1536,6 +1541,9 @@ impl CycleUi {
                     crate::components::params_ui(ui, d, id, inp);
                 } else if crate::components::show_report(ui, &r, if cur == 0 { None } else { Some(cur - 1) }, &mut d.path_diagram, ("tab", id)) {
                     self.cache = None;
+                }
+                if let Some((key, req)) = crate::components::take_chart_request(ui) {
+                    self.fig_request = Some((crate::export_ui::Target::Chart(id, key), req));
                 }
             };
             // a chart on its own fills the panel; tables scroll
@@ -2028,6 +2036,14 @@ impl CycleUi {
             }
             if ui.button("Fit view").clicked() {
                 self.fit(d);
+            }
+        });
+        ui.horizontal(|ui| {
+            if crate::icons::button(ui, "download", "Export diagram…").on_hover_text("The diagram alone as SVG, PDF, EMF, PNG or JPEG, with a preview").clicked() {
+                self.fig_request = Some((crate::export_ui::Target::Cycle, crate::export_ui::Request::Dialog));
+            }
+            if crate::icons::button(ui, "copy", "Copy").on_hover_text(crate::export_ui::COPY_HINT).clicked() {
+                self.fig_request = Some((crate::export_ui::Target::Cycle, crate::export_ui::Request::Copy));
             }
         });
         if !self.message.is_empty() {
@@ -2621,56 +2637,37 @@ fn var_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &
 
 /// A4 landscape report: diagram with stream labels, KPI table and state
 /// table (continued on further pages when long).
-pub fn report_pdf(d: &CycleDiagram, inp: &CycleInputs) -> Vec<u8> {
-    // A4 landscape; A3 for larger flowsheets so stream labels stay legible
-    let (pw, ph) = if d.links.len() > 8 || d.comps.len() > 10 { (1190.55f32, 841.89f32) } else { (842.0f32, 595.0f32) };
-    let title = if d.title.is_empty() { "Cycle diagram".to_string() } else { d.title.clone() };
-    let mut pdf = Pdf::new(pw, ph, &title);
-    let black = [0u8, 0, 0];
-    let grey = [110u8, 110, 110];
-    let margin = 36.0;
-    let page = pdf.page();
-    page.text(margin, margin + 6.0, 16.0, &title, true, Align::Left, black);
-    let sol = inp.analysis.solution.as_ref();
-    let sub = format!(
-        "Unit system: {}   ·   {}",
-        inp.analysis.model.unit_system.name,
-        match sol {
-            Some(s) if s.converged => format!("solved, max. residual {:.1e}", s.max_residual),
-            Some(_) => "solution NOT converged".into(),
-            None => "not solved".into(),
-        }
-    );
-    page.text(margin, margin + 22.0, 8.5, &sub, false, Align::Left, grey);
+/// Drawing area of the flowsheet: the components' bounds with room for the
+/// value boxes around the streams.
+fn padded_bounds(d: &CycleDiagram) -> Option<([f32; 2], [f32; 2])> {
+    let (lo, hi) = d.bounds()?;
+    let pad = if d.show_values && !d.state_vars.is_empty() { 60.0 } else { 15.0 };
+    Some(([lo[0] - pad, lo[1] - pad * 1.6], [hi[0] + pad, hi[1] + pad]))
+}
 
-    // diagram area: top 62 % of the page, left of the KPI table
-    // (label: the variable's name or the KPI's label, value)
-    let kpis: Vec<(String, bool, String)> = d
-        .kpis
-        .iter()
-        .filter_map(|k| {
-            inp.value(&k.var).map(|(n, x, u)| (if k.label.is_empty() { n } else { k.label.clone() }, k.label.is_empty(), format!("{} {u}", fmt_sig(x)).trim_end().to_string()))
-        })
-        .collect();
-    let kseg = varname::Seg::of;
-    let kpi_w = if kpis.is_empty() {
-        0.0
-    } else {
-        kpis.iter()
-            .map(|(l, n, v)| {
-                pdf::rich_width(&[kseg(l, *n)], 8.5, false).max(pdf::text_width(l, 8.5, false))
-                    + pdf::rich_width(&varname::value_segs(v), 8.5, true).max(pdf::text_width(v, 8.5, true))
-            })
-            .fold(0.0, f32::max)
-            + 30.0
-    };
-    // unit legend of the cross labels, top left of the diagram
-    let legend = if d.show_values && d.label_style == LabelStyle::Cross && d.links.iter().any(|l| l.state.is_some()) {
+/// Unit legend of the cross labels (the units of the four values).
+fn unit_legend(d: &CycleDiagram, inp: &CycleInputs) -> Option<[String; 4]> {
+    if d.show_values && d.label_style == LabelStyle::Cross && d.links.iter().any(|l| l.state.is_some()) {
         Some(inp.cross_units(d)).filter(|u| u.iter().any(|x| !x.is_empty()))
     } else {
         None
-    };
-    let mut top = margin + 34.0;
+    }
+}
+
+/// Draw the flowsheet in `area` (x0, y0, x1, y1), on a PDF page or a
+/// figure: the unit legend of cross labels at its top left, then the
+/// diagram scaled to fit (at most `max_scale` points per diagram unit).
+pub(crate) fn draw_diagram<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInputs, area: [f32; 4], max_scale: f32) {
+    let top = area[1] + draw_unit_legend(page, d, inp, area[0], area[1]);
+    draw_flowsheet(page, d, inp, [area[0], top, area[2], area[3]], max_scale);
+}
+
+/// Unit legend of the cross labels with its top left corner at (x, y);
+/// returns the height it takes, gap below included (0 without one).
+fn draw_unit_legend<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInputs, margin: f32, top: f32) -> f32 {
+    let black = [0u8, 0, 0];
+    let legend = unit_legend(d, inp);
+    let mut h = 0.0;
     if let Some(u) = &legend {
         let fs = 8.0;
         let pad = 3.0;
@@ -2687,14 +2684,17 @@ pub fn report_pdf(d: &CycleDiagram, inp: &CycleInputs) -> Vec<u8> {
             let py = if i < 2 { yc - pad * 0.5 - fs * 0.25 } else { yc + pad * 0.5 + fs * 0.8 };
             page.rich(px, py, fs, &[varname::Seg::Unit(x)], false, al, black);
         }
-        top += size[1] + 6.0;
+        h = size[1] + 6.0;
     }
-    let area = [margin, top, pw - margin - kpi_w - if kpi_w > 0.0 { 12.0 } else { 0.0 }, ph * 0.64];
-    if let Some((lo, hi)) = d.bounds() {
-        // leave room for the value boxes around the streams
-        let pad = if d.show_values && !d.state_vars.is_empty() { 60.0 } else { 15.0 };
-        let (lo, hi) = ([lo[0] - pad, lo[1] - pad * 1.6], [hi[0] + pad, hi[1] + pad]);
-        let s = ((area[2] - area[0]) / (hi[0] - lo[0])).min((area[3] - area[1]) / (hi[1] - lo[1])).min(1.4);
+    h
+}
+
+/// The flowsheet scaled to fit `area` (at most `max_scale` points per
+/// diagram unit) and centred in it.
+fn draw_flowsheet<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInputs, area: [f32; 4], max_scale: f32) {
+    let black = [0u8, 0, 0];
+    if let Some((lo, hi)) = padded_bounds(d) {
+        let s = ((area[2] - area[0]) / (hi[0] - lo[0])).min((area[3] - area[1]) / (hi[1] - lo[1])).min(max_scale);
         let ox = area[0] + ((area[2] - area[0]) - (hi[0] - lo[0]) * s) / 2.0;
         let oy = area[1] + ((area[3] - area[1]) - (hi[1] - lo[1]) * s) / 2.0;
         let t = |p: [f32; 2]| [ox + (p[0] - lo[0]) * s, oy + (p[1] - lo[1]) * s];
@@ -2740,7 +2740,7 @@ pub fn report_pdf(d: &CycleDiagram, inp: &CycleInputs) -> Vec<u8> {
             let horizontal = dir[0].abs() > dir[1].abs();
             let lc = l.color.unwrap_or(black);
             let r = 8.0 * f;
-            let badge = |page: &mut pdf::Page, at: [f32; 2]| {
+            let badge = |page: &mut C, at: [f32; 2]| {
                 let c = t(at);
                 page.circle(c, r * s, 0.6, Some(lc), Some(white));
                 page.text(c[0], c[1] + r * s * 0.38, 10.5 * f * s, &k.to_string(), false, Align::Center, black);
@@ -2862,6 +2862,85 @@ pub fn report_pdf(d: &CycleDiagram, inp: &CycleInputs) -> Vec<u8> {
             }
         }
     }
+}
+
+/// Height of the unit legend above the diagram (points).
+fn unit_legend_h(d: &CycleDiagram, inp: &CycleInputs) -> f32 {
+    if unit_legend(d, inp).is_some() {
+        2.0 * 8.0 * 1.15 + 2.0 * 3.0 + 6.0
+    } else {
+        0.0
+    }
+}
+
+/// The cycle diagram alone as a figure, `scale` points per diagram unit
+/// (1: the text at the sizes of the canvas at 100 %), for export.
+pub fn diagram_figure(d: &CycleDiagram, inp: &CycleInputs, scale: f32) -> Option<crate::figure::Figure> {
+    let (lo, hi) = padded_bounds(d)?;
+    let m = 6.0;
+    let s = scale.clamp(0.2, 5.0);
+    let w = (hi[0] - lo[0]) * s + 2.0 * m;
+    let h = (hi[1] - lo[1]) * s + 2.0 * m;
+    let mut fig = crate::figure::Figure::new(w, h, crate::figure::Family::Sans, Some([255, 255, 255]));
+    draw_flowsheet(&mut fig, d, inp, [m, m, w - m, h - m], s);
+    // the bounds are padded for stream labels that may stick out: keep
+    // only what is drawn, then put the unit legend just above it
+    fig.crop(m);
+    let lh = unit_legend_h(d, inp);
+    if lh > 0.0 {
+        fig.shift(0.0, lh);
+        fig.h += lh;
+        draw_unit_legend(&mut fig, d, inp, m, m);
+        fig.crop(m);
+    }
+    Some(fig)
+}
+
+pub fn report_pdf(d: &CycleDiagram, inp: &CycleInputs) -> Vec<u8> {
+    // A4 landscape; A3 for larger flowsheets so stream labels stay legible
+    let (pw, ph) = if d.links.len() > 8 || d.comps.len() > 10 { (1190.55f32, 841.89f32) } else { (842.0f32, 595.0f32) };
+    let title = if d.title.is_empty() { "Cycle diagram".to_string() } else { d.title.clone() };
+    let mut pdf = Pdf::new(pw, ph, &title);
+    let black = [0u8, 0, 0];
+    let grey = [110u8, 110, 110];
+    let margin = 36.0;
+    let page = pdf.page();
+    page.text(margin, margin + 6.0, 16.0, &title, true, Align::Left, black);
+    let sol = inp.analysis.solution.as_ref();
+    let sub = format!(
+        "Unit system: {}   ·   {}",
+        inp.analysis.model.unit_system.name,
+        match sol {
+            Some(s) if s.converged => format!("solved, max. residual {:.1e}", s.max_residual),
+            Some(_) => "solution NOT converged".into(),
+            None => "not solved".into(),
+        }
+    );
+    page.text(margin, margin + 22.0, 8.5, &sub, false, Align::Left, grey);
+
+    // diagram area: top 62 % of the page, left of the KPI table
+    // (label: the variable's name or the KPI's label, value)
+    let kpis: Vec<(String, bool, String)> = d
+        .kpis
+        .iter()
+        .filter_map(|k| {
+            inp.value(&k.var).map(|(n, x, u)| (if k.label.is_empty() { n } else { k.label.clone() }, k.label.is_empty(), format!("{} {u}", fmt_sig(x)).trim_end().to_string()))
+        })
+        .collect();
+    let kseg = varname::Seg::of;
+    let kpi_w = if kpis.is_empty() {
+        0.0
+    } else {
+        kpis.iter()
+            .map(|(l, n, v)| {
+                pdf::rich_width(&[kseg(l, *n)], 8.5, false).max(pdf::text_width(l, 8.5, false))
+                    + pdf::rich_width(&varname::value_segs(v), 8.5, true).max(pdf::text_width(v, 8.5, true))
+            })
+            .fold(0.0, f32::max)
+            + 30.0
+    };
+    let area_right = pw - margin - kpi_w - if kpi_w > 0.0 { 12.0 } else { 0.0 };
+    draw_diagram(page, d, inp, [margin, margin + 34.0, area_right, ph * 0.64], 1.4);
 
     // KPI table (right of the diagram)
     if !kpis.is_empty() {

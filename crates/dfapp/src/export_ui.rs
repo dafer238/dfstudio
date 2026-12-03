@@ -1,0 +1,381 @@
+//! Figure export window: format, size, resolution and plot style, with a
+//! live preview of the exported result (the figure rasterised exactly as a
+//! PNG would be), and Save / Copy.
+
+use crate::clipboard;
+use crate::figure::{Family, Figure, Format};
+use crate::plotstyle::{LegendLoc, Palette, PlotStyle, Preset};
+use eframe::egui::{self, RichText};
+
+pub const COPY_HINT: &str = if clipboard::VECTOR {
+    "Copy to the clipboard as a vector drawing (EMF and SVG) and as an image, with the export settings: paste into Word, PowerPoint, Inkscape…"
+} else {
+    "Copy to the clipboard as an image, with the export settings"
+};
+
+/// What a figure's buttons ask for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Request {
+    #[default]
+    /// Open the export window.
+    Dialog,
+    /// Copy with the last settings.
+    Copy,
+}
+
+/// The figure being exported.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Target {
+    /// Plot of the Plots tab (index).
+    Plot(usize),
+    /// The cycle diagram.
+    Cycle,
+    /// A chart of a component's report (component id, chart key).
+    Chart(u32, String),
+}
+
+impl Target {
+    fn is_plot_like(&self) -> bool {
+        !matches!(self, Target::Cycle)
+    }
+}
+
+/// Export settings kept between exports.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ExportOpts {
+    pub format: Format,
+    /// Resolution of PNG, JPEG and copied images (dots per inch).
+    pub dpi: f32,
+    /// Plots: the region shown on screen instead of all the data.
+    pub zoomed: bool,
+    /// Scale of an exported cycle diagram (1: as on the canvas at 100 %).
+    pub diagram_scale: f32,
+    /// Folder of the last export.
+    pub dir: Option<std::path::PathBuf>,
+}
+
+impl Default for ExportOpts {
+    fn default() -> Self {
+        ExportOpts { format: Format::Pdf, dpi: 600.0, zoomed: false, diagram_scale: 1.0, dir: None }
+    }
+}
+
+/// What the window asks the application to do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    None,
+    /// Apply a preset to the style and every plot.
+    Preset(Preset),
+    /// The colours or line cycle changed: restyle every series.
+    Restyle,
+}
+
+/// Plot settings shown in the window (per plot, not part of the style).
+pub struct PlotFlags {
+    pub grid: bool,
+    pub legend: bool,
+}
+
+pub struct ExportWindow {
+    pub target: Target,
+    pub name: String,
+    pub open: bool,
+    tex: Option<egui::TextureHandle>,
+    shown: Option<(Figure, f32)>,
+    msg: String,
+}
+
+impl ExportWindow {
+    pub fn new(target: Target, name: String) -> Self {
+        ExportWindow { target, name, open: true, tex: None, shown: None, msg: String::new() }
+    }
+}
+
+/// File-name stem from a figure name.
+pub fn stem(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    if s.trim_matches('_').is_empty() {
+        "figure".into()
+    } else {
+        s
+    }
+}
+
+/// Ask for a file and write the figure in `format` (or the format of the
+/// extension typed). Returns the status message.
+pub fn save(fig: &Figure, name: &str, format: Format, opts: &mut ExportOpts) -> Option<String> {
+    let mut dlg = rfd::FileDialog::new().add_filter(format.label(), &[format.ext()]).set_file_name(format!("{}.{}", stem(name), format.ext()));
+    if let Some(d) = &opts.dir {
+        dlg = dlg.set_directory(d);
+    }
+    let path = dlg.save_file()?;
+    let fmt = path.extension().and_then(|e| e.to_str()).and_then(Format::from_ext).unwrap_or(format);
+    opts.dir = path.parent().map(|p| p.to_path_buf());
+    Some(match crate::figure::encode(fig, fmt, opts.dpi, name).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+        Ok(()) => format!("Saved {}", path.display()),
+        Err(e) => format!("Could not save {}: {e}", path.display()),
+    })
+}
+
+/// Size buttons of the style's publisher (widths in mm).
+fn widths(p: Preset) -> &'static [(&'static str, f32)] {
+    match p {
+        Preset::Ieee | Preset::Science => &[("1 column", 88.9), ("2 columns", 181.0)],
+        Preset::Nature => &[("1 column", 89.0), ("1.5 columns", 120.0), ("2 columns", 183.0)],
+        Preset::Elsevier => &[("1 column", 90.0), ("1.5 columns", 140.0), ("2 columns", 190.0)],
+        Preset::Presentation => &[("Half slide", 160.0), ("Full slide", 300.0)],
+        Preset::Classic => &[("Small", 90.0), ("Medium", 120.0), ("Large", 180.0)],
+    }
+}
+
+/// Show the window. `fig` is the figure with the current settings (built by
+/// the caller every frame); `flags` the plot's grid and legend.
+pub fn show(ctx: &egui::Context, w: &mut ExportWindow, fig: Option<&Figure>, opts: &mut ExportOpts, style: &mut PlotStyle, flags: Option<&mut PlotFlags>) -> Action {
+    let mut action = Action::None;
+    let mut open = w.open;
+    let title = format!("Export figure: {}", w.name);
+    egui::Window::new(title).id(egui::Id::NULL.with("export_window")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        egui::Panel::left("export_opts").resizable(false).exact_size(330.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                action = controls(ui, w, opts, style, flags);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let ok = fig.is_some();
+                    if ui.add_enabled(ok, egui::Button::new(RichText::new(format!("Save as {}…", opts.format.ext().to_uppercase())).strong())).clicked() {
+                        if let Some(m) = fig.and_then(|f| save(f, &w.name, opts.format, opts)) {
+                            w.msg = m;
+                        }
+                    }
+                    if ui.add_enabled(ok, egui::Button::new("Copy")).on_hover_text(COPY_HINT).clicked() {
+                        if let Some(f) = fig {
+                            w.msg = clipboard::copy(ctx, f, opts.dpi, true).map(|s| s.to_string()).unwrap_or_else(|e| format!("Could not copy: {e}"));
+                        }
+                    }
+                    if clipboard::VECTOR && ui.add_enabled(ok, egui::Button::new("Copy as image")).clicked() {
+                        if let Some(f) = fig {
+                            w.msg = clipboard::copy(ctx, f, opts.dpi, false).map(|s| s.to_string()).unwrap_or_else(|e| format!("Could not copy: {e}"));
+                        }
+                    }
+                });
+                if !w.msg.is_empty() {
+                    ui.label(RichText::new(&w.msg).weak());
+                }
+            });
+        });
+        egui::CentralPanel::default().show(ui, |ui| preview(ui, w, fig));
+    });
+    w.open = open;
+    action
+}
+
+fn controls(ui: &mut egui::Ui, w: &ExportWindow, opts: &mut ExportOpts, style: &mut PlotStyle, flags: Option<&mut PlotFlags>) -> Action {
+    let mut action = Action::None;
+    egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+        ui.label("Format");
+        egui::ComboBox::from_id_salt("exp_fmt").width(190.0).selected_text(opts.format.label()).show_ui(ui, |ui| {
+            for f in Format::ALL {
+                ui.selectable_value(&mut opts.format, f, f.label());
+            }
+        });
+        ui.end_row();
+        ui.label("Resolution");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut opts.dpi).range(72.0..=1200.0).speed(5.0).suffix(" dpi"));
+            for d in [300.0, 600.0] {
+                if ui.small_button(format!("{d:.0}")).clicked() {
+                    opts.dpi = d;
+                }
+            }
+        })
+        .response
+        .on_hover_text("PNG, JPEG and copied images. Journals ask for 300 dpi (photos) to 600–1000 dpi (line art); vector formats have no resolution.");
+        ui.end_row();
+        if w.target.is_plot_like() {
+            ui.label("Size");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut style.width_mm).range(30.0..=400.0).speed(0.5).suffix(" mm"));
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut style.height_mm).range(20.0..=400.0).speed(0.5).suffix(" mm"));
+            });
+            ui.end_row();
+            ui.label("");
+            ui.horizontal_wrapped(|ui| {
+                for (label, mm) in widths(style.preset) {
+                    if ui.small_button(*label).on_hover_text(format!("{mm} mm wide, height 3/4 of the width")).clicked() {
+                        style.width_mm = *mm;
+                        style.height_mm = (mm * 0.75 * 10.0).round() / 10.0;
+                    }
+                }
+            });
+            ui.end_row();
+        } else {
+            ui.label("Scale");
+            let mut pct = opts.diagram_scale * 100.0;
+            if ui
+                .add(egui::DragValue::new(&mut pct).range(20.0..=400.0).speed(1.0).suffix(" %"))
+                .on_hover_text(
+                    "100 %: text at the sizes of the canvas (component labels 8 pt). The size follows the diagram; a vector figure can also be scaled where it is placed",
+                )
+                .changed()
+            {
+                opts.diagram_scale = pct / 100.0;
+            }
+            ui.end_row();
+        }
+        if matches!(w.target, Target::Plot(_)) {
+            ui.label("Region");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut opts.zoomed, false, "All data");
+                ui.selectable_value(&mut opts.zoomed, true, "As zoomed on screen");
+            });
+            ui.end_row();
+        }
+    });
+    if !w.target.is_plot_like() {
+        return action;
+    }
+    ui.add_space(4.0);
+    ui.strong("Style");
+    ui.label(RichText::new("Shared by every plot and shown in the Plots tab (View > Plot style).").small().weak());
+    egui::Grid::new("style_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+        ui.label("Preset");
+        egui::ComboBox::from_id_salt("exp_preset")
+            .width(190.0)
+            .selected_text(style.preset.label())
+            .show_ui(ui, |ui| {
+                for p in Preset::ALL {
+                    if ui.selectable_label(style.preset == p, p.label()).on_hover_text(p.hint()).clicked() {
+                        action = Action::Preset(p);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Applies the preset's colours, lines and markers to every series of every plot");
+        ui.end_row();
+        ui.label("Colours");
+        egui::ComboBox::from_id_salt("exp_pal").width(190.0).selected_text(style.palette.label()).show_ui(ui, |ui| {
+            for p in Palette::ALL {
+                if ui.selectable_value(&mut style.palette, p, p.label()).clicked() {
+                    action = Action::Restyle;
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Series");
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut style.cycle_lines, "cycle lines").on_hover_text("Solid, dashed, dotted, dash-dot: tells series apart in greyscale").changed() {
+                action = Action::Restyle;
+            }
+            if ui.checkbox(&mut style.cycle_markers, "cycle markers").changed() {
+                action = Action::Restyle;
+            }
+        });
+        ui.end_row();
+        ui.label("Typeface");
+        egui::ComboBox::from_id_salt("exp_font").width(190.0).selected_text(style.family.label()).show_ui(ui, |ui| {
+            for f in [Family::Serif, Family::Sans] {
+                ui.selectable_value(&mut style.family, f, f.label());
+            }
+        });
+        ui.end_row();
+        ui.label("Font size");
+        ui.add(egui::DragValue::new(&mut style.font_pt).range(5.0..=28.0).speed(0.1).suffix(" pt"));
+        ui.end_row();
+        ui.label("Lines");
+        ui.horizontal(|ui| {
+            if ui.add(egui::DragValue::new(&mut style.line_pt).range(0.25..=6.0).speed(0.05).prefix("series ").suffix(" pt")).changed() {
+                action = Action::Restyle;
+            }
+            ui.add(egui::DragValue::new(&mut style.axes_pt).range(0.25..=3.0).speed(0.05).prefix("axes ").suffix(" pt"));
+        });
+        ui.end_row();
+        ui.label("Markers");
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut style.markers, "").changed() {
+                action = Action::Restyle;
+            }
+            if ui.add_enabled(style.markers, egui::DragValue::new(&mut style.marker_pt).range(0.5..=8.0).speed(0.05).prefix("radius ").suffix(" pt")).changed() {
+                action = Action::Restyle;
+            }
+        });
+        ui.end_row();
+        ui.label("Ticks");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut style.ticks_in, true, "in");
+            ui.selectable_value(&mut style.ticks_in, false, "out");
+            ui.checkbox(&mut style.minor_ticks, "minor");
+            ui.checkbox(&mut style.mirror_ticks, "all sides");
+        });
+        ui.end_row();
+        ui.label("Legend");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("exp_leg").width(110.0).selected_text(style.legend_loc.label()).show_ui(ui, |ui| {
+                for l in LegendLoc::ALL {
+                    ui.selectable_value(&mut style.legend_loc, l, l.label());
+                }
+            });
+            ui.checkbox(&mut style.legend_frame, "frame");
+        });
+        ui.end_row();
+        ui.label("Background");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut style.dark, false, "white");
+            ui.selectable_value(&mut style.dark, true, "dark");
+        });
+        ui.end_row();
+        if let Some(f) = flags {
+            ui.label("This plot");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut f.grid, "grid");
+                ui.checkbox(&mut f.legend, "legend");
+            });
+            ui.end_row();
+        }
+    });
+    action
+}
+
+fn preview(ui: &mut egui::Ui, w: &mut ExportWindow, fig: Option<&Figure>) {
+    let Some(fig) = fig else {
+        ui.centered_and_justified(|ui| ui.label("Nothing to export yet."));
+        return;
+    };
+    // a fixed-size box: the window grows to its content, so the preview must
+    // not size itself from the space it is given
+    let avail = egui::vec2(620.0, 470.0);
+    ui.set_min_size(avail + egui::vec2(16.0, 40.0));
+    let s = (avail.x / fig.w).min(avail.y / fig.h).clamp(0.2, 4.0);
+    let ppp = ui.ctx().pixels_per_point();
+    let changed = w.shown.as_ref().is_none_or(|(f, k)| f != fig || (k - s).abs() > 1e-3);
+    if changed || w.tex.is_none() {
+        if let Some(r) = crate::figure::rasterize(fig, s * ppp) {
+            let img = egui::ColorImage::from_rgba_unmultiplied([r.width as usize, r.height as usize], &r.rgba);
+            match &mut w.tex {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => w.tex = Some(ui.ctx().load_texture("export_preview", img, egui::TextureOptions::LINEAR)),
+            }
+        }
+        w.shown = Some((fig.clone(), s));
+    }
+    ui.label(
+        RichText::new(format!(
+            "{:.1} × {:.1} mm · preview at {:.0} % of the printed size",
+            fig.w / 72.0 * 25.4,
+            fig.h / 72.0 * 25.4,
+            // a screen shows about 96 points per inch, a figure has 72
+            s * 72.0 / 96.0 * 100.0
+        ))
+        .small()
+        .weak(),
+    );
+    ui.add_space(4.0);
+    if let Some(t) = &w.tex {
+        let size = egui::vec2(fig.w * s, fig.h * s);
+        ui.vertical_centered(|ui| {
+            let (rect, _) = ui.allocate_exact_size(size + egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect.translate(egui::vec2(2.0, 2.0)), 2.0, egui::Color32::from_black_alpha(60));
+            ui.painter().image(t.id(), rect.shrink(4.0), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        });
+    }
+}

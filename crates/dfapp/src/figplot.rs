@@ -1,0 +1,711 @@
+//! Layout of a 2D plot as a [`Figure`]: axes, ticks, tick labels, grid,
+//! series, annotations and legend, drawn with a [`PlotStyle`]. The same
+//! layout serves XY plots, property diagrams and the component charts.
+//!
+//! Ticks follow matplotlib's `MaxNLocator` (Hunter, 2007): the step is the
+//! smallest of 1, 2, 2.5, 5 and 10 times a power of ten that needs no more
+//! than a number of intervals set by the axis length and the font size;
+//! minor ticks divide a step in five (four for steps of 2). Axis limits get
+//! 5 % margins, as matplotlib's `axes.xmargin`.
+
+use crate::figure::{Figure, HAlign, Rgb, Stroke};
+use crate::plots::{LineKind, Marker};
+use crate::plotstyle::{LegendLoc, PlotStyle};
+use crate::varname::Seg;
+
+/// A piece of a label: a variable name (typeset), text, or a unit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lbl {
+    Name(String),
+    Text(String),
+    Unit(String),
+}
+
+pub fn segs(v: &[Lbl]) -> Vec<Seg<'_>> {
+    v.iter()
+        .map(|l| match l {
+            Lbl::Name(s) => Seg::Name(s),
+            Lbl::Text(s) => Seg::Text(s),
+            Lbl::Unit(s) => Seg::Unit(s),
+        })
+        .collect()
+}
+
+pub fn owned(v: &[Seg]) -> Vec<Lbl> {
+    v.iter()
+        .map(|s| match s {
+            Seg::Name(t) => Lbl::Name(t.to_string()),
+            Seg::Text(t) => Lbl::Text(t.to_string()),
+            Seg::Unit(t) => Lbl::Unit(t.to_string()),
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct SeriesSpec {
+    pub label: Vec<Lbl>,
+    pub pts: Vec<[f64; 2]>,
+    pub color: Rgb,
+    pub width: f32,
+    pub line: LineKind,
+    pub marker: Marker,
+    pub marker_color: Rgb,
+    pub size: f32,
+    pub y2: bool,
+    /// Listed in the legend.
+    pub legend: bool,
+}
+
+impl SeriesSpec {
+    pub fn line(pts: Vec<[f64; 2]>, color: Rgb, width: f32) -> Self {
+        SeriesSpec { label: Vec::new(), pts, color, width, line: LineKind::Solid, marker: Marker::None, marker_color: color, size: 0.0, y2: false, legend: false }
+    }
+}
+
+/// A text at a data point.
+#[derive(Clone, Debug)]
+pub struct TextSpec {
+    pub at: [f64; 2],
+    pub text: String,
+    /// `None`: the text colour of the style.
+    pub color: Option<Rgb>,
+    /// Above-right of the point (else below-right).
+    pub above: bool,
+    pub bold: bool,
+    /// Size relative to the font size.
+    pub rel: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct VLineSpec {
+    pub x: f64,
+    /// Annotation at data height `y`.
+    pub y: f64,
+    pub label: String,
+    pub color: Rgb,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlotSpec {
+    pub title: String,
+    pub x_label: Vec<Lbl>,
+    pub y_label: Vec<Lbl>,
+    pub y2_label: Vec<Lbl>,
+    pub log_x: bool,
+    pub log_y: bool,
+    pub series: Vec<SeriesSpec>,
+    pub texts: Vec<TextSpec>,
+    pub vlines: Vec<VLineSpec>,
+    /// Bar chart: (category, value, colour).
+    pub bars: Vec<(String, f64, Rgb)>,
+    pub legend: bool,
+    pub grid: bool,
+    /// Visible region (x0, x1, y0, y1) in data units; `None`: all the data.
+    pub view: Option<[f64; 4]>,
+    /// Visible range of the secondary axis with `view`.
+    pub view_y2: Option<[f64; 2]>,
+}
+
+fn tx(v: f64, log: bool) -> f64 {
+    if log {
+        if v > 0.0 {
+            v.log10()
+        } else {
+            f64::NAN
+        }
+    } else {
+        v
+    }
+}
+
+/// Range of values with 5 % margins (in the axis' own scale).
+fn range(vals: impl Iterator<Item = f64>, log: bool) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for v in vals.map(|v| tx(v, log)).filter(|v| v.is_finite()) {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if !lo.is_finite() {
+        return None;
+    }
+    if hi - lo < 1e-12 * lo.abs().max(1.0) {
+        let d = if lo == 0.0 { 1.0 } else { 0.05 * lo.abs() };
+        return Some((lo - d, hi + d));
+    }
+    let m = 0.05 * (hi - lo);
+    Some((lo - m, hi + m))
+}
+
+/// A tick label as pieces (text, rise, relative size).
+type Pieces = Vec<(String, f32, f32)>;
+
+struct Axis {
+    lo: f64,
+    hi: f64,
+    major: Vec<f64>,
+    minor: Vec<f64>,
+    labels: Vec<Pieces>,
+    /// Common factor ×10ⁿ of the labels.
+    offset: Option<Pieces>,
+}
+
+fn num(v: f64, dec: usize) -> String {
+    let s = format!("{v:.dec$}");
+    let s = if s.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') { s.trim_start_matches('-').to_string() } else { s };
+    s.replace('-', "\u{2212}")
+}
+
+/// Decimals that show every multiple of `step` exactly.
+fn decimals(step: f64) -> usize {
+    for d in 0..10 {
+        let k = step * 10f64.powi(d);
+        if (k - k.round()).abs() < 1e-6 * k.abs().max(1.0) {
+            return d as usize;
+        }
+    }
+    10
+}
+
+fn pow10(n: i32) -> Pieces {
+    vec![("10".into(), 0.0, 1.0), (n.to_string().replace('-', "\u{2212}"), 0.42, 0.72)]
+}
+
+fn linear_axis(lo: f64, hi: f64, nbins: usize, minor_on: bool) -> Axis {
+    let span = hi - lo;
+    let raw = span / nbins.max(1) as f64;
+    let mag = 10f64.powf(raw.log10().floor());
+    let mut step = 10.0 * mag;
+    let mut ndiv = 5;
+    for (m, nd) in [(1.0, 5), (2.0, 4), (2.5, 5), (5.0, 5), (10.0, 5)] {
+        let s = m * mag;
+        let n = ((hi / s).floor() - (lo / s).ceil()) as i64 + 1;
+        if n as usize <= nbins + 1 {
+            step = s;
+            ndiv = nd;
+            break;
+        }
+    }
+    let first = (lo / step).ceil() as i64;
+    let last = (hi / step).floor() as i64;
+    let major: Vec<f64> = (first..=last).map(|k| k as f64 * step).collect();
+    let mut minor = Vec::new();
+    if minor_on {
+        let ms = step / ndiv as f64;
+        let (a, b) = ((lo / ms).ceil() as i64, (hi / ms).floor() as i64);
+        for k in a..=b {
+            if k.rem_euclid(ndiv as i64) != 0 {
+                minor.push(k as f64 * ms);
+            }
+        }
+    }
+    let amax = major.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let (labels, offset) = if amax >= 1e5 || (amax > 0.0 && amax < 1e-3) {
+        let e = amax.log10().floor() as i32;
+        let f = 10f64.powi(e);
+        let d = decimals(step / f);
+        (
+            major.iter().map(|v| vec![(num(v / f, d), 0.0, 1.0)]).collect(),
+            Some({
+                let mut p = vec![("×".to_string(), 0.0, 1.0)];
+                p.extend(pow10(e));
+                p
+            }),
+        )
+    } else {
+        let d = decimals(step);
+        (major.iter().map(|v| vec![(num(*v, d), 0.0, 1.0)]).collect(), None)
+    };
+    Axis { lo, hi, major, minor, labels, offset }
+}
+
+/// Logarithmic axis (coordinates are log10 of the values).
+fn log_axis(lo: f64, hi: f64, nbins: usize, minor_on: bool) -> Axis {
+    let (d0, d1) = (lo.floor() as i64, hi.ceil() as i64);
+    let decades: Vec<i64> = (d0..=d1).filter(|d| (*d as f64) >= lo - 1e-9 && (*d as f64) <= hi + 1e-9).collect();
+    let mut major = Vec::new();
+    let mut minor = Vec::new();
+    if decades.len() >= 2 {
+        let every = ((decades.len() as f64 / nbins.max(1) as f64).ceil() as i64).max(1);
+        for d in d0..=d1 {
+            let v = d as f64;
+            if v >= lo - 1e-9 && v <= hi + 1e-9 && d % every == 0 {
+                major.push(v);
+            }
+            if minor_on && every == 1 {
+                for k in 2..=9 {
+                    let m = v + (k as f64).log10();
+                    if m >= lo && m <= hi {
+                        minor.push(m);
+                    }
+                }
+            }
+        }
+    } else {
+        // less than about a decade: 1, 2, 5 (or all digits) as major ticks
+        let cands = |ks: &[i32]| -> Vec<f64> {
+            let mut v = Vec::new();
+            for d in d0..=d1 {
+                for k in ks {
+                    let m = d as f64 + (*k as f64).log10();
+                    if m >= lo - 1e-9 && m <= hi + 1e-9 {
+                        v.push(m);
+                    }
+                }
+            }
+            v
+        };
+        major = cands(&[1, 2, 5]);
+        if major.len() < 3 {
+            major = cands(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        }
+        if minor_on {
+            minor = cands(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).into_iter().filter(|m| !major.iter().any(|x| (x - m).abs() < 1e-9)).collect();
+        }
+    }
+    let vals: Vec<f64> = major.iter().map(|v| 10f64.powf(*v)).collect();
+    let plain = vals.iter().all(|v| (1e-3..=1e4).contains(v));
+    let labels = major
+        .iter()
+        .zip(&vals)
+        .map(|(e, v)| {
+            if plain {
+                let d = if *v >= 1.0 { 0 } else { (-v.log10()).ceil() as usize + decimals(v * 10f64.powf((-v.log10()).ceil())) };
+                vec![(num(*v, d.min(6)), 0.0, 1.0)]
+            } else if (e - e.round()).abs() < 1e-9 {
+                pow10(e.round() as i32)
+            } else {
+                let n = e.floor() as i32;
+                let mut p = vec![(format!("{}×", (v / 10f64.powi(n)).round()), 0.0, 1.0)];
+                p.extend(pow10(n));
+                p
+            }
+        })
+        .collect();
+    Axis { lo, hi, major, minor, labels, offset: None }
+}
+
+fn make_axis(r: (f64, f64), log: bool, nbins: usize, minor: bool) -> Axis {
+    if log {
+        log_axis(r.0, r.1, nbins, minor)
+    } else {
+        linear_axis(r.0, r.1, nbins, minor)
+    }
+}
+
+/// Liang–Barsky clipping of a polyline to a rectangle (x0, y0, x1, y1):
+/// the visible pieces.
+fn clip(pts: &[[f32; 2]], r: [f32; 4]) -> Vec<Vec<[f32; 2]>> {
+    let mut out: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut cur: Vec<[f32; 2]> = Vec::new();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        let mut ok = true;
+        for (p, q) in [(-dx, a[0] - r[0]), (dx, r[2] - a[0]), (-dy, a[1] - r[1]), (dy, r[3] - a[1])] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    ok = false;
+                    break;
+                }
+            } else {
+                let t = q / p;
+                if p < 0.0 {
+                    t0 = t0.max(t);
+                } else {
+                    t1 = t1.min(t);
+                }
+            }
+        }
+        if !ok || t0 > t1 {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.clear();
+            continue;
+        }
+        let pa = [a[0] + t0 * dx, a[1] + t0 * dy];
+        let pb = [a[0] + t1 * dx, a[1] + t1 * dy];
+        if cur.is_empty() || t0 > 0.0 {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur = vec![pa];
+        }
+        cur.push(pb);
+        if t1 < 1.0 {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+/// Dash pattern of a line kind (matplotlib's, scaled with the width).
+pub fn dash(line: LineKind, width: f32) -> Vec<f32> {
+    let w = width.max(0.5);
+    match line {
+        LineKind::Dashed => vec![3.7 * w, 1.6 * w],
+        LineKind::Dotted => vec![1.0 * w, 1.65 * w],
+        LineKind::DashDot => vec![6.4 * w, 1.6 * w, 1.0 * w, 1.6 * w],
+        _ => Vec::new(),
+    }
+}
+
+/// Draw a marker of radius `r` at `c`.
+pub fn marker(fig: &mut Figure, m: Marker, c: [f32; 2], r: f32, color: Rgb, lw: f32) {
+    let poly = |k: &[[f32; 2]]| k.iter().map(|p| [c[0] + p[0] * r, c[1] + p[1] * r]).collect::<Vec<_>>();
+    match m {
+        Marker::None => {}
+        Marker::Circle => fig.circle(c, r, None, Some(color)),
+        Marker::Square => fig.path(poly(&[[-0.89, -0.89], [0.89, -0.89], [0.89, 0.89], [-0.89, 0.89]]), true, None, Some(color)),
+        Marker::Diamond => fig.path(poly(&[[0.0, -1.25], [1.0, 0.0], [0.0, 1.25], [-1.0, 0.0]]), true, None, Some(color)),
+        Marker::Up => fig.path(poly(&[[0.0, -1.3], [1.13, 0.65], [-1.13, 0.65]]), true, None, Some(color)),
+        Marker::Down => fig.path(poly(&[[0.0, 1.3], [1.13, -0.65], [-1.13, -0.65]]), true, None, Some(color)),
+        Marker::Cross | Marker::Plus => {
+            let s = Some(Stroke::solid(lw.max(0.3 * r).max(0.5), color));
+            let (a, b) = if m == Marker::Cross { ([[-0.9, -0.9], [0.9, 0.9]], [[-0.9, 0.9], [0.9, -0.9]]) } else { ([[-1.1, 0.0], [1.1, 0.0]], [[0.0, -1.1], [0.0, 1.1]]) };
+            fig.path(poly(&a), false, s.clone(), None);
+            fig.path(poly(&b), false, s, None);
+        }
+    }
+}
+
+/// Lay out and draw a plot on a figure of `w` × `h` points.
+pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
+    let ink = st.ink();
+    let mut fig = Figure::new(w, h, st.family, Some(ink.bg));
+    let fs = st.font_pt;
+    let fg = ink.fg;
+    let pad = 0.35 * fs;
+    let tick = if st.ticks_in { 0.0 } else { 0.42 * fs };
+    let (lx, ly) = (spec.log_x, spec.log_y);
+    let bars = !spec.bars.is_empty();
+    let has_y2 = spec.series.iter().any(|s| s.y2);
+
+    // data ranges
+    let xr = match spec.view {
+        Some(v) => Some((tx(v[0], lx), tx(v[1], lx))),
+        None if bars => Some((-0.6, spec.bars.len() as f64 - 0.4)),
+        None => range(spec.series.iter().flat_map(|s| s.pts.iter().map(|p| p[0])).chain(spec.vlines.iter().map(|v| v.x)), lx),
+    }
+    .unwrap_or((0.0, 1.0));
+    let yr = match spec.view {
+        Some(v) => Some((tx(v[2], ly), tx(v[3], ly))),
+        None if bars => range(spec.bars.iter().map(|b| b.1).chain([0.0]), ly).map(|(a, b)| (if a < 0.0 { a } else { 0.0 }, b)),
+        None => range(spec.series.iter().filter(|s| !s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), ly),
+    }
+    .unwrap_or((0.0, 1.0));
+    let y2r = if has_y2 { spec.view_y2.map(|v| (v[0], v[1])).or_else(|| range(spec.series.iter().filter(|s| s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), false)) } else { None };
+
+    let label_h = fs * 1.15;
+    let tick_h = fs * 0.75;
+    let fam = st.family;
+    let pw = |p: &Pieces| -> f32 { p.iter().map(|(t, _, rel)| crate::figure::text_width(fam, false, t, fs * rel)).sum() };
+    let legend_items: Vec<&SeriesSpec> = if spec.legend { spec.series.iter().filter(|s| s.legend && !s.label.is_empty()).collect() } else { Vec::new() };
+    let fsl = fs * 0.9;
+    let handle = 2.0 * fsl;
+    let leg_w =
+        if legend_items.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + handle + 0.8 * fsl + legend_items.iter().map(|s| fig.width(&segs(&s.label), fsl, false)).fold(0.0, f32::max) };
+    let leg_h = if legend_items.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + legend_items.len() as f32 * fsl + (legend_items.len() as f32 - 1.0) * 0.5 * fsl };
+    let outside = st.legend_loc == LegendLoc::Outside && !legend_items.is_empty();
+
+    // bar categories: words wrapped to the width of a slot
+    let bar_fs = fs * 0.85;
+    let slot = (w * 0.8) / spec.bars.len().max(1) as f32;
+    let bar_lines: Vec<Vec<String>> = spec
+        .bars
+        .iter()
+        .map(|(c, _, _)| {
+            let mut lines: Vec<String> = Vec::new();
+            for word in c.split_whitespace() {
+                match lines.last_mut() {
+                    Some(l) if crate::figure::text_width(fam, false, &format!("{l} {word}"), bar_fs) < slot * 0.95 => {
+                        l.push(' ');
+                        l.push_str(word);
+                    }
+                    _ => lines.push(word.to_string()),
+                }
+            }
+            lines
+        })
+        .collect();
+    let bar_extra = bar_lines.iter().map(|l| l.len()).max().unwrap_or(1).saturating_sub(1) as f32 * bar_fs * 1.15;
+    // two passes: the tick labels set the margins, the margins the axis lengths
+    let (mut l, mut r, mut t, mut b) = (0.15 * w, w - 0.05 * w, 0.06 * h, h - 0.15 * h);
+    let mut axes = None;
+    for _ in 0..2 {
+        let nx = if bars { 1 } else { ((r - l) / (fs * 3.0)).floor().clamp(2.0, 9.0) as usize };
+        let ny = ((b - t) / (fs * 2.0)).floor().clamp(2.0, 9.0) as usize;
+        let ax = make_axis(xr, lx, nx, st.minor_ticks && !bars);
+        let ay = make_axis(yr, ly, ny, st.minor_ticks);
+        let ay2 = y2r.map(|r2| make_axis(r2, false, ny, st.minor_ticks));
+        let yw = ay.labels.iter().map(&pw).fold(0.0, f32::max);
+        let y2w = ay2.as_ref().map(|a| a.labels.iter().map(&pw).fold(0.0, f32::max)).unwrap_or(0.0);
+        let has_ylabel = !spec.y_label.is_empty();
+        let has_xlabel = !spec.x_label.is_empty();
+        l = pad + if has_ylabel { label_h + pad } else { 0.0 } + yw + pad + tick;
+        b = h - (pad + if has_xlabel { label_h + pad * 0.5 } else { 0.0 } + tick_h + pad + tick + fs * 0.25 + bar_extra);
+        let last_x = if bars { 0.0 } else { ax.labels.last().map(&pw).unwrap_or(0.0) / 2.0 };
+        r = w - if has_y2 { pad + if spec.y2_label.is_empty() { 0.0 } else { label_h + pad } + y2w + pad + tick } else { (pad * 2.0).max(last_x + pad * 0.5) };
+        if outside {
+            r -= leg_w + pad;
+        }
+        t = pad
+            + tick_h * 0.6
+            + if spec.title.is_empty() { 0.0 } else { fs * 1.1 * 1.35 }
+            + if ay.offset.is_some() || ay2.as_ref().is_some_and(|a| a.offset.is_some()) { fs } else { 0.0 };
+        axes = Some((ax, ay, ay2));
+    }
+    let (ax, ay, ay2) = axes.unwrap();
+    let rect = [l, t, r, b];
+    let fx = |v: f64| l + ((v - ax.lo) / (ax.hi - ax.lo)) as f32 * (r - l);
+    let fy = |v: f64| b - ((v - ay.lo) / (ay.hi - ay.lo)) as f32 * (b - t);
+    let fy2 = |v: f64| match &ay2 {
+        Some(a) => b - ((v - a.lo) / (a.hi - a.lo)) as f32 * (b - t),
+        None => f32::NAN,
+    };
+    let to_screen = |s: &SeriesSpec| -> Vec<Vec<[f32; 2]>> {
+        // break at gaps (NaN, non-positive on log axes)
+        let mut parts = vec![Vec::new()];
+        for p in &s.pts {
+            let x = tx(p[0], lx);
+            let y = if s.y2 { p[1] } else { tx(p[1], ly) };
+            if x.is_finite() && y.is_finite() {
+                parts.last_mut().unwrap().push([fx(x), if s.y2 { fy2(y) } else { fy(y) }]);
+            } else if !parts.last().unwrap().is_empty() {
+                parts.push(Vec::new());
+            }
+        }
+        parts
+    };
+
+    // grid
+    if spec.grid {
+        let gs = Some(Stroke::solid((st.axes_pt * 0.8).max(0.3), ink.grid));
+        for v in &ax.major {
+            let x = fx(*v);
+            fig.path(vec![[x, t], [x, b]], false, gs.clone(), None);
+        }
+        for v in &ay.major {
+            let y = fy(*v);
+            fig.path(vec![[l, y], [r, y]], false, gs.clone(), None);
+        }
+    }
+    // bars
+    if bars {
+        for (i, (_, v, c)) in spec.bars.iter().enumerate() {
+            let (x0, x1) = (fx(i as f64 - 0.32), fx(i as f64 + 0.32));
+            let (y0, y1) = (fy(tx(0.0f64.max(if ly { 1e-300 } else { 0.0 }), ly)).min(b), fy(tx(*v, ly)));
+            fig.rect(x0, y1.min(y0), x1 - x0, (y0 - y1).abs(), None, Some(st.show(*c)));
+        }
+    }
+    // reference lines first, then the series in order
+    for v in &spec.vlines {
+        let x = tx(v.x, lx);
+        if x.is_finite() && x >= ax.lo && x <= ax.hi {
+            let px = fx(x);
+            fig.path(vec![[px, t], [px, b]], false, Some(Stroke { width: 0.8, color: st.show(v.color), dash: dash(LineKind::Dashed, 0.8) }), None);
+        }
+    }
+    for s in &spec.series {
+        let color = st.show(s.color);
+        if s.line != LineKind::None && s.width > 0.0 {
+            for part in to_screen(s) {
+                for piece in clip(&part, rect) {
+                    fig.path(piece, false, Some(Stroke { width: s.width, color, dash: dash(s.line, s.width) }), None);
+                }
+            }
+        }
+        if s.marker != Marker::None {
+            for part in to_screen(s) {
+                for p in part {
+                    if p[0] >= l - 0.01 && p[0] <= r + 0.01 && p[1] >= t - 0.01 && p[1] <= b + 0.01 {
+                        marker(&mut fig, s.marker, p, s.size, st.show(s.marker_color), s.width);
+                    }
+                }
+            }
+        }
+    }
+    for v in &spec.vlines {
+        let (x, y) = (tx(v.x, lx), tx(v.y, ly));
+        if x.is_finite() && y.is_finite() && x >= ax.lo && x <= ax.hi && y >= ay.lo && y <= ay.hi && !v.label.is_empty() {
+            // left of the line and above the point, as on screen
+            fig.text([fx(x) - 0.3 * fs, (fy(y) - 0.3 * fs).max(t + fs)], fs * 0.8, &v.label, false, HAlign::Right, st.show(v.color));
+        }
+    }
+    for tsp in &spec.texts {
+        let (x, y) = (tx(tsp.at[0], lx), tx(tsp.at[1], ly));
+        if !(x.is_finite() && y.is_finite() && x >= ax.lo && x <= ax.hi && y >= ay.lo && y <= ay.hi) {
+            continue;
+        }
+        let size = fs * tsp.rel;
+        // beside the point (clear of a state marker), kept inside the figure
+        let off = 0.3 * size + if tsp.bold { st.marker_pt } else { 0.0 };
+        let tw = fig.width(&[Seg::Text(&tsp.text)], size, tsp.bold);
+        let px = (fx(x) + off).min(w - 1.0 - tw);
+        let p = [px, if tsp.above { fy(y) - off } else { fy(y) + 0.85 * size }];
+        fig.text(p, size, &tsp.text, tsp.bold, HAlign::Left, tsp.color.map(|c| st.show(c)).unwrap_or(fg));
+    }
+
+    // frame and ticks
+    let aw = st.axes_pt;
+    fig.path(vec![[l, t], [r, t], [r, b], [l, b]], true, Some(Stroke::solid(aw, fg)), None);
+    let maj = 0.42 * fs;
+    let min = 0.22 * fs;
+    let dir = if st.ticks_in { -1.0 } else { 1.0 };
+    let ts = Some(Stroke::solid(aw, fg));
+    let mirror_x = st.mirror_ticks;
+    let mirror_y = st.mirror_ticks && !has_y2;
+    let xt = |fig: &mut Figure, vals: &[f64], len: f32| {
+        for v in vals {
+            let x = fx(*v);
+            fig.path(vec![[x, b], [x, b + dir * len]], false, ts.clone(), None);
+            if mirror_x {
+                fig.path(vec![[x, t], [x, t - dir * len]], false, ts.clone(), None);
+            }
+        }
+    };
+    if !bars {
+        xt(&mut fig, &ax.major, maj);
+        xt(&mut fig, &ax.minor, min);
+    }
+    for (vals, len) in [(&ay.major, maj), (&ay.minor, min)] {
+        for v in vals {
+            let y = fy(*v);
+            fig.path(vec![[l, y], [l - dir * len, y]], false, ts.clone(), None);
+            if mirror_y {
+                fig.path(vec![[r, y], [r + dir * len, y]], false, ts.clone(), None);
+            }
+        }
+    }
+    if let Some(a2) = &ay2 {
+        for (vals, len) in [(&a2.major, maj), (&a2.minor, min)] {
+            for v in vals {
+                let y = fy2(*v);
+                fig.path(vec![[r, y], [r + dir * len, y]], false, ts.clone(), None);
+            }
+        }
+    }
+    // tick labels
+    let xly = b + tick + pad + tick_h;
+    if bars {
+        for (i, lines) in bar_lines.iter().enumerate() {
+            for (k, line) in lines.iter().enumerate() {
+                fig.text([fx(i as f64), xly + k as f32 * bar_fs * 1.15], bar_fs, line, false, HAlign::Center, fg);
+            }
+        }
+    } else {
+        for (v, p) in ax.major.iter().zip(&ax.labels) {
+            fig.pieces([fx(*v), xly], fs, p, HAlign::Center, false, fg);
+        }
+    }
+    for (v, p) in ay.major.iter().zip(&ay.labels) {
+        fig.pieces([l - tick - pad, fy(*v) + tick_h * 0.45], fs, p, HAlign::Right, false, fg);
+    }
+    if let Some(a2) = &ay2 {
+        for (v, p) in a2.major.iter().zip(&a2.labels) {
+            fig.pieces([r + tick + pad, fy2(*v) + tick_h * 0.45], fs, p, HAlign::Left, false, fg);
+        }
+        if let Some(o) = &a2.offset {
+            fig.pieces([r, t - pad * 0.6], fs * 0.9, o, HAlign::Right, false, fg);
+        }
+    }
+    if let Some(o) = &ay.offset {
+        fig.pieces([l, t - pad * 0.6], fs * 0.9, o, HAlign::Left, false, fg);
+    }
+    if let Some(o) = &ax.offset {
+        fig.pieces([r, xly + tick_h + pad], fs * 0.9, o, HAlign::Right, false, fg);
+    }
+    // axis labels and title
+    if !spec.x_label.is_empty() {
+        fig.rich([(l + r) / 2.0, h - pad - fs * 0.25], fs, &segs(&spec.x_label), false, HAlign::Center, fg);
+    }
+    if !spec.y_label.is_empty() {
+        fig.rich_up([pad + fs * 0.8, (t + b) / 2.0], fs, &segs(&spec.y_label), HAlign::Center, fg);
+    }
+    if has_y2 && !spec.y2_label.is_empty() {
+        // read from top to bottom would need a clockwise turn; matplotlib keeps
+        // the label reading upwards on the right too
+        let x = r + tick + pad + ay2.as_ref().map(|a| a.labels.iter().map(&pw).fold(0.0, f32::max)).unwrap_or(0.0) + pad + fs * 0.8;
+        fig.rich_up([x, (t + b) / 2.0], fs, &segs(&spec.y2_label), HAlign::Center, fg);
+    }
+    if !spec.title.is_empty() {
+        let ty = pad + fs * 1.1 * 0.85;
+        fig.rich([(l + r) / 2.0, ty], fs * 1.1, &crate::varname::head_segs(&spec.title), false, HAlign::Center, fg);
+    }
+
+    // legend
+    if !legend_items.is_empty() {
+        let inset = 0.5 * fsl;
+        let (lw, lh) = (leg_w, leg_h);
+        let corners = [[r - inset - lw, t + inset], [l + inset, t + inset], [l + inset, b - inset - lh], [r - inset - lw, b - inset - lh]];
+        let pos = match st.legend_loc {
+            LegendLoc::UpperRight => corners[0],
+            LegendLoc::UpperLeft => corners[1],
+            LegendLoc::LowerLeft => corners[2],
+            LegendLoc::LowerRight => corners[3],
+            LegendLoc::Outside => [r + pad + if has_y2 { 0.0 } else { tick }, t],
+            LegendLoc::Best => {
+                // the corner covering the fewest points (vertices of every series)
+                let pts: Vec<[f32; 2]> = spec.series.iter().flat_map(|s| to_screen(s).into_iter().flatten()).collect();
+                let count = |c: &[f32; 2]| pts.iter().filter(|p| p[0] >= c[0] && p[0] <= c[0] + lw && p[1] >= c[1] && p[1] <= c[1] + lh).count();
+                *corners.iter().min_by_key(|c| count(c)).unwrap()
+            }
+        };
+        if st.legend_frame {
+            fig.rect(pos[0], pos[1], lw, lh, Some(Stroke::solid(0.5, if st.dark { [90, 90, 90] } else { [204, 204, 204] })), Some(ink.bg));
+        }
+        let bp = 0.4 * fsl;
+        for (i, s) in legend_items.iter().enumerate() {
+            let cy = pos[1] + bp + fsl * 0.5 + i as f32 * 1.5 * fsl;
+            let (hx0, hx1) = (pos[0] + bp, pos[0] + bp + handle);
+            if s.line != LineKind::None {
+                fig.path(vec![[hx0, cy], [hx1, cy]], false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None);
+            }
+            if s.marker != Marker::None {
+                marker(&mut fig, s.marker, [(hx0 + hx1) / 2.0, cy], s.size, st.show(s.marker_color), s.width);
+            }
+            fig.rich([hx1 + 0.8 * fsl, cy + 0.35 * fsl], fsl, &segs(&s.label), false, HAlign::Left, fg);
+        }
+    }
+    fig
+}
+
+/// Size of a figure in points from millimetres.
+pub fn mm_to_pt(mm: f32) -> f32 {
+    mm / 25.4 * 72.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nice_ticks_like_matplotlib() {
+        let a = linear_axis(0.0, 1.0, 5, true);
+        assert_eq!(a.major, vec![0.0, 0.2, 0.4, 0.6000000000000001, 0.8, 1.0]);
+        let labels: Vec<String> = a.labels.iter().map(|p| p[0].0.clone()).collect();
+        assert_eq!(labels, ["0.0", "0.2", "0.4", "0.6", "0.8", "1.0"]);
+        let b = linear_axis(-10.0, 190.0, 6, false);
+        assert!(b.major.contains(&0.0) && b.major.contains(&150.0));
+        assert_eq!(b.labels[0][0].0, "0");
+        let c = linear_axis(0.0, 2.0e6, 5, false);
+        assert!(c.offset.is_some());
+        let lg = log_axis(-1.0, 2.0, 6, true);
+        assert_eq!(lg.major, vec![-1.0, 0.0, 1.0, 2.0]);
+        assert_eq!(lg.labels[0][0].0, "0.1");
+        assert_eq!(lg.minor.len(), 24);
+    }
+
+    #[test]
+    fn clipping_keeps_the_inside() {
+        let r = [0.0, 0.0, 10.0, 10.0];
+        let p = clip(&[[-5.0, 5.0], [5.0, 5.0], [15.0, 5.0]], r);
+        assert_eq!(p, vec![vec![[0.0, 5.0], [5.0, 5.0], [10.0, 5.0]]]);
+        let q = clip(&[[5.0, 5.0], [15.0, 5.0], [15.0, 6.0], [5.0, 6.0]], r);
+        assert_eq!(q.len(), 2);
+    }
+}

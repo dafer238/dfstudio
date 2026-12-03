@@ -3,13 +3,18 @@
 
 mod analysis;
 mod app;
+mod clipboard;
 mod completion;
 mod components;
 mod cycle;
 mod deps;
 mod editor;
+mod export_ui;
+mod figplot;
+mod figure;
 mod find;
 mod format;
+mod gallery;
 mod icons;
 mod library;
 mod markdown;
@@ -17,6 +22,7 @@ mod mixture_ui;
 mod numfmt;
 mod pdf;
 mod plots;
+mod plotstyle;
 mod project;
 mod recent;
 mod sidebar;

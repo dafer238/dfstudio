@@ -19,6 +19,15 @@ egui = "0.37"
 egui_extras = { version = "0.37", features = ["svg"] }
 egui_plot = "0.38"
 rfd = "0.15"
+# figure export: SVG rasterised with text (PNG, JPEG, export preview)
+resvg = { version = "0.45", default-features = false, features = ["text"] }
+png = "0.17"
+ttf-parser = "0.25"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(windows)'.dependencies]
+# vector (EMF) and image formats on the clipboard
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
