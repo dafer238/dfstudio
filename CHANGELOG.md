@@ -22,6 +22,13 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   component streams and results) as an Excel workbook grouped in five
   sheets, or as CSV (one file, or one file per table), in display units and
   decimals; CSV follows the decimal and list separators of the equations.
+- *Export > Report (PDF)…*: the whole project in one vector PDF, in the
+  order the model is built and solved (equations, initial values, results,
+  parametric tables, goal seek and optimisation, plots, cycle flowsheet,
+  KPIs and states, then each component with its streams, results and
+  charts). Paper size and orientation and the sections are selectable and
+  kept with the project; tables are set densely (several columns for long
+  tables, column groups for wide ones).
 
 ### Fixed
 - XY plots whose x values go back and forth (two-input parametric tables)

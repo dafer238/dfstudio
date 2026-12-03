@@ -570,6 +570,33 @@ a byte order mark, so units such as `°C` or `m³` read correctly.
 kept with the project). Parametric tables, goal seek and optimisation
 appear once they have been run in the session.
 
+### 7.2 Report (Export > Report (PDF)…)
+
+A vector PDF of the whole project, written directly (no LaTeX or other
+tool), with the sections in the order the model is built, studied and
+solved:
+
+1. **Equations**, with line numbers (comments in grey);
+2. **Initial values**: the guesses and bounds set;
+3. **Results**: every variable (value, unit, role) and the arrays table;
+4. **Parametric tables**;
+5. **Goal seek and optimisation**: results and the convergence plot;
+6. **Plots** of the Plots tab, in the current plot style (section 9);
+7. **Cycle**: the flowsheet, the KPIs and the States table;
+8. **Components**: for each component, its streams, its results by
+   section and its charts (T-s, T-Q, energy chain).
+
+The window sets the paper (A4, A3, A5, Letter, Legal), the orientation and
+the sections (all by default); the choices are kept with the project.
+Sections follow one another without page breaks, so short ones share a
+page; long narrow tables (the variables) are set in two or three columns,
+and tables wider than the page are split into groups of columns that
+repeat the first one. Values are in the display units and decimals of the
+tables in the app, and variable names are typeset as on screen. Pages
+carry the project name and *page / pages* at the foot. The cycle's
+*Export PDF report…* button (Diagram settings) still writes the one-page
+flowsheet report.
+
 ## 8. Studies
 
 The **Analysis** tab has two sub-tabs.

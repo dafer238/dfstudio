@@ -52,6 +52,9 @@ pub struct Table {
     pub rows: Vec<Vec<Cell>>,
     /// Lines under the title (method, notes, warnings).
     pub notes: Vec<String>,
+    /// Rows that are group headings (their first cell names the group);
+    /// used by the PDF report.
+    pub groups: Vec<usize>,
 }
 
 impl Table {

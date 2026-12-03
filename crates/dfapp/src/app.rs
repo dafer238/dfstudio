@@ -189,6 +189,9 @@ pub struct Settings {
     /// Export > Tables: which groups of tables to write.
     #[serde(default)]
     pub tables_include: crate::tables::Include,
+    /// Export > Report: page and sections.
+    #[serde(default)]
+    pub report: crate::report::ReportOpts,
 }
 
 fn default_decimals() -> u8 {
@@ -266,6 +269,7 @@ impl Default for Settings {
             decimals: default_decimals(),
             export: Default::default(),
             tables_include: Default::default(),
+            report: Default::default(),
         }
     }
 }
@@ -297,6 +301,8 @@ pub struct DfApp {
     export: Option<dfcore::ees_export::Export>,
     /// Figure export window.
     fig_export: Option<crate::export_ui::ExportWindow>,
+    /// Export > Report window open.
+    report_open: bool,
     /// Variable under study (canonical name): highlighted in the editor and
     /// analysed in the Dependencies view.
     focus: Option<String>,
@@ -381,6 +387,7 @@ impl DfApp {
             show_files: false,
             export: None,
             fig_export: None,
+            report_open: false,
             focus: None,
             eq_view: EqView::Editor,
             sol_view: SolView::Variables,
@@ -976,6 +983,174 @@ impl DfApp {
         }
     }
 
+    /// Everything the report shows, in the current plot style.
+    fn report_content(&mut self) -> Option<crate::report::Content> {
+        use crate::figplot::{mm_to_pt, render, Lbl, PlotSpec, SeriesSpec};
+        let a = self.analysis.clone()?;
+        let opts = self.s.report.clone();
+        let st = self.s.plots.style.clone();
+        let size = (mm_to_pt(st.width_mm), mm_to_pt(st.height_mm));
+        let book = {
+            let role = |i: usize| Role::of(&a, i).tag();
+            let src = crate::tables::Source {
+                a: &a,
+                units: &self.units,
+                script: &self.s.text,
+                init: &self.s.init,
+                tables: &self.s.tables,
+                opt: &self.s.opt,
+                opt_result: self.studies.opt_result.as_ref(),
+                opt_vars: &self.studies.opt_units,
+                goal: self.studies.goal_result.as_deref(),
+                cycle: &self.s.cycle,
+                role: &role,
+            };
+            crate::tables::collect(&src, opts.include())
+        };
+        let mut plots = Vec::new();
+        if opts.plots {
+            let defs = self.s.plots.plots.clone();
+            let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
+            for def in defs.iter().filter(|d| d.kind != crate::plots::PlotKind::Surface) {
+                if let Some(spec) = self.plots.spec(def, &inp, &st, false) {
+                    plots.push((def.name.clone(), render(&spec, &st, size.0, size.1)));
+                }
+            }
+        }
+        let opt_plot = match (&self.studies.opt_result, self.s.report.studies) {
+            (Some(r), true) => a.model.var(&self.s.opt.objective).map(|v| {
+                let (mu, du) = crate::studies_ui::conv(&a.model, &self.units, v);
+                let pts: Vec<[f64; 2]> = r.history.iter().enumerate().filter(|(_, x)| x.is_finite()).map(|(i, x)| [i as f64 + 1.0, mu.convert(*x, &du)]).collect();
+                let mut y = vec![Lbl::Name(format!("best {}", self.s.opt.objective))];
+                if !du.symbol.is_empty() && du.symbol != "-" {
+                    y = vec![Lbl::Text("best ".into()), Lbl::Name(self.s.opt.objective.clone()), Lbl::Text(" [".into()), Lbl::Unit(du.symbol.clone()), Lbl::Text("]".into())];
+                }
+                let spec = PlotSpec {
+                    x_label: vec![Lbl::Text("evaluation".into())],
+                    y_label: y,
+                    series: vec![SeriesSpec::line(pts, st.color(0), st.line_pt)],
+                    grid: st.grid,
+                    ..Default::default()
+                };
+                render(&spec, &st, size.0, size.1)
+            }),
+            _ => None,
+        };
+        let has_cycle = self.s.cycle.comps.iter().any(|c| c.kind != crate::cycle::Kind::Label) && a.solution.is_some();
+        let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
+        let diagram = if opts.cycle && has_cycle { crate::cycle::diagram_figure(&self.s.cycle, &inp, 1.0) } else { None };
+        let mut charts = Vec::new();
+        if opts.components && opts.component_charts && has_cycle {
+            for (id, _, _) in crate::cycle::component_order(&self.s.cycle) {
+                let r = crate::components::report(&self.s.cycle, &inp, id, self.s.cycle.path_diagram);
+                let figs: Vec<crate::figure::Figure> =
+                    r.charts.iter().filter(|c| c.missing.is_empty()).map(|ch| render(&crate::components::chart_spec(ch, &st), &st, size.0, size.1)).collect();
+                if !figs.is_empty() {
+                    charts.push((r.title.clone(), figs));
+                }
+            }
+        }
+        let name = self.s.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string());
+        let title = name.or_else(|| (!self.s.cycle.title.trim().is_empty()).then(|| self.s.cycle.title.clone())).unwrap_or_else(|| "DeltaF Studio project".into());
+        let status = match &a.solution {
+            Some(s) if s.converged => format!("solved, max. residual {:.1e}", s.max_residual),
+            Some(_) => "solution NOT converged".into(),
+            None => "not solved".into(),
+        };
+        let subtitle = format!("Unit system: {}   ·   {} equations, {} variables   ·   {status}", a.model.unit_system.name, a.model.eqs.len(), a.model.vars.len());
+        Some(crate::report::Content { title, subtitle, script: self.s.text.clone(), book, plots, opt_plot, diagram, charts })
+    }
+
+    /// Export > Report window: page, sections, save.
+    fn report_window(&mut self, ctx: &egui::Context) {
+        if !self.report_open {
+            return;
+        }
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("Export report (PDF)").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            let r = &mut self.s.report;
+            egui::Grid::new("report_page").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Paper");
+                egui::ComboBox::from_id_salt("report_paper").selected_text(r.paper.label()).show_ui(ui, |ui| {
+                    for p in crate::report::Paper::ALL {
+                        ui.selectable_value(&mut r.paper, p, p.label());
+                    }
+                });
+                ui.end_row();
+                ui.label("Orientation");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut r.landscape, false, "portrait");
+                    ui.selectable_value(&mut r.landscape, true, "landscape");
+                });
+                ui.end_row();
+            });
+            ui.separator();
+            ui.label(RichText::new("Sections, in this order").strong());
+            ui.checkbox(&mut r.equations, "Equations");
+            ui.checkbox(&mut r.initial, "Initial values (guesses and bounds)");
+            ui.checkbox(&mut r.results, "Results: variables and arrays");
+            ui.checkbox(&mut r.parametric, "Parametric tables");
+            ui.checkbox(&mut r.studies, "Goal seek and optimisation");
+            ui.checkbox(&mut r.plots, "Plots (in the current plot style)");
+            ui.checkbox(&mut r.cycle, "Cycle: flowsheet, KPIs and states");
+            ui.checkbox(&mut r.components, "Components: streams and results");
+            ui.add_enabled_ui(r.components, |ui| {
+                ui.indent("charts", |ui| {
+                    ui.checkbox(&mut r.component_charts, "with their charts (T-s, T-Q, energy chain)");
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("all").clicked() {
+                    *r = crate::report::ReportOpts { paper: r.paper, landscape: r.landscape, ..Default::default() };
+                }
+                if ui.small_button("none").clicked() {
+                    *r = crate::report::ReportOpts {
+                        paper: r.paper,
+                        landscape: r.landscape,
+                        equations: false,
+                        initial: false,
+                        results: false,
+                        parametric: false,
+                        studies: false,
+                        plots: false,
+                        cycle: false,
+                        components: false,
+                        component_charts: false,
+                    };
+                }
+            });
+            ui.label(RichText::new("Values in display units and decimals (View > Numbers). Parametric tables and studies appear once run in this session.").small().weak());
+            ui.separator();
+            save = ui.add_enabled(self.analysis.is_some(), egui::Button::new(RichText::new("Save PDF…").strong())).clicked();
+        });
+        if save {
+            self.save_report();
+        }
+        self.report_open = open;
+    }
+
+    fn save_report(&mut self) {
+        let Some(c) = self.report_content() else {
+            self.status = "Nothing to report yet: solve the model first".into();
+            return;
+        };
+        let mut d = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{}_report.pdf", crate::export_ui::stem(&c.title)));
+        if let Some(dir) = &self.s.export.dir {
+            d = d.set_directory(dir);
+        }
+        if let Some(p) = d.save_file() {
+            let bytes = crate::report::build(&c, &self.s.report);
+            self.status = match std::fs::write(&p, bytes) {
+                Ok(()) => {
+                    self.s.export.dir = p.parent().map(|d| d.to_path_buf());
+                    format!("Report written to {}", p.display())
+                }
+                Err(e) => format!("Cannot write {}: {e}", p.display()),
+            };
+        }
+    }
+
     fn export_menu(&mut self, ui: &mut egui::Ui) {
         use crate::figure::Format;
         let cur = self.current_figure();
@@ -1017,6 +1192,10 @@ impl DfApp {
                 }
             }
         });
+        ui.separator();
+        if crate::icons::menu_item(ui, "report", "Report (PDF)…", "").on_hover_text("Equations, results, tables, studies, plots, cycle and components in one PDF").clicked() {
+            self.report_open = true;
+        }
         ui.separator();
         ui.label(egui::RichText::new("All tables, in display units and decimals").small().weak());
         ui.add_enabled_ui(self.analysis.is_some(), |ui| {
@@ -2599,6 +2778,7 @@ impl eframe::App for DfApp {
             self.figure_request(t, req, &ctx);
         }
         self.figure_window(&ctx);
+        self.report_window(&ctx);
         // drag and drop a project or script onto the window
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) {
             self.load_path(p);
