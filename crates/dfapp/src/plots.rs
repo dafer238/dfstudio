@@ -5,6 +5,8 @@
 
 use crate::analysis::Analysis;
 use crate::editor::fmt_num;
+use crate::figplot::{owned, Lbl, PlotSpec, SeriesSpec, TextSpec};
+use crate::plotstyle::{PlotStyle, SCREEN_PX_PER_PT};
 use crate::studies_ui::{conv, ParamTable, StudiesUi};
 use crate::varname::{self, Seg};
 use dfcore::diagrams;
@@ -49,14 +51,19 @@ pub enum LineKind {
     Dashed,
     Dotted,
     None,
+    DashDot,
 }
 
 impl LineKind {
-    const ALL: [LineKind; 4] = [LineKind::Solid, LineKind::Dashed, LineKind::Dotted, LineKind::None];
+    const ALL: [LineKind; 5] = [LineKind::Solid, LineKind::Dashed, LineKind::Dotted, LineKind::DashDot, LineKind::None];
+    /// Line cycle of the journal styles (matplotlib's '-', '--', ':', '-.').
+    pub const CYCLE: [LineKind; 4] = [LineKind::Solid, LineKind::Dashed, LineKind::Dotted, LineKind::DashDot];
     fn egui(self) -> LineStyle {
+        // egui_plot has no dash-dot: a short dash stands for it on screen
         match self {
             LineKind::Dashed => LineStyle::Dashed { length: 8.0 },
             LineKind::Dotted => LineStyle::Dotted { spacing: 5.0 },
+            LineKind::DashDot => LineStyle::Dashed { length: 3.0 },
             _ => LineStyle::Solid,
         }
     }
@@ -65,7 +72,17 @@ impl LineKind {
             LineKind::Solid => "-",
             LineKind::Dashed => "--",
             LineKind::Dotted => ":",
+            LineKind::DashDot => "-.",
             LineKind::None => "none",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            LineKind::Solid => "Solid",
+            LineKind::Dashed => "Dashed",
+            LineKind::Dotted => "Dotted",
+            LineKind::DashDot => "Dash-dot",
+            LineKind::None => "None",
         }
     }
 }
@@ -83,6 +100,8 @@ pub enum Marker {
 }
 
 impl Marker {
+    /// Marker cycle of the journal styles.
+    pub const CYCLE: [Marker; 7] = [Marker::Circle, Marker::Square, Marker::Up, Marker::Diamond, Marker::Down, Marker::Cross, Marker::Plus];
     const ALL: [Marker; 8] = [Marker::None, Marker::Circle, Marker::Square, Marker::Diamond, Marker::Up, Marker::Down, Marker::Cross, Marker::Plus];
     fn egui(self) -> Option<MarkerShape> {
         Some(match self {
@@ -180,22 +199,31 @@ pub struct Series {
     pub y2: bool,
 }
 
-/// Colour cycle (Okabe & Ito 2008, colour-blind safe).
-const PALETTE: [[u8; 3]; 8] = [[0, 114, 178], [213, 94, 0], [0, 158, 115], [204, 121, 167], [230, 159, 0], [86, 180, 233], [240, 228, 66], [0, 0, 0]];
-
 impl Series {
+    /// The `k`-th series of a plot in the default style.
     pub(crate) fn new(y: &str, k: usize) -> Self {
-        Series {
-            y: y.into(),
-            label: String::new(),
-            color: PALETTE[k % PALETTE.len()],
-            marker_color: None,
-            width: 1.8,
-            line: LineKind::Solid,
-            marker: Marker::Circle,
-            size: 3.0,
-            y2: false,
-        }
+        Series::styled(y, k, &PlotStyle::default())
+    }
+    /// The `k`-th series of a plot: colour, line kind, marker and widths
+    /// from the style's cycles.
+    pub(crate) fn styled(y: &str, k: usize, st: &PlotStyle) -> Self {
+        let mut s =
+            Series { y: y.into(), label: String::new(), color: [0, 0, 0], marker_color: None, width: 1.0, line: LineKind::Solid, marker: Marker::Circle, size: 2.0, y2: false };
+        s.restyle(k, st);
+        s
+    }
+    /// Take the look of the `k`-th series of a style.
+    pub(crate) fn restyle(&mut self, k: usize, st: &PlotStyle) {
+        self.color = st.color(k);
+        self.marker_color = None;
+        self.width = st.line_pt;
+        self.size = st.marker_pt;
+        self.line = if st.cycle_lines { LineKind::CYCLE[k % LineKind::CYCLE.len()] } else { LineKind::Solid };
+        self.marker = match (st.markers, st.cycle_markers) {
+            (false, _) => Marker::None,
+            (true, false) => Marker::Circle,
+            (true, true) => Marker::CYCLE[k % Marker::CYCLE.len()],
+        };
     }
     fn color32(&self) -> Color32 {
         Color32::from_rgb(self.color[0], self.color[1], self.color[2])
@@ -216,6 +244,29 @@ impl Series {
         } else {
             self.color32()
         }
+    }
+}
+
+/// Colour of the isobars of property diagrams.
+const ISOBAR: [u8; 3] = [120, 150, 190];
+
+fn lbl_parts(parts: &[(String, Part)]) -> Vec<Lbl> {
+    parts
+        .iter()
+        .map(|(t, k)| match k {
+            Part::Text => Lbl::Text(t.clone()),
+            Part::Name => Lbl::Name(t.clone()),
+            Part::Unit => Lbl::Unit(t.clone()),
+        })
+        .collect()
+}
+
+/// The user's label as written, else the automatic one.
+fn user_or(user: &str, auto: Vec<Lbl>) -> Vec<Lbl> {
+    if user.is_empty() {
+        auto
+    } else {
+        vec![Lbl::Text(user.into())]
     }
 }
 
@@ -380,6 +431,25 @@ impl PlotDef {
 pub struct PlotsState {
     pub plots: Vec<PlotDef>,
     pub sel: usize,
+    /// How the plots look and are exported (absent before 1.6).
+    #[serde(default)]
+    pub style: PlotStyle,
+}
+
+impl PlotsState {
+    /// Apply a style to every plot: each series takes the look of its
+    /// place in the style's cycles (and, with `grid`, plots its grid).
+    pub fn apply_style(&mut self, st: PlotStyle, grid: bool) {
+        for p in &mut self.plots {
+            for (k, s) in p.series.iter_mut().enumerate() {
+                s.restyle(k, &st);
+            }
+            if grid {
+                p.grid = st.grid;
+            }
+        }
+        self.style = st;
+    }
 }
 
 // ------------------------------------------------------------------ data
@@ -705,6 +775,15 @@ fn auto_map(inp: &PlotInputs) -> StateMap {
 pub struct PlotsUi {
     cache: HashMap<String, Arc<PropData>>,
     message: String,
+    /// Visible region of each plot (by name) at the last frame, in data
+    /// units: (x0, x1, y0, y1) and the secondary axis' range.
+    views: HashMap<String, ([f64; 4], Option<[f64; 2]>)>,
+    /// Export or copy asked for by the buttons above the plot.
+    pub request: Option<crate::export_ui::Request>,
+}
+
+fn c32(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
 }
 
 fn tx(v: f64, log: bool) -> f64 {
@@ -873,7 +952,8 @@ impl PlotsUi {
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| self.side(ui, st, inp));
         });
-        let Some(def) = st.plots.get_mut(st.sel) else {
+        let PlotsState { plots, sel, style } = st;
+        let Some(def) = plots.get_mut(*sel) else {
             ui.centered_and_justified(|ui| ui.label("Add a plot with the buttons on the left."));
             return;
         };
@@ -887,11 +967,33 @@ impl PlotsUi {
                     return;
                 }
             }
-            match def.kind {
-                PlotKind::XY => self.xy(ui, def, inp),
-                PlotKind::Property => self.property(ui, def, inp),
-                PlotKind::Surface => self.surface(ui, def, inp),
-            }
+            ui.horizontal(|ui| {
+                if def.kind != PlotKind::Surface {
+                    if crate::icons::button(ui, "download", "Export…").on_hover_text("Export as SVG, PDF, EMF, PNG or JPEG, with a preview of the result").clicked() {
+                        self.request = Some(crate::export_ui::Request::Dialog);
+                    }
+                    if crate::icons::button(ui, "copy", "Copy").on_hover_text(crate::export_ui::COPY_HINT).clicked() {
+                        self.request = Some(crate::export_ui::Request::Copy);
+                    }
+                }
+                ui.label(RichText::new(format!("Style: {}", style.preset.label())).weak().small()).on_hover_text("View > Plot style");
+            });
+            // the plot on the style's background, with matching text and axes
+            let ink = style.ink();
+            let bg = Color32::from_rgb(ink.bg[0], ink.bg[1], ink.bg[2]);
+            ui.painter().rect_filled(ui.available_rect_before_wrap(), 4.0, bg);
+            ui.scope(|ui| {
+                let mut v = if style.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+                v.extreme_bg_color = bg;
+                v.panel_fill = bg;
+                v.window_fill = bg;
+                ui.style_mut().visuals = v;
+                match def.kind {
+                    PlotKind::XY => self.xy(ui, def, inp, style),
+                    PlotKind::Property => self.property(ui, def, inp, style),
+                    PlotKind::Surface => self.surface(ui, def, inp),
+                }
+            });
         });
     }
 
@@ -901,6 +1003,7 @@ impl PlotsUi {
             let n = st.plots.len() + 1;
             if ui.button("+ XY plot").clicked() {
                 let mut d = PlotDef::new(format!("Plot {n}"), PlotKind::XY);
+                d.grid = st.style.grid;
                 if inp.tables.iter().all(|t| t.rows() == 0) {
                     d.source = Source::Arrays;
                 }
@@ -909,6 +1012,7 @@ impl PlotsUi {
             }
             if ui.button("+ Property diagram").clicked() {
                 let mut d = PlotDef::new(format!("Diagram {n}"), PlotKind::Property);
+                d.grid = st.style.grid;
                 d.fluid = detect_fluid(inp.script).unwrap_or_else(|| "Water".into());
                 d.map = auto_map(inp);
                 st.plots.push(d);
@@ -950,6 +1054,7 @@ impl PlotsUi {
             st.plots.remove(i);
             st.sel = st.sel.min(st.plots.len().saturating_sub(1));
         }
+        let style = st.style.clone();
         let Some(def) = st.plots.get_mut(st.sel) else {
             return;
         };
@@ -983,27 +1088,10 @@ impl PlotsUi {
         });
         ui.separator();
         match def.kind {
-            PlotKind::XY => self.xy_side(ui, def, inp),
+            PlotKind::XY => self.xy_side(ui, def, inp, &style),
             PlotKind::Property => self.property_side(ui, def, inp),
             PlotKind::Surface => self.surface_side(ui, def, inp),
         }
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Export Python…").on_hover_text("Self-contained matplotlib script with the data embedded").clicked() {
-                let code = self.python(def, inp);
-                let name = format!("{}.py", def.name.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "_"));
-                if let Some(p) = rfd::FileDialog::new().add_filter("Python", &["py"]).set_file_name(&name).save_file() {
-                    self.message = match std::fs::write(&p, code) {
-                        Ok(()) => format!("Saved {}", p.display()),
-                        Err(e) => format!("Could not save: {e}"),
-                    };
-                }
-            }
-            if ui.button("Copy Python").clicked() {
-                ui.ctx().copy_text(self.python(def, inp));
-                self.message = "Python script copied to the clipboard.".into();
-            }
-        });
         if !self.message.is_empty() {
             ui.label(RichText::new(&self.message).weak());
         }
@@ -1011,7 +1099,7 @@ impl PlotsUi {
 
     // ---------------------------------------------------------- XY
 
-    fn xy_side(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
+    fn xy_side(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, style: &PlotStyle) {
         egui::ComboBox::from_label("Data").selected_text(def.source.label()).show_ui(ui, |ui| {
             for s in Source::ALL {
                 ui.selectable_value(&mut def.source, s, s.label());
@@ -1043,12 +1131,12 @@ impl PlotsUi {
                 });
                 ui.horizontal(|ui| {
                     ui.color_edit_button_srgb(&mut s.color).on_hover_text("Line colour");
-                    egui::ComboBox::from_id_salt("line").width(70.0).selected_text(format!("{:?}", s.line)).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("line").width(70.0).selected_text(s.line.label()).show_ui(ui, |ui| {
                         for l in LineKind::ALL {
-                            ui.selectable_value(&mut s.line, l, format!("{l:?}"));
+                            ui.selectable_value(&mut s.line, l, l.label());
                         }
                     });
-                    ui.add(egui::DragValue::new(&mut s.width).range(0.5..=6.0).speed(0.1).prefix("w "));
+                    ui.add(egui::DragValue::new(&mut s.width).range(0.25..=6.0).speed(0.05).prefix("w ").suffix(" pt")).on_hover_text("Line width in points (as exported)");
                 });
                 ui.horizontal(|ui| {
                     let mut mc = s.marker_rgb();
@@ -1068,7 +1156,7 @@ impl PlotsUi {
                             ui.selectable_value(&mut s.marker, mk, format!("{mk:?}"));
                         }
                     });
-                    ui.add(egui::DragValue::new(&mut s.size).range(1.0..=10.0).speed(0.1).prefix("size "));
+                    ui.add(egui::DragValue::new(&mut s.size).range(0.5..=10.0).speed(0.05).prefix("size ").suffix(" pt")).on_hover_text("Marker radius in points (as exported)");
                     ui.add(egui::TextEdit::singleline(&mut s.label).hint_text("legend").desired_width(80.0));
                 });
                 ui.checkbox(&mut s.y2, "Right y axis").on_hover_text("Plot this series against a secondary y axis (e.g. efficiencies next to powers)");
@@ -1080,11 +1168,11 @@ impl PlotsUi {
         }
         if ui.button("+ series").clicked() {
             let next = names.iter().find(|n| **n != def.x && !def.series.iter().any(|s| &s.y == *n)).cloned().unwrap_or_else(|| names[0].clone());
-            def.series.push(Series::new(&next, def.series.len()));
+            def.series.push(Series::styled(&next, def.series.len(), style));
         }
     }
 
-    fn xy(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
+    fn xy(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, style: &PlotStyle) {
         let cols = columns(def.source, def.table, inp);
         let xc = find(&cols, &def.x);
         let (lx, ly) = (def.log_x, def.log_y);
@@ -1169,13 +1257,14 @@ impl PlotsUi {
                 if hidden.contains(&name) {
                     continue;
                 }
+                let (lc, mc) = (c32(style.show(s.color)), c32(style.show(s.marker_rgb())));
                 if s.line != LineKind::None {
-                    pu.line(Line::new(name.clone(), p.clone()).color(s.color32()).width(s.width).style(s.line.egui()));
+                    pu.line(Line::new(name.clone(), p.clone()).color(lc).width(s.width * SCREEN_PX_PER_PT).style(s.line.egui()));
                 }
                 if let Some(shape) = s.marker.egui() {
-                    pu.points(Points::new(name.clone(), p.clone()).shape(shape).radius(s.size).color(s.marker32()).filled(true));
+                    pu.points(Points::new(name.clone(), p.clone()).shape(shape).radius(s.size * SCREEN_PX_PER_PT).color(mc).filled(true));
                 }
-                hov.push((name, s.key32(), p, s.y2));
+                hov.push((name, if s.line == LineKind::None { mc } else { lc }, p, s.y2));
             }
             let series: Vec<HoverSeries> = hov.iter().map(|h| (h.0.clone(), h.1, h.2.as_slice())).collect();
             let (x, _, rows) = hover_readout(pu, &series, &[])?;
@@ -1197,6 +1286,12 @@ impl PlotsUi {
             Some((fmt_num(if lx { 10f64.powf(x) } else { x }), rows))
         });
         let frame = *r.transform.frame();
+        let bd = r.transform.bounds();
+        let back = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
+        self.views.insert(
+            def.name.clone(),
+            ([back(bd.min()[0], lx), back(bd.max()[0], lx), back(bd.min()[1], ly), back(bd.max()[1], ly)], has_y2.then(|| [(bd.min()[1] - a2) / b2, (bd.max()[1] - a2) / b2])),
+        );
         if let Some((x, rows)) = r.inner {
             if r.response.hovered() {
                 hover_tooltip(r.response, format!("{} = {x}", x_name), &rows);
@@ -1290,7 +1385,7 @@ impl PlotsUi {
         d
     }
 
-    fn property(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
+    fn property(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, style: &PlotStyle) {
         let data = self.prop_data(def, inp);
         let (xk, yk) = def.diagram.axes();
         let (lx, ly) = (def.log_x, def.log_y);
@@ -1318,7 +1413,7 @@ impl PlotsUi {
         let labels = def.labels;
         let plot = plot.show_x(false).show_y(false);
         let r = plot.show(ui, |pu| {
-            let dome = Color32::from_gray(90);
+            let dome = c32(style.ink().aux);
             pu.line(Line::new("Saturated liquid", pts(&data.liquid, lx, ly)).color(dome).width(1.6));
             pu.line(Line::new("Saturated vapour", pts(&data.vapor, lx, ly)).color(dome).width(1.6));
             if let Some(c) = data.critical {
@@ -1326,15 +1421,16 @@ impl PlotsUi {
             }
             for (label, c) in data.isobars.iter() {
                 let p = pts(c, lx, ly);
-                let col = Color32::from_rgb(120, 150, 190);
+                let col = c32(ISOBAR);
                 pu.line(Line::new(format!("P = {label}"), p.clone()).color(col).width(0.9).style(LineStyle::Dashed { length: 6.0 }));
                 if let Some(last) = p.last() {
                     pu.text(Text::new("", PlotPoint::new(last[0], last[1]), RichText::new(label).small()).color(col).anchor(egui::Align2::LEFT_BOTTOM));
                 }
             }
-            let cyc = Color32::from_rgb(213, 94, 0);
+            let cyc = c32(style.show(style.color(0)));
+            let cyc_w = style.line_pt * 1.2 * SCREEN_PX_PER_PT;
             for (k, p) in data.paths.iter().enumerate() {
-                pu.line(Line::new(if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }, pts(p, lx, ly)).color(cyc).width(2.2));
+                pu.line(Line::new(if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }, pts(p, lx, ly)).color(cyc).width(cyc_w));
             }
             if labels {
                 for (m, t) in &data.process_labels {
@@ -1345,7 +1441,7 @@ impl PlotsUi {
                 }
             }
             let sp: Vec<[f64; 2]> = pts(&data.states.iter().map(|s| s.1).collect::<Vec<_>>(), lx, ly);
-            pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(4.0).color(cyc).filled(true));
+            pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(style.marker_pt * 1.4 * SCREEN_PX_PER_PT).color(cyc).filled(true));
             if labels {
                 for (k, s) in &data.states {
                     let p = [tx(s[0], lx), tx(s[1], ly)];
@@ -1370,6 +1466,9 @@ impl PlotsUi {
             };
             Some((head, rows.into_iter().map(|(n, c, y)| (n, c, fmt_num(back(y, ly)))).collect::<Vec<_>>()))
         });
+        let bd = r.transform.bounds();
+        let back = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
+        self.views.insert(def.name.clone(), ([back(bd.min()[0], lx), back(bd.max()[0], lx), back(bd.min()[1], ly), back(bd.max()[1], ly)], None));
         if let Some((head, rows)) = r.inner {
             if r.response.hovered() {
                 hover_tooltip(r.response, head, &rows);
@@ -1438,12 +1537,116 @@ impl PlotsUi {
         draw3d(ui.painter_at(rect), rect, &data, &labels, def, ui.visuals().text_color());
     }
 
+    // ---------------------------------------------------------- figure export
+
+    /// The plot as a figure description for export; `zoomed`: the region
+    /// shown on screen, else all the data. `None` for 3D plots.
+    pub fn spec(&mut self, def: &PlotDef, inp: &PlotInputs, style: &PlotStyle, zoomed: bool) -> Option<PlotSpec> {
+        let mut spec = match def.kind {
+            PlotKind::XY => self.xy_spec(def, inp),
+            PlotKind::Property => self.property_spec(def, inp, style),
+            PlotKind::Surface => return None,
+        };
+        if zoomed {
+            if let Some((v, v2)) = self.views.get(&def.name) {
+                spec.view = Some(*v);
+                spec.view_y2 = *v2;
+            }
+        }
+        Some(spec)
+    }
+
+    fn xy_spec(&self, def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
+        let cols = columns(def.source, def.table, inp);
+        let xc = find(&cols, &def.x);
+        let has_y2 = def.series.iter().any(|s| s.y2);
+        let mut spec = PlotSpec { title: def.title.clone(), log_x: def.log_x, log_y: def.log_y, legend: def.legend, grid: def.grid, ..Default::default() };
+        spec.x_label = user_or(&def.x_label, xc.map(|c| lbl_parts(&axis_parts(&[c]))).unwrap_or_default());
+        spec.y_label = user_or(&def.y_label, lbl_parts(&axis_parts(&axis_cols(def, &cols, false))));
+        if has_y2 {
+            spec.y2_label = user_or(&def.y2_label, lbl_parts(&axis_parts(&axis_cols(def, &cols, true))));
+        }
+        let Some(xc) = xc else { return spec };
+        for s in &def.series {
+            let Some(yc) = find(&cols, &s.y) else { continue };
+            let name = series_name(s, yc, has_y2);
+            spec.series.push(SeriesSpec {
+                label: owned(&varname::head_segs(&name)),
+                pts: xc.values.iter().zip(&yc.values).map(|(x, y)| [*x, *y]).collect(),
+                color: s.color,
+                width: s.width,
+                line: s.line,
+                marker: s.marker,
+                marker_color: s.marker_rgb(),
+                size: s.size,
+                y2: s.y2,
+                legend: true,
+            });
+        }
+        spec
+    }
+
+    fn property_spec(&mut self, def: &PlotDef, inp: &PlotInputs, style: &PlotStyle) -> PlotSpec {
+        let data = self.prop_data(def, inp);
+        let (xk, yk) = def.diagram.axes();
+        let ink = style.ink();
+        let mut spec = PlotSpec { title: def.title.clone(), log_x: def.log_x, log_y: def.log_y, legend: def.legend, grid: def.grid, ..Default::default() };
+        let auto = |user: &str, k: Key, unit: &str| if user.is_empty() { owned(&varname::head_segs(&format!("{} [{unit}]", key_name(k)))) } else { vec![Lbl::Text(user.into())] };
+        spec.x_label = auto(&def.x_label, xk, &data.x_unit);
+        spec.y_label = auto(&def.y_label, yk, &data.y_unit);
+        let dome_w = (style.line_pt * 0.8).max(0.5);
+        let mut liq = SeriesSpec::line(data.liquid.clone(), ink.aux, dome_w);
+        liq.label = vec![Lbl::Text("Saturation curve".into())];
+        liq.legend = true;
+        spec.series.push(liq);
+        spec.series.push(SeriesSpec::line(data.vapor.clone(), ink.aux, dome_w));
+        if let Some(c) = data.critical {
+            let mut cp = SeriesSpec::line(vec![c], ink.aux, 0.0);
+            cp.line = LineKind::None;
+            cp.marker = Marker::Diamond;
+            cp.size = style.marker_pt;
+            spec.series.push(cp);
+        }
+        for (label, c) in &data.isobars {
+            let mut s = SeriesSpec::line(c.clone(), ISOBAR, (style.line_pt * 0.6).max(0.4));
+            s.line = LineKind::Dashed;
+            spec.series.push(s);
+            let finite = |p: &&[f64; 2]| tx(p[0], def.log_x).is_finite() && tx(p[1], def.log_y).is_finite();
+            if let Some(last) = c.iter().rev().find(finite) {
+                spec.texts.push(TextSpec { at: *last, text: label.clone(), color: Some(ISOBAR), above: true, bold: false, rel: 0.75 });
+            }
+        }
+        let cyc = style.color(0);
+        for (k, p) in data.paths.iter().enumerate() {
+            let mut s = SeriesSpec::line(p.clone(), cyc, style.line_pt * 1.2);
+            if k == 0 {
+                s.label = vec![Lbl::Text("Cycle".into())];
+                s.legend = true;
+            }
+            spec.series.push(s);
+        }
+        let mut st = SeriesSpec::line(data.states.iter().map(|s| s.1).collect(), cyc, 0.0);
+        st.line = LineKind::None;
+        st.marker = Marker::Circle;
+        st.size = style.marker_pt * 1.4;
+        spec.series.push(st);
+        if def.labels {
+            for (m, t) in &data.process_labels {
+                spec.texts.push(TextSpec { at: *m, text: t.clone(), color: Some(cyc), above: false, bold: false, rel: 0.75 });
+            }
+            for (k, s) in &data.states {
+                spec.texts.push(TextSpec { at: *s, text: k.to_string(), color: None, above: true, bold: true, rel: 0.9 });
+            }
+        }
+        spec
+    }
+
     // ---------------------------------------------------------- Python export
 
-    pub fn python(&mut self, def: &PlotDef, inp: &PlotInputs) -> String {
+    pub fn python(&mut self, def: &PlotDef, inp: &PlotInputs, style: &PlotStyle) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "# Generated by DeltaF Studio: plot '{}'", def.name);
-        s += PY_HEADER;
+        s += &py_header(style);
         let q = |t: &str| format!("tex({:?})", t);
         match def.kind {
             PlotKind::XY => {
@@ -1634,18 +1837,36 @@ fn y2_map(prim: Option<(f64, f64)>, sec: (f64, f64)) -> (f64, f64) {
 /// https://github.com/garrettj403/SciencePlots) when installed, with LaTeX
 /// text only when a LaTeX installation is found; `tex()` escapes the
 /// characters LaTeX treats specially in labels.
+fn py_header(st: &PlotStyle) -> String {
+    use crate::plotstyle::Preset;
+    let styles = match st.preset {
+        Preset::Ieee => "['science', 'ieee']",
+        Preset::Nature => "['science', 'nature']",
+        Preset::Presentation => "['science', 'notebook']",
+        _ => "['science']",
+    };
+    let mut h = format!(
+        "# Plot style of DeltaF Studio: {} (SciencePlots styles {styles})\nSTYLES = {styles}\n# Figure size in inches ({:.1} x {:.1} mm)\nFIGSIZE = ({:.3}, {:.3})\n",
+        st.preset.label(),
+        st.width_mm,
+        st.height_mm,
+        st.width_mm / 25.4,
+        st.height_mm / 25.4
+    );
+    h += PY_HEADER;
+    h
+}
+
 const PY_HEADER: &str = r#"import shutil
 import numpy as np
 import matplotlib.pyplot as plt
 
 try:
     import scienceplots  # noqa: F401  (pip install SciencePlots)
-    plt.style.use(['science'] if shutil.which('latex') else ['science', 'no-latex'])
+    plt.style.use(STYLES if shutil.which('latex') else STYLES + ['no-latex'])
 except ImportError:
     print('SciencePlots is not installed (pip install SciencePlots): using the matplotlib style')
 
-# Figure size in inches: (3.5, 2.6) fits one journal column, (7.0, 4.3) a full page width
-FIGSIZE = (3.5, 2.6)
 USETEX = plt.rcParams['text.usetex']
 
 
@@ -1938,7 +2159,7 @@ mod tests {
         let mut hs = Series::new("h_s", 1);
         (hs.color, hs.marker_color, hs.line, hs.marker) = ([0, 0, 0], Some([255, 0, 0]), LineKind::Dashed, Marker::Square);
         xy.series.push(hs);
-        let py = ui.python(&xy, &inp);
+        let py = ui.python(&xy, &inp, &PlotStyle::default());
         assert!(py.contains("color='#000000', mfc='#ff0000', mec='#ff0000'"), "{py}");
         assert!(py.contains("ax.set_ylabel(tex(\"h h_s [kJ/kg]\"))"), "{py}");
         let cols = columns(Source::Arrays, 0, &inp);
@@ -1994,7 +2215,7 @@ mod tests {
         s3d.z3 = "T".into();
 
         for def in [&xy, &ts, &ph, &s3d] {
-            let py = ui.python(def, &inp);
+            let py = ui.python(def, &inp, &PlotStyle::default());
             assert!(py.contains("plt.show()") && !py.contains("NaN"), "{py}");
             if let Ok(dir) = std::env::var("DF_PY_OUT") {
                 std::fs::write(format!("{dir}/{}.py", def.name), py).unwrap();

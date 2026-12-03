@@ -1706,7 +1706,18 @@ pub fn show_report(ui: &mut egui::Ui, r: &Report, view: Option<usize>, diag: &mu
         if !show(base + i) || (view.is_none() && !ch.missing.is_empty()) {
             continue;
         }
-        ui.strong(&ch.title);
+        ui.horizontal(|ui| {
+            ui.strong(&ch.title);
+            if ch.missing.is_empty() {
+                let id = egui::Id::NULL.with(CHART_REQUEST);
+                if crate::icons::small(ui, "download", "Export this chart (SVG, PDF, EMF, PNG, JPEG)…").clicked() {
+                    ui.data_mut(|d| d.insert_temp(id, (chart_key(ch), crate::export_ui::Request::Dialog)));
+                }
+                if crate::icons::small(ui, "copy", crate::export_ui::COPY_HINT).clicked() {
+                    ui.data_mut(|d| d.insert_temp(id, (chart_key(ch), crate::export_ui::Request::Copy)));
+                }
+            }
+        });
         if ch.key == "process" {
             egui::ComboBox::from_id_salt(("diag", salt, i)).selected_text(diag.label()).show_ui(ui, |ui| {
                 for p in PathDiagram::ALL {
@@ -1724,6 +1735,62 @@ pub fn show_report(ui: &mut egui::Ui, r: &Report, view: Option<usize>, diag: &mu
         ui.add_space(6.0);
     }
     changed
+}
+
+const CHART_REQUEST: &str = "chart_export_request";
+
+/// Export or copy asked for by a chart's buttons in this frame: (chart key,
+/// request).
+pub fn take_chart_request(ui: &egui::Ui) -> Option<(String, crate::export_ui::Request)> {
+    ui.data_mut(|d| d.remove_temp(egui::Id::NULL.with(CHART_REQUEST)))
+}
+
+/// Identity of a chart within a report.
+pub fn chart_key(ch: &Chart) -> String {
+    if ch.key.is_empty() {
+        ch.title.clone()
+    } else {
+        ch.key.to_string()
+    }
+}
+
+/// A chart as a figure description, drawn with the plot style.
+pub fn chart_spec(ch: &Chart, style: &crate::plotstyle::PlotStyle) -> crate::figplot::PlotSpec {
+    use crate::figplot::{owned, Lbl, PlotSpec, SeriesSpec, VLineSpec};
+    use crate::plots::{LineKind, Marker};
+    let mut spec = PlotSpec {
+        x_label: owned(&crate::varname::head_segs(&ch.x_label)),
+        y_label: owned(&crate::varname::head_segs(&ch.y_label)),
+        log_y: ch.log_y,
+        bars: ch.bars.clone(),
+        legend: ch.bars.is_empty(),
+        grid: style.grid,
+        ..Default::default()
+    };
+    for l in &ch.lines {
+        let aux = l.name.starts_with("saturated");
+        let mut s = SeriesSpec::line(l.pts.clone(), l.color, if aux { style.line_pt * 0.8 } else { style.line_pt * 1.3 });
+        if l.dashed {
+            s.line = LineKind::Dashed;
+        }
+        if l.markers {
+            s.marker = Marker::Circle;
+            s.size = style.marker_pt * 1.3;
+            if !l.dashed {
+                s.line = LineKind::None;
+            }
+        }
+        // one legend entry for the two branches of the saturation curve
+        if !l.name.is_empty() && !l.name.starts_with("saturated vap") {
+            s.label = vec![Lbl::Text(if l.name.starts_with("saturated liq") { "saturation curve".into() } else { l.name.clone() })];
+            s.legend = true;
+        }
+        spec.series.push(s);
+    }
+    for (x, y, label, c) in &ch.vlines {
+        spec.vlines.push(VLineSpec { x: *x, y: *y, label: label.clone(), color: *c });
+    }
+    spec
 }
 
 /// `fill`: take the remaining height of the panel (a chart shown on its own).

@@ -1,0 +1,291 @@
+//! Plot styles: journal presets in the manner of SciencePlots (Garrett,
+//! 2021, https://github.com/garrettj403/SciencePlots) and colour cycles. A
+//! style sets how plots look in the app (colours, line and marker kinds,
+//! widths, background, grid) and how they are exported (typeface, font
+//! size, ticks, figure size).
+//!
+//! Figure sizes follow the publishers' artwork guidelines: IEEE one column
+//! 3.5 in (88.9 mm); Elsevier one column 90 mm, 1.5 columns 140 mm, two
+//! columns 190 mm; Nature one column 89 mm, two columns 183 mm. Paul Tol's
+//! colour schemes (Tol, 2021, "Colour Schemes", SRON/EPS/TN/09-002) and the
+//! Okabe & Ito (2008) palette remain distinguishable with colour-vision
+//! deficiencies.
+
+use crate::figure::Family;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Preset {
+    #[default]
+    Ieee,
+    Science,
+    Nature,
+    Elsevier,
+    Presentation,
+    /// The look of DeltaF Studio 1.5 and earlier.
+    Classic,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 6] = [Preset::Ieee, Preset::Science, Preset::Nature, Preset::Elsevier, Preset::Presentation, Preset::Classic];
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Ieee => "IEEE",
+            Preset::Science => "Science (SciencePlots)",
+            Preset::Nature => "Nature",
+            Preset::Elsevier => "Elsevier (Energy, Applied Energy…)",
+            Preset::Presentation => "Presentation (slides, posters)",
+            Preset::Classic => "Classic DeltaF Studio",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Preset::Ieee => {
+                "Times 8 pt, one column 88.9 mm (3.5 in); black, red, blue, green with solid, dashed, dotted and dash-dot lines so curves stay apart in greyscale print"
+            }
+            Preset::Science => "Serif 9 pt, 88.9 × 66.7 mm; SciencePlots colours; ticks inside on all four sides",
+            Preset::Nature => "Sans serif 7 pt, one column 89 mm",
+            Preset::Elsevier => "Arial 8 pt, one column 90 mm (1.5 columns 140 mm, two 190 mm); Paul Tol's bright colours",
+            Preset::Presentation => "Sans serif 14 pt, thick lines, 160 × 100 mm, grid",
+            Preset::Classic => "Okabe–Ito colours, grid, the look of DeltaF Studio 1.5",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Palette {
+    #[default]
+    Ieee,
+    Science,
+    Bright,
+    Vibrant,
+    Muted,
+    HighContrast,
+    HighVis,
+    Retro,
+    OkabeIto,
+    Grey,
+}
+
+impl Palette {
+    pub const ALL: [Palette; 10] = [
+        Palette::Ieee,
+        Palette::Science,
+        Palette::Bright,
+        Palette::Vibrant,
+        Palette::Muted,
+        Palette::HighContrast,
+        Palette::HighVis,
+        Palette::Retro,
+        Palette::OkabeIto,
+        Palette::Grey,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Palette::Ieee => "IEEE (black, red, blue, green)",
+            Palette::Science => "Science",
+            Palette::Bright => "Bright (Tol)",
+            Palette::Vibrant => "Vibrant (Tol)",
+            Palette::Muted => "Muted (Tol)",
+            Palette::HighContrast => "High contrast (Tol)",
+            Palette::HighVis => "High visibility",
+            Palette::Retro => "Retro",
+            Palette::OkabeIto => "Okabe–Ito",
+            Palette::Grey => "Greyscale",
+        }
+    }
+    pub fn colors(self) -> &'static [[u8; 3]] {
+        match self {
+            Palette::Ieee => &[[0, 0, 0], [255, 0, 0], [0, 0, 255], [0, 128, 0]],
+            Palette::Science => &[[0x0C, 0x5D, 0xA5], [0x00, 0xB9, 0x45], [0xFF, 0x95, 0x00], [0xFF, 0x2C, 0x00], [0x84, 0x5B, 0x97], [0x47, 0x47, 0x47], [0x9E, 0x9E, 0x9E]],
+            Palette::Bright => &[[0x44, 0x77, 0xAA], [0xEE, 0x66, 0x77], [0x22, 0x88, 0x33], [0xCC, 0xBB, 0x44], [0x66, 0xCC, 0xEE], [0xAA, 0x33, 0x77], [0xBB, 0xBB, 0xBB]],
+            Palette::Vibrant => &[[0xEE, 0x77, 0x33], [0x00, 0x77, 0xBB], [0x33, 0xBB, 0xEE], [0xEE, 0x33, 0x77], [0xCC, 0x33, 0x11], [0x00, 0x99, 0x88], [0xBB, 0xBB, 0xBB]],
+            Palette::Muted => &[
+                [0xCC, 0x66, 0x77],
+                [0x33, 0x22, 0x88],
+                [0xDD, 0xCC, 0x77],
+                [0x11, 0x77, 0x33],
+                [0x88, 0xCC, 0xEE],
+                [0x88, 0x22, 0x55],
+                [0x44, 0xAA, 0x99],
+                [0x99, 0x99, 0x33],
+                [0xAA, 0x44, 0x99],
+            ],
+            Palette::HighContrast => &[[0x00, 0x44, 0x88], [0xDD, 0xAA, 0x33], [0xBB, 0x55, 0x66]],
+            Palette::HighVis => &[[0x0D, 0x49, 0xFB], [0xE6, 0x09, 0x1C], [0x26, 0xEB, 0x47], [0x89, 0x36, 0xDF], [0xFE, 0xC3, 0x2D], [0x25, 0xD7, 0xFD]],
+            Palette::Retro => &[[0x41, 0x65, 0xC0], [0xE7, 0x70, 0xA2], [0x5A, 0xC3, 0xBE], [0x69, 0x69, 0x69], [0xF7, 0x9A, 0x1E], [0xBA, 0x7D, 0xCD]],
+            Palette::OkabeIto => &[[0, 114, 178], [213, 94, 0], [0, 158, 115], [204, 121, 167], [230, 159, 0], [86, 180, 233], [240, 228, 66], [0, 0, 0]],
+            Palette::Grey => &[[0, 0, 0], [90, 90, 90], [150, 150, 150], [40, 40, 40], [120, 120, 120]],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum LegendLoc {
+    /// The corner with the fewest data points under it.
+    #[default]
+    Best,
+    UpperRight,
+    UpperLeft,
+    LowerLeft,
+    LowerRight,
+    /// To the right of the axes.
+    Outside,
+}
+
+impl LegendLoc {
+    pub const ALL: [LegendLoc; 6] = [LegendLoc::Best, LegendLoc::UpperRight, LegendLoc::UpperLeft, LegendLoc::LowerLeft, LegendLoc::LowerRight, LegendLoc::Outside];
+    pub fn label(self) -> &'static str {
+        match self {
+            LegendLoc::Best => "Best",
+            LegendLoc::UpperRight => "Upper right",
+            LegendLoc::UpperLeft => "Upper left",
+            LegendLoc::LowerLeft => "Lower left",
+            LegendLoc::LowerRight => "Lower right",
+            LegendLoc::Outside => "Outside, right",
+        }
+    }
+}
+
+/// How plots look, in the app and when exported.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PlotStyle {
+    /// Preset the style started from (fields may have been changed since).
+    pub preset: Preset,
+    pub palette: Palette,
+    /// New series cycle the line kind (solid, dashed, dotted, dash-dot).
+    pub cycle_lines: bool,
+    /// New series get markers.
+    pub markers: bool,
+    /// New series cycle the marker shape.
+    pub cycle_markers: bool,
+    pub family: Family,
+    /// Font size of the exported figure (pt).
+    pub font_pt: f32,
+    /// Line width of new series (pt).
+    pub line_pt: f32,
+    /// Marker radius of new series (pt).
+    pub marker_pt: f32,
+    /// Width of the axes frame and ticks (pt).
+    pub axes_pt: f32,
+    pub ticks_in: bool,
+    pub minor_ticks: bool,
+    /// Ticks on the top and right axes too.
+    pub mirror_ticks: bool,
+    /// Grid of new plots.
+    pub grid: bool,
+    pub legend_frame: bool,
+    pub legend_loc: LegendLoc,
+    /// Exported figure size (mm).
+    pub width_mm: f32,
+    pub height_mm: f32,
+    /// Dark background (white text and axes).
+    pub dark: bool,
+}
+
+impl Default for PlotStyle {
+    fn default() -> Self {
+        PlotStyle::preset(Preset::default())
+    }
+}
+
+/// Colours of the background, text and axes, and grid.
+pub struct Ink {
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+    pub grid: [u8; 3],
+    /// Saturation dome, isobars and other reference curves.
+    pub aux: [u8; 3],
+}
+
+impl PlotStyle {
+    pub fn preset(p: Preset) -> Self {
+        let base = PlotStyle {
+            preset: p,
+            palette: Palette::Science,
+            cycle_lines: false,
+            markers: true,
+            cycle_markers: false,
+            family: Family::Serif,
+            font_pt: 9.0,
+            line_pt: 1.0,
+            marker_pt: 1.8,
+            axes_pt: 0.5,
+            ticks_in: true,
+            minor_ticks: true,
+            mirror_ticks: true,
+            grid: false,
+            legend_frame: false,
+            legend_loc: LegendLoc::Best,
+            width_mm: 88.9,
+            height_mm: 66.7,
+            dark: false,
+        };
+        match p {
+            Preset::Ieee => PlotStyle { palette: Palette::Ieee, cycle_lines: true, cycle_markers: true, font_pt: 8.0, ..base },
+            Preset::Science => base,
+            Preset::Nature => PlotStyle { family: Family::Sans, font_pt: 7.0, line_pt: 0.8, marker_pt: 1.5, width_mm: 89.0, height_mm: 66.75, ..base },
+            Preset::Elsevier => PlotStyle { palette: Palette::Bright, family: Family::Sans, font_pt: 8.0, width_mm: 90.0, height_mm: 67.5, ..base },
+            Preset::Presentation => PlotStyle {
+                palette: Palette::Vibrant,
+                family: Family::Sans,
+                font_pt: 14.0,
+                line_pt: 2.0,
+                marker_pt: 3.5,
+                axes_pt: 1.0,
+                ticks_in: false,
+                minor_ticks: false,
+                mirror_ticks: false,
+                grid: true,
+                legend_frame: true,
+                width_mm: 160.0,
+                height_mm: 100.0,
+                ..base
+            },
+            Preset::Classic => PlotStyle {
+                palette: Palette::OkabeIto,
+                family: Family::Sans,
+                font_pt: 9.0,
+                line_pt: 1.2,
+                marker_pt: 2.0,
+                axes_pt: 0.6,
+                ticks_in: false,
+                minor_ticks: false,
+                mirror_ticks: false,
+                grid: true,
+                legend_frame: true,
+                width_mm: 120.0,
+                height_mm: 80.0,
+                ..base
+            },
+        }
+    }
+
+    pub fn ink(&self) -> Ink {
+        if self.dark {
+            Ink { bg: [30, 30, 30], fg: [230, 230, 230], grid: [70, 70, 70], aux: [150, 150, 150] }
+        } else {
+            Ink { bg: [255, 255, 255], fg: [0, 0, 0], grid: [222, 222, 222], aux: [110, 110, 110] }
+        }
+    }
+
+    /// A series colour as drawn: black and dark greys turn light on a dark
+    /// background.
+    pub fn show(&self, c: [u8; 3]) -> [u8; 3] {
+        let lum = 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
+        if self.dark && lum < 60.0 {
+            [235 - c[0] / 4, 235 - c[1] / 4, 235 - c[2] / 4]
+        } else {
+            c
+        }
+    }
+
+    /// Colour of the `k`-th series.
+    pub fn color(&self, k: usize) -> [u8; 3] {
+        let c = self.palette.colors();
+        c[k % c.len()]
+    }
+}
+
+/// Points to screen pixels for line widths and marker sizes in the app.
+pub const SCREEN_PX_PER_PT: f32 = 1.5;

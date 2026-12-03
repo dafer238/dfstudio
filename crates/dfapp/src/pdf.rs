@@ -96,6 +96,15 @@ impl Page {
     fn y(&self, y: f32) -> f32 {
         self.h - y
     }
+    /// PDF y coordinate (from the bottom) of a top-down `y`.
+    pub(crate) fn flip(&self, y: f32) -> f32 {
+        self.h - y
+    }
+    /// Append content-stream operators (`symbol`: they use the Symbol font).
+    pub(crate) fn raw(&mut self, ops: &str, symbol: bool) {
+        self.ops.push_str(ops);
+        self.symbol |= symbol;
+    }
     fn stroke_col(&mut self, c: Rgb) {
         let _ = writeln!(self.ops, "{:.3} {:.3} {:.3} RG", c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     }
@@ -192,6 +201,31 @@ impl Page {
         self.fill_col(c);
         let _ = writeln!(self.ops, "BT /{} {size:.2} Tf {x:.2} {:.2} Td {} Tj ET", if bold { "F2" } else { "F1" }, self.y(y), pdf_string(s));
     }
+}
+
+/// A WinAnsi literal string for the standard text fonts.
+pub(crate) fn win_ansi_string(s: &str) -> String {
+    pdf_string(s)
+}
+
+/// The character is set in the Symbol font (Greek letters, minus, ...).
+pub(crate) fn is_symbol(c: char) -> bool {
+    symbol(c).is_some()
+}
+
+/// A literal string of Symbol-font characters.
+pub(crate) fn symbol_string(s: &str) -> String {
+    let mut lit = String::from("(");
+    for ch in s.chars() {
+        let b = symbol(ch).map(|s| s.0).unwrap_or(b'?');
+        if b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b'\\') {
+            lit.push(b as char);
+        } else {
+            let _ = write!(lit, "\\{b:03o}");
+        }
+    }
+    lit.push(')');
+    lit
 }
 
 /// Code and advance width (1/1000 em) of a character in the standard
@@ -363,10 +397,12 @@ impl Pdf {
         let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut offsets: Vec<usize> = Vec::new();
         let n_pages = self.pages.len();
-        // the Symbol font, when a page uses it, is the last object
+        // object numbers: 1 catalog, 2 pages, 3 F1, 4 F2, 5 info, 6 F4, 7 F5,
+        // then (page, content) pairs; the Symbol font, when a page uses it,
+        // is the last object
+        let first = 8;
         let symbol = self.pages.iter().any(|p| p.symbol);
-        let f3 = if symbol { format!(" /F3 {} 0 R", 6 + 2 * n_pages) } else { String::new() };
-        // object numbers: 1 catalog, 2 pages, 3 F1, 4 F2, 5 info, then (page, content) pairs
+        let f3 = if symbol { format!(" /F3 {} 0 R", first + 2 * n_pages) } else { String::new() };
         let mut obj = |out: &mut Vec<u8>, body: &[u8]| {
             offsets.push(out.len());
             let n = offsets.len();
@@ -375,19 +411,21 @@ impl Pdf {
             out.extend_from_slice(b"\nendobj\n");
         };
         obj(&mut out, b"<< /Type /Catalog /Pages 2 0 R >>");
-        let kids: Vec<String> = (0..n_pages).map(|i| format!("{} 0 R", 6 + 2 * i)).collect();
+        let kids: Vec<String> = (0..n_pages).map(|i| format!("{} 0 R", first + 2 * i)).collect();
         obj(&mut out, format!("<< /Type /Pages /Kids [{}] /Count {n_pages} >>", kids.join(" ")).as_bytes());
         obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
         obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
         obj(&mut out, format!("<< /Title {} /Producer (DeltaF Studio) >>", pdf_string(&self.title)).as_bytes());
+        obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>");
+        obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold /Encoding /WinAnsiEncoding >>");
         for (i, p) in self.pages.iter().enumerate() {
             obj(
                 &mut out,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.0} {:.0}] /Resources << /Font << /F1 3 0 R /F2 4 0 R{f3} >> >> /Contents {} 0 R >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F4 6 0 R /F5 7 0 R{f3} >> >> /Contents {} 0 R >>",
                     self.width,
                     self.height,
-                    7 + 2 * i
+                    first + 1 + 2 * i
                 )
                 .as_bytes(),
             );
@@ -407,6 +445,76 @@ impl Pdf {
         let _ = write!(x, "trailer\n<< /Size {} /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1);
         out.extend_from_slice(x.as_bytes());
         out
+    }
+}
+
+/// Drawing surface shared by PDF pages and exported figures (the cycle
+/// diagram is drawn on either).
+pub trait Canvas {
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, c: Rgb);
+    fn polyline(&mut self, pts: &[[f32; 2]], closed: bool, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>, dash: Option<(f32, f32)>);
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>);
+    fn circle(&mut self, c: [f32; 2], r: f32, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>);
+    fn text(&mut self, x: f32, y: f32, size: f32, s: &str, bold: bool, align: Align, c: Rgb);
+    fn rich(&mut self, x: f32, y: f32, size: f32, segs: &[Seg], bold: bool, align: Align, c: Rgb);
+}
+
+impl Canvas for Page {
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, c: Rgb) {
+        Page::line(self, a, b, width, c)
+    }
+    fn polyline(&mut self, pts: &[[f32; 2]], closed: bool, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>, dash: Option<(f32, f32)>) {
+        Page::polyline(self, pts, closed, width, stroke, fill, dash)
+    }
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>) {
+        Page::rect(self, x, y, w, h, width, stroke, fill)
+    }
+    fn circle(&mut self, c: [f32; 2], r: f32, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>) {
+        Page::circle(self, c, r, width, stroke, fill)
+    }
+    fn text(&mut self, x: f32, y: f32, size: f32, s: &str, bold: bool, align: Align, c: Rgb) {
+        Page::text(self, x, y, size, s, bold, align, c)
+    }
+    fn rich(&mut self, x: f32, y: f32, size: f32, segs: &[Seg], bold: bool, align: Align, c: Rgb) {
+        Page::rich(self, x, y, size, segs, bold, align, c)
+    }
+}
+
+fn h_align(a: Align) -> crate::figure::HAlign {
+    match a {
+        Align::Left => crate::figure::HAlign::Left,
+        Align::Center => crate::figure::HAlign::Center,
+        Align::Right => crate::figure::HAlign::Right,
+    }
+}
+
+impl Canvas for crate::figure::Figure {
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, c: Rgb) {
+        crate::figure::Figure::line(self, a, b, width, c)
+    }
+    fn polyline(&mut self, pts: &[[f32; 2]], closed: bool, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>, dash: Option<(f32, f32)>) {
+        let st = stroke.map(|color| crate::figure::Stroke { width, color, dash: dash.map(|(a, b)| vec![a, b]).unwrap_or_default() });
+        self.path(pts.to_vec(), closed, st, fill)
+    }
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>) {
+        let st = stroke.filter(|_| width > 0.0).map(|c| crate::figure::Stroke::solid(width, c));
+        crate::figure::Figure::rect(self, x, y, w, h, st, fill)
+    }
+    fn circle(&mut self, c: [f32; 2], r: f32, width: f32, stroke: Option<Rgb>, fill: Option<Rgb>) {
+        let st = stroke.filter(|_| width > 0.0).map(|k| crate::figure::Stroke::solid(width, k));
+        crate::figure::Figure::circle(self, c, r, st, fill)
+    }
+    fn text(&mut self, x: f32, y: f32, size: f32, s: &str, bold: bool, align: Align, c: Rgb) {
+        // as written, like the PDF page's plain text
+        let ts = crate::varname::Typeset {
+            runs: vec![crate::varname::Run { text: s.to_string(), x: 0.0, rise: 0.0, size }],
+            marks: Vec::new(),
+            width: crate::figure::text_width(self.family, bold, s, size),
+        };
+        self.place_typeset([x, y], ts, bold, h_align(align), c);
+    }
+    fn rich(&mut self, x: f32, y: f32, size: f32, segs: &[Seg], bold: bool, align: Align, c: Rgb) {
+        crate::figure::Figure::rich(self, [x, y], size, segs, bold, h_align(align), c);
     }
 }
 
@@ -447,7 +555,7 @@ mod tests {
         pdf.page().rich(10.0, 50.0, 10.0, &[Seg::Name("eta_th"), Seg::Text(" = 0.37")], false, Align::Left, [0, 0, 0]);
         let b = pdf.finish();
         let s = String::from_utf8_lossy(&b);
-        assert!(s.contains("/F3 8 0 R") && s.contains("8 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>"));
+        assert!(s.contains("/F3 10 0 R") && s.contains("10 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>"));
         assert!(s.contains("/F3 10.00 Tf") && s.contains("(h) Tj") && s.contains("(th) Tj") && s.contains("( = 0.37) Tj"));
         // the subscript is smaller and lower
         assert!(s.contains("/F1 7.60 Tf"));
