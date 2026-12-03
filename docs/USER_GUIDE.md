@@ -205,8 +205,9 @@ For example, a column with 300.15, 101325, 0.005, 0.00000001234 and
 This applies to the Variables sidebar, Solution (variables and arrays),
 parametric tables, the cycle's States table and its PDF report, and the
 streams and results of components. Text boxes, the cycle diagram's labels,
-plot ticks and read-outs keep their own formats, and copied tables, CSV and
-Python exports keep full precision.
+plot ticks and read-outs keep their own formats, and copied tables, the
+Arrays *Export CSV…* and Python exports keep full precision. *Export >
+Tables* (section 7.1) writes the numbers as they are shown.
 
 ## 4. Writing equations
 
@@ -536,6 +537,38 @@ saved in the `.df` project.
 * **Arrays** sub-tab: one column per array, one row per index (the state table
   of a cycle). *Copy table (TSV)* and *Export CSV…* write it in display
   units with full precision.
+
+### 7.1 Exporting all tables (Export > Tables)
+
+*Export > Tables as Excel (XLSX)…* writes every result table of the project
+to one workbook, grouped in a few sheets, in the order the model is built
+and studied:
+
+| Sheet | Tables |
+|---|---|
+| Variables | every variable (value, unit, role); arrays (one column per array, one row per index); initial values (guesses and bounds set) |
+| Parametric | each parametric table: inputs, outputs, whether each run converged |
+| Optimisation | goal-seek result; optimum (objective, decision variables, bounds) and the convergence history |
+| Cycle | KPIs and the States table of the cycle diagram |
+| Components | for each component, in the order of the Components sub-tab: its streams, then every result (section, quantity, value, unit, note) |
+
+Values are in the display units and with the decimal places of the
+tables in the app (*View > Numbers*). In the workbook they are numbers,
+not text, with a number format that shows the same decimals; Excel or
+LibreOffice shows them with the decimal separator of its own language.
+
+*Tables as CSV…* writes the same tables one after the other in a single
+file, each under a `# Sheet: table` line; *Tables as CSV, one file each…*
+writes one file per table into a folder. CSV files follow the separators of
+the equations (detected from the script; *Edit > Decimal and list
+separators*, section 12): `1.5` and `,` between
+values, or `1,5` and `;` for Spanish and other European conventions,
+so that Excel opens them correctly in either language. They are UTF-8 with
+a byte order mark, so units such as `°C` or `m³` read correctly.
+
+*Export > Tables to include* chooses the groups to write (all by default;
+kept with the project). Parametric tables, goal seek and optimisation
+appear once they have been run in the session.
 
 ## 8. Studies
 

@@ -17,6 +17,11 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   dark background option. The style drives both the screen and the export.
 - **Export** menu with the figure actions; the matplotlib script export
   moved there.
+- *Export > Tables*: every result table (variables, arrays, initial values,
+  parametric tables, goal seek and optimisation, cycle KPIs and states,
+  component streams and results) as an Excel workbook grouped in five
+  sheets, or as CSV (one file, or one file per table), in display units and
+  decimals; CSV follows the decimal and list separators of the equations.
 
 ### Fixed
 - XY plots whose x values go back and forth (two-input parametric tables)

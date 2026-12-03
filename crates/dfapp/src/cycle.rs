@@ -1041,6 +1041,20 @@ impl CycleInputs<'_> {
     }
 }
 
+/// KPIs of the diagram with a value: (label, value, unit) in display units.
+pub fn kpi_values(d: &CycleDiagram, inp: &CycleInputs) -> Vec<(String, f64, String)> {
+    d.kpis.iter().filter_map(|k| inp.value(&k.var).map(|(n, x, u)| (if k.label.is_empty() { n } else { k.label.clone() }, x, u))).collect()
+}
+
+/// Components of the diagram in the order of the Components sub-tab:
+/// (id, label, kind name).
+pub fn component_order(d: &CycleDiagram) -> Vec<(u32, String, &'static str)> {
+    let mut items: Vec<(Kind, String, u32)> = d.comps.iter().filter(|c| c.kind != Kind::Label).map(|c| (c.kind, c.label.clone(), c.id)).collect();
+    let gidx = |k: Kind| GROUPS.iter().position(|g| g.kinds.contains(&k)).unwrap_or(GROUPS.len());
+    items.sort_by(|a, b| gidx(a.0).cmp(&gidx(b.0)).then(a.0.name().cmp(b.0.name())).then(crate::app::natord(&a.1, &b.1)));
+    items.into_iter().map(|(k, l, id)| (id, l, k.name())).collect()
+}
+
 // ------------------------------------------------------------------ state table
 
 /// Table of the diagram's states: the chosen stream variables, then mass
