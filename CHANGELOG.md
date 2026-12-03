@@ -6,6 +6,22 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- Figure export of plots, the cycle diagram and the component charts (T-s,
+  T-Q, energy chain) as PDF, SVG, EMF, PNG and JPEG, from an **Export…**
+  window with a live preview, a zoomed-region option and remembered
+  settings, and **Copy** to the clipboard (vector EMF on Windows).
+- Journal plot styles (*View > Plot style*): IEEE (default), Science,
+  Nature, Elsevier, Presentation and Classic, with colour-blind-safe
+  palettes, editable fonts, widths, ticks, legend and figure size, and a
+  dark background option. The style drives both the screen and the export.
+- **Export** menu with the figure actions; the matplotlib script export
+  moved there.
+
+### Fixed
+- XY plots whose x values go back and forth (two-input parametric tables)
+  no longer show a filled band.
+
 ## [1.5.1] - 2026-11-26
 
 ### Added

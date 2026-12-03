@@ -605,14 +605,43 @@ decade and fainter lines at 2, 3, ... 9 times the decade, which crowd
 towards the next decade. Decades are labelled; within a few decades 2 and 5
 are labelled too, and every line when less than a decade is visible.
 
-*Export Python…* writes a self-contained matplotlib script with the data.
-It uses the [SciencePlots](https://github.com/garrettj403/SciencePlots)
-style (`pip install SciencePlots`) when it is installed: serif fonts,
-inward ticks on all four sides and a single-column figure size
-(`FIGSIZE = (3.5, 2.6)` inches at the top of the script; `(7.0, 4.3)` for a
-full page width). Text is set with LaTeX when a LaTeX installation is found
-(labels are escaped for it) and with matplotlib's own renderer otherwise.
-Without SciencePlots the script runs with the matplotlib defaults.
+**Plot style** (*View > Plot style*) sets the look of every plot, on
+screen and in exported figures, from a journal preset: **IEEE** (the
+default: serif, 8 pt, black/red/blue/green with cycling line styles and
+markers, 88.9 × 66.7 mm single column), **Science** (SciencePlots defaults),
+**Nature** (sans serif, 7 pt, 89 mm), **Elsevier** (sans serif, 8 pt,
+90 mm), **Presentation** (14 pt, 160 × 100 mm) and **Classic**
+(Okabe–Ito colours). The palettes follow SciencePlots and Paul Tol's
+colour-blind-safe schemes. Choosing a preset restyles the series of every
+plot; the colours, line styles, widths and markers set afterwards on a
+series are kept. *Dark plot background* inverts the background and text;
+*Customize…* opens the export window, where every value of the style
+(typeface, font size, line, marker and axes widths, ticks in or out, minor
+and mirrored ticks, grid, legend position and frame, figure size) can be
+changed. The style is saved with the project.
+
+**Exporting a figure.** The **Export…** button of a plot, of the cycle
+diagram (Diagram settings panel) and of each component chart (T-s, T-Q and
+energy-chain charts in the Components sub-tab) opens a window with a live
+preview of the file exactly as it will be written. Formats: **PDF**,
+**SVG** and **EMF** (vector; EMF pastes into Word and PowerPoint as an
+editable picture) and **PNG** and **JPEG** (raster, at the chosen
+resolution, 600 dpi by default, stored in the file). *Zoomed region* exports
+the part of the plot shown on screen instead of the whole data range. The
+format, resolution and last folder are remembered between exports.
+**Copy** puts the figure on the clipboard: on Windows as a vector picture
+(EMF) together with PNG, SVG and a bitmap, so Office, Inkscape and image
+editors each take the best one; on macOS and Linux as an image. The same
+actions are in the **Export** menu for the current plot or diagram. Text is
+set in Liberation Sans or Liberation Serif, metric-compatible with
+Arial/Helvetica and Times New Roman, which PDF and EMF readers substitute
+for them; 3D plots are not exported yet.
+
+*Export > Python script (matplotlib)* writes or copies a self-contained
+matplotlib script with the data and the current style (`STYLES` and
+`FIGSIZE` at the top of the script). It uses
+[SciencePlots](https://github.com/garrettj403/SciencePlots) when it is
+installed, and LaTeX for the text when a LaTeX installation is found.
 
 Hovering any plot (XY plots, property diagrams and the charts of the
 component results) shows a vertical guide and a tooltip with the value of
