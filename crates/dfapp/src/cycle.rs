@@ -2658,11 +2658,16 @@ fn unit_legend(d: &CycleDiagram, inp: &CycleInputs) -> Option<[String; 4]> {
 /// figure: the unit legend of cross labels at its top left, then the
 /// diagram scaled to fit (at most `max_scale` points per diagram unit).
 pub(crate) fn draw_diagram<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInputs, area: [f32; 4], max_scale: f32) {
+    let top = area[1] + draw_unit_legend(page, d, inp, area[0], area[1]);
+    draw_flowsheet(page, d, inp, [area[0], top, area[2], area[3]], max_scale);
+}
+
+/// Unit legend of the cross labels with its top left corner at (x, y);
+/// returns the height it takes, gap below included (0 without one).
+fn draw_unit_legend<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInputs, margin: f32, top: f32) -> f32 {
     let black = [0u8, 0, 0];
-    let margin = area[0];
-    // unit legend of the cross labels, top left of the diagram
     let legend = unit_legend(d, inp);
-    let mut top = area[1];
+    let mut h = 0.0;
     if let Some(u) = &legend {
         let fs = 8.0;
         let pad = 3.0;
@@ -2679,9 +2684,15 @@ pub(crate) fn draw_diagram<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: 
             let py = if i < 2 { yc - pad * 0.5 - fs * 0.25 } else { yc + pad * 0.5 + fs * 0.8 };
             page.rich(px, py, fs, &[varname::Seg::Unit(x)], false, al, black);
         }
-        top += size[1] + 6.0;
+        h = size[1] + 6.0;
     }
-    let area = [area[0], top, area[2], area[3]];
+    h
+}
+
+/// The flowsheet scaled to fit `area` (at most `max_scale` points per
+/// diagram unit) and centred in it.
+fn draw_flowsheet<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInputs, area: [f32; 4], max_scale: f32) {
+    let black = [0u8, 0, 0];
     if let Some((lo, hi)) = padded_bounds(d) {
         let s = ((area[2] - area[0]) / (hi[0] - lo[0])).min((area[3] - area[1]) / (hi[1] - lo[1])).min(max_scale);
         let ox = area[0] + ((area[2] - area[0]) - (hi[0] - lo[0]) * s) / 2.0;
@@ -2869,9 +2880,19 @@ pub fn diagram_figure(d: &CycleDiagram, inp: &CycleInputs, scale: f32) -> Option
     let m = 6.0;
     let s = scale.clamp(0.2, 5.0);
     let w = (hi[0] - lo[0]) * s + 2.0 * m;
-    let h = (hi[1] - lo[1]) * s + 2.0 * m + unit_legend_h(d, inp);
+    let h = (hi[1] - lo[1]) * s + 2.0 * m;
     let mut fig = crate::figure::Figure::new(w, h, crate::figure::Family::Sans, Some([255, 255, 255]));
-    draw_diagram(&mut fig, d, inp, [m, m, w - m, h - m], s);
+    draw_flowsheet(&mut fig, d, inp, [m, m, w - m, h - m], s);
+    // the bounds are padded for stream labels that may stick out: keep
+    // only what is drawn, then put the unit legend just above it
+    fig.crop(m);
+    let lh = unit_legend_h(d, inp);
+    if lh > 0.0 {
+        fig.shift(0.0, lh);
+        fig.h += lh;
+        draw_unit_legend(&mut fig, d, inp, m, m);
+        fig.crop(m);
+    }
     Some(fig)
 }
 

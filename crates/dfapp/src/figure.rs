@@ -168,6 +168,64 @@ fn fontdb() -> Arc<resvg::usvg::fontdb::Database> {
 // ------------------------------------------------------------------ building
 
 impl Figure {
+    /// Extent of what is drawn: (min, max) corners, strokes and text
+    /// included; `None` for an empty figure.
+    pub fn content_bounds(&self) -> Option<([f32; 2], [f32; 2])> {
+        let mut lo = [f32::MAX; 2];
+        let mut hi = [f32::MIN; 2];
+        let mut add = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            lo = [lo[0].min(x0), lo[1].min(y0)];
+            hi = [hi[0].max(x1), hi[1].max(y1)];
+        };
+        for p in &self.prims {
+            match p {
+                Prim::Path { pts, stroke, .. } => {
+                    let h = stroke.as_ref().map_or(0.0, |s| s.width / 2.0);
+                    for q in pts {
+                        add(q[0] - h, q[1] - h, q[0] + h, q[1] + h);
+                    }
+                }
+                Prim::Circle { c, r, stroke, .. } => {
+                    let r = r + stroke.as_ref().map_or(0.0, |s| s.width / 2.0);
+                    add(c[0] - r, c[1] - r, c[0] + r, c[1] + r);
+                }
+                Prim::Text { at, rot, runs, family, bold, .. } => {
+                    for r in runs {
+                        // along the baseline: dx .. dx + width; across it:
+                        // ascender (0.9) above and descender (0.25) below
+                        let (a, b) = (r.dx, r.dx + text_width(*family, *bold, &r.text, r.size));
+                        let (up, down) = (r.rise + 0.9 * r.size, r.rise - 0.25 * r.size);
+                        if *rot {
+                            add(at[0] - up, at[1] - b, at[0] - down, at[1] - a);
+                        } else {
+                            add(at[0] + a, at[1] - up, at[0] + b, at[1] - down);
+                        }
+                    }
+                }
+            }
+        }
+        (lo[0] <= hi[0]).then_some((lo, hi))
+    }
+
+    /// Move everything drawn by (dx, dy); the page size is kept.
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        for p in &mut self.prims {
+            match p {
+                Prim::Path { pts, .. } => pts.iter_mut().for_each(|q| *q = [q[0] + dx, q[1] + dy]),
+                Prim::Circle { c, .. } => *c = [c[0] + dx, c[1] + dy],
+                Prim::Text { at, .. } => *at = [at[0] + dx, at[1] + dy],
+            }
+        }
+    }
+
+    /// Shrink the page to what is drawn plus `margin` on every side.
+    pub fn crop(&mut self, margin: f32) {
+        let Some((lo, hi)) = self.content_bounds() else { return };
+        self.shift(margin - lo[0], margin - lo[1]);
+        self.w = hi[0] - lo[0] + 2.0 * margin;
+        self.h = hi[1] - lo[1] + 2.0 * margin;
+    }
+
     pub fn new(w: f32, h: f32, family: Family, bg: Option<Rgb>) -> Self {
         Figure { w, h, bg, family, prims: Vec::new() }
     }
@@ -925,6 +983,17 @@ mod tests {
         // Liberation Sans is metric-compatible with Helvetica: "0" is 556/1000 em
         assert!((text_width(Family::Sans, false, "0", 10.0) - 5.56).abs() < 0.02);
         assert!(text_width(Family::Serif, false, "mmm", 10.0) > text_width(Family::Serif, false, "iii", 10.0));
+    }
+
+    #[test]
+    fn crop_keeps_what_is_drawn() {
+        let mut f = Figure::new(500.0, 400.0, Family::Sans, None);
+        f.circle([100.0, 200.0], 10.0, None, Some([0, 0, 0]));
+        f.circle([300.0, 250.0], 10.0, None, Some([0, 0, 0]));
+        f.crop(5.0);
+        assert!((f.w - 230.0).abs() < 1e-3 && (f.h - 80.0).abs() < 1e-3, "{} x {}", f.w, f.h);
+        let Prim::Circle { c, .. } = &f.prims[0] else { panic!() };
+        assert!((c[0] - 15.0).abs() < 1e-3 && (c[1] - 15.0).abs() < 1e-3);
     }
 
     #[test]
