@@ -16,6 +16,7 @@ mod find;
 mod format;
 mod gallery;
 mod icons;
+mod labels;
 mod library;
 mod markdown;
 mod mixture_ui;

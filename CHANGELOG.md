@@ -7,6 +7,16 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 ## [Unreleased]
 
 ### Added
+- Figure export: hand-set **axis limits** (x, y and right y), automatic by
+  default, remembered per figure; either end can be set alone.
+- **Label placement** without overlaps, on screen and in exported figures:
+  state numbers, isobar labels, process labels and data labels keep clear
+  of each other, the plot frame, the legend, markers and curves, with
+  optional **leader lines** (on by default) and **boxes**.
+- **Data labels** on XY plots (off by default): the y value at every point
+  or at selected points (`1, 3, 5-8`).
+- Plot style: **grid colour and opacity** and **legend background colour
+  and opacity** (true transparency in PDF and SVG).
 - Figure export of plots, the cycle diagram and the component charts (T-s,
   T-Q, energy chain) as PDF, SVG, EMF, PNG and JPEG, from an **Export…**
   window with a live preview, a zoomed-region option and remembered

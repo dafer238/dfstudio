@@ -635,6 +635,10 @@ The Plots tab holds any number of plots, saved with the project.
   e.g. a black dashed line with red square markers is possible); legend
   text and **Right y axis** (secondary axis, e.g. efficiencies next to
   powers; its grid is aligned with round numbers of the left axis).
+  **Data labels** (off by default) write the y value next to the points:
+  *All values*, or *Values at* a list of point numbers counted from 1,
+  with ranges (`1, 3, 5-8`). They are shown with the decimals of
+  *View > Numbers* and placed like the other labels (below).
   An empty *y label* / *y2 label* is filled automatically from the series
   on that axis: one series gives `name [unit]`, several give their names
   separated by spaces, with one unit when they share it
@@ -696,6 +700,36 @@ actions are in the **Export** menu for the current plot or diagram. Text is
 set in Liberation Sans or Liberation Serif, metric-compatible with
 Arial/Helvetica and Times New Roman, which PDF and EMF readers substitute
 for them; 3D plots are not exported yet.
+
+**Axis limits.** The export window has *x limits*, *y limits* and, for a
+plot with a right axis, *Right y limits* fields. Empty fields keep the
+automatic range (all the data with 5 % margins, or the zoomed region); a
+number fixes that end exactly (`0` to `1`, `-1000` to `10`), and either end
+can be set alone. A comma or a point is accepted as the decimal sign. The
+limits are remembered for each figure; *All automatic* clears them. The
+right axis keeps its own scale and ticks in the export, so its limits are
+independent of the left axis.
+
+**Labels that do not overlap.** State numbers, isobar pressures, process
+labels and data labels are placed, in this order, at the free position
+nearest to their point: each label tries eight directions around the point
+at growing distances and takes the position with the lowest cost, where
+covering another label or the legend costs most, then covering a marker,
+then a curve crossing the label, then the distance from the point. Labels
+never leave the plot frame. A label that had to move away from its point is
+joined to it by a thin **leader line** (on by default; *Labels: leader
+lines*), drawn so as not to cross other labels or leaders; **boxes** puts
+each label on a filled box with a thin border so it reads over curves and
+the grid. This is a greedy form of the point-feature label placement
+problem (Christensen, Marks & Shieber, 1995). The same placement is used on
+screen.
+
+**Grid and legend.** *Grid* sets the colour of the grid lines (*auto*: a
+light grey) and their opacity; *Legend box* the colour of the legend
+background (*auto*: the figure background) and its opacity (0 lets the
+curves show through, as matplotlib's `framealpha`). Opacity is written as
+true transparency in PDF and SVG and blended with the background in EMF,
+which has no transparency.
 
 *Export > Python script (matplotlib)* writes or copies a self-contained
 matplotlib script with the data and the current style (`STYLES` and

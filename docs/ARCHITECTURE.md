@@ -224,6 +224,7 @@ Project files…* (attach / extract / remove), drag-and-drop to open;
 ## References
 
 * Broyden, C.G. (1965). A class of methods for solving nonlinear simultaneous equations. *Mathematics of Computation* 19(92), 577–593. doi:10.1090/S0025-5718-1965-0198670-6
+* Christensen, J., Marks, J., Shieber, S. (1995). An empirical study of algorithms for point-feature label placement. *ACM Transactions on Graphics* 14(3), 203–232. doi:10.1145/212332.212334 (greedy label placement of `labels.rs`)
 * Dixon, S.L., Hall, C.A. (2014). *Fluid Mechanics and Thermodynamics of Turbomachinery*, 7th ed. Butterworth-Heinemann. doi:10.1016/C2011-0-05059-1 (polytropic efficiency; process paths of the component results)
 * Hunter, J.D. (2007). Matplotlib: a 2D graphics environment. *Computing in Science & Engineering* 9(3), 90–95. doi:10.1109/MCSE.2007.55
 * ISO 32000-1:2008. *Document management — Portable document format — Part 1: PDF 1.7*. International Organization for Standardization.

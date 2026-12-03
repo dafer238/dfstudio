@@ -53,11 +53,26 @@ pub struct ExportOpts {
     pub diagram_scale: f32,
     /// Folder of the last export.
     pub dir: Option<std::path::PathBuf>,
+    /// Axis limits set by hand, by figure name: x min, x max, y min, y max,
+    /// right y min, right y max (`None`: automatic).
+    pub limits: std::collections::BTreeMap<String, Limits>,
+}
+
+/// Hand-set axis limits of a figure (see [`ExportOpts::limits`]).
+pub type Limits = [Option<f64>; 6];
+
+/// A limit as typed: empty for automatic; "," or "." as the decimal sign.
+fn parse_limit(s: &str) -> Result<Option<f64>, ()> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    t.replace(',', ".").replace('\u{2212}', "-").parse::<f64>().map(Some).map_err(|_| ())
 }
 
 impl Default for ExportOpts {
     fn default() -> Self {
-        ExportOpts { format: Format::Pdf, dpi: 600.0, zoomed: false, diagram_scale: 1.0, dir: None }
+        ExportOpts { format: Format::Pdf, dpi: 600.0, zoomed: false, diagram_scale: 1.0, dir: None, limits: Default::default() }
     }
 }
 
@@ -84,11 +99,15 @@ pub struct ExportWindow {
     tex: Option<egui::TextureHandle>,
     shown: Option<(Figure, f32)>,
     msg: String,
+    /// The plot has a right y axis (shows its limits).
+    pub y2: bool,
+    /// Limits as typed (`None`: not read from the settings yet).
+    lim_text: Option<[String; 6]>,
 }
 
 impl ExportWindow {
     pub fn new(target: Target, name: String) -> Self {
-        ExportWindow { target, name, open: true, tex: None, shown: None, msg: String::new() }
+        ExportWindow { target, name, open: true, tex: None, shown: None, msg: String::new(), y2: false, lim_text: None }
     }
 }
 
@@ -169,7 +188,7 @@ pub fn show(ctx: &egui::Context, w: &mut ExportWindow, fig: Option<&Figure>, opt
     action
 }
 
-fn controls(ui: &mut egui::Ui, w: &ExportWindow, opts: &mut ExportOpts, style: &mut PlotStyle, flags: Option<&mut PlotFlags>) -> Action {
+fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, style: &mut PlotStyle, flags: Option<&mut PlotFlags>) -> Action {
     let mut action = Action::None;
     egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
         ui.label("Format");
@@ -230,6 +249,9 @@ fn controls(ui: &mut egui::Ui, w: &ExportWindow, opts: &mut ExportOpts, style: &
                 ui.selectable_value(&mut opts.zoomed, true, "As zoomed on screen");
             });
             ui.end_row();
+        }
+        if w.target.is_plot_like() {
+            limit_rows(ui, w, opts);
         }
     });
     if !w.target.is_plot_like() {
@@ -318,6 +340,29 @@ fn controls(ui: &mut egui::Ui, w: &ExportWindow, opts: &mut ExportOpts, style: &
             ui.checkbox(&mut style.legend_frame, "frame");
         });
         ui.end_row();
+        ui.label("Legend box");
+        ui.horizontal(|ui| {
+            let bg = style.ink().bg;
+            colour_or_auto(ui, &mut style.legend_color, bg, "Background colour of the legend (auto: the figure background)");
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(egui::Slider::new(&mut style.legend_alpha, 0.0..=1.0).fixed_decimals(2)).on_hover_text("0: transparent, the curves show through; 1: opaque");
+        });
+        ui.end_row();
+        ui.label("Grid");
+        ui.horizontal(|ui| {
+            let gc = style.ink().grid;
+            colour_or_auto(ui, &mut style.grid_color, gc, "Colour of the grid lines (auto: light grey)");
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(egui::Slider::new(&mut style.grid_alpha, 0.0..=1.0).fixed_decimals(2));
+        });
+        ui.end_row();
+        ui.label("Labels");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut style.label_leaders, "leader lines")
+                .on_hover_text("A thin line from a label moved away from its point (to dodge other labels, curves or the frame) back to the point");
+            ui.checkbox(&mut style.label_boxes, "boxes").on_hover_text("Labels on a filled box with a thin border, to read them over curves and the grid");
+        });
+        ui.end_row();
         ui.label("Background");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut style.dark, false, "white");
@@ -334,6 +379,62 @@ fn controls(ui: &mut egui::Ui, w: &ExportWindow, opts: &mut ExportOpts, style: &
         }
     });
     action
+}
+
+/// A colour button with an "auto" check: unchecked, `c` is `None` and the
+/// button shows `auto` greyed out.
+fn colour_or_auto(ui: &mut egui::Ui, c: &mut Option<[u8; 3]>, auto: [u8; 3], hint: &str) {
+    let mut on = c.is_none();
+    if ui.checkbox(&mut on, "auto").on_hover_text(hint).changed() {
+        *c = if on { None } else { Some(auto) };
+    }
+    let mut v = c.unwrap_or(auto);
+    if ui.add_enabled_ui(!on, |ui| ui.color_edit_button_srgb(&mut v)).inner.changed() {
+        *c = Some(v);
+    }
+}
+
+/// Rows of axis limits: min and max of each axis, empty for automatic.
+fn limit_rows(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts) {
+    let cur = opts.limits.get(&w.name).copied().unwrap_or_default();
+    let text = w.lim_text.get_or_insert_with(|| cur.map(|v| v.map(|x| format!("{x}")).unwrap_or_default()));
+    let mut lim = cur;
+    let axes: &[(&str, usize)] = if w.y2 { &[("x limits", 0), ("y limits", 2), ("Right y limits", 4)] } else { &[("x limits", 0), ("y limits", 2)] };
+    for (name, k) in axes {
+        ui.label(*name).on_hover_text("Empty: automatic (all the data, or the zoomed region). Either end can be set alone; \",\" or \".\" as the decimal sign");
+        ui.horizontal(|ui| {
+            for (j, hint) in [(*k, "auto min"), (*k + 1, "auto max")] {
+                let ok = parse_limit(&text[j]);
+                let mut te = egui::TextEdit::singleline(&mut text[j]).hint_text(hint).desired_width(78.0);
+                if ok.is_err() {
+                    te = te.text_color(egui::Color32::from_rgb(220, 60, 60));
+                }
+                ui.add(te);
+                if let Ok(v) = parse_limit(&text[j]) {
+                    lim[j] = v;
+                }
+                if j == *k {
+                    ui.label("to");
+                }
+            }
+        });
+        ui.end_row();
+    }
+    if lim.iter().any(Option::is_some) {
+        ui.label("");
+        if ui.small_button("All automatic").clicked() {
+            lim = [None; 6];
+            *text = Default::default();
+        }
+        ui.end_row();
+    }
+    if lim != cur {
+        if lim.iter().all(Option::is_none) {
+            opts.limits.remove(&w.name);
+        } else {
+            opts.limits.insert(w.name.clone(), lim);
+        }
+    }
 }
 
 fn preview(ui: &mut egui::Ui, w: &mut ExportWindow, fig: Option<&Figure>) {
@@ -377,5 +478,20 @@ fn preview(ui: &mut egui::Ui, w: &mut ExportWindow, fig: Option<&Figure>) {
             ui.painter().rect_filled(rect.translate(egui::vec2(2.0, 2.0)), 2.0, egui::Color32::from_black_alpha(60));
             ui.painter().image(t.id(), rect.shrink(4.0), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_limit;
+
+    #[test]
+    fn limits_as_typed() {
+        assert_eq!(parse_limit(""), Ok(None));
+        assert_eq!(parse_limit(" auto "), Ok(None));
+        assert_eq!(parse_limit("0,5"), Ok(Some(0.5)));
+        assert_eq!(parse_limit("-1000"), Ok(Some(-1000.0)));
+        assert_eq!(parse_limit("1e3"), Ok(Some(1000.0)));
+        assert!(parse_limit("abc").is_err());
     }
 }

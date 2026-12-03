@@ -822,7 +822,8 @@ impl DfApp {
                 let def = self.s.plots.plots.get(*i)?.clone();
                 let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
                 let st = &self.s.plots.style;
-                let spec = self.plots.spec(&def, &inp, st, self.s.export.zoomed)?;
+                let mut spec = self.plots.spec(&def, &inp, st, self.s.export.zoomed)?;
+                spec.limits = self.s.export.limits.get(&self.figure_name(t)).copied().unwrap_or_default();
                 Some(render(&spec, st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
             }
             Target::Cycle => {
@@ -834,7 +835,9 @@ impl DfApp {
                 let r = self.cycle.report(&self.s.cycle, &inp, *id);
                 let ch = r.charts.iter().find(|c| crate::components::chart_key(c) == *key && c.missing.is_empty())?;
                 let st = &self.s.plots.style;
-                Some(render(&crate::components::chart_spec(ch, st), st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
+                let mut spec = crate::components::chart_spec(ch, st);
+                spec.limits = self.s.export.limits.get(&self.figure_name(t)).copied().unwrap_or_default();
+                Some(render(&spec, st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
             }
         }
     }
@@ -858,6 +861,10 @@ impl DfApp {
         use crate::export_ui::{Action, PlotFlags, Target};
         let Some(mut w) = self.fig_export.take() else { return };
         let fig = self.build_figure(&w.target);
+        w.y2 = match w.target {
+            Target::Plot(i) => self.s.plots.plots.get(i).is_some_and(|p| p.kind == crate::plots::PlotKind::XY && p.series.iter().any(|s| s.y2)),
+            _ => false,
+        };
         let mut flags = match w.target {
             Target::Plot(i) => self.s.plots.plots.get(i).map(|p| PlotFlags { grid: p.grid, legend: p.legend }),
             _ => None,

@@ -84,6 +84,84 @@ mod tests {
         }
     }
 
+    /// The figure options of 0.6 (label placement with leader lines and
+    /// boxes, data labels, hand-set limits, grid and legend colours) on the
+    /// examples, written to `$DF_GALLERY` when set.
+    #[test]
+    fn options_gallery() {
+        use crate::plots::DataLabels;
+        let dir = std::env::var("DF_GALLERY").ok();
+        if let Some(d) = &dir {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for t in crate::templates::ALL.iter().filter(|t| t.name == "Simple Rankine" || t.name == "Simple Brayton") {
+            let mut s = crate::app::Settings::default();
+            s.text = t.script.to_string();
+            (t.studies)(&mut s);
+            let a = run(Request {
+                gen: 1,
+                text: s.text.clone(),
+                opts: dfcore::CompileOptions { unit_system: Some(s.unit_system.clone()), check_fluids: true, files: Default::default() },
+                solve: true,
+                solve_opts: Default::default(),
+                warm: None,
+                init: Default::default(),
+            });
+            let du = s.units_for(&a.model);
+            for table in &mut s.tables {
+                let _ = table.solve_now(&a, &du);
+            }
+            let stem = t.name.replace(' ', "_");
+            let studies = crate::studies_ui::StudiesUi::default();
+            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, script: &s.text };
+            let mut ui = PlotsUi::default();
+            let base = PlotStyle::preset(Preset::Ieee);
+            let mut ps = s.plots.clone();
+            ps.apply_style(base.clone(), true);
+            for (i, def) in ps.plots.iter_mut().enumerate() {
+                if def.kind == PlotKind::Surface {
+                    continue;
+                }
+                let has_y2 = def.series.iter().any(|x| x.y2);
+                let mut variants: Vec<(&str, PlotStyle, [Option<f64>; 6])> = vec![("leaders", base.clone(), [None; 6])];
+                let mut boxed = base.clone();
+                boxed.label_boxes = true;
+                boxed.grid_color = Some([70, 110, 200]);
+                boxed.grid_alpha = 0.35;
+                boxed.legend_color = Some([255, 248, 220]);
+                boxed.legend_alpha = 0.6;
+                variants.push(("boxes_grid_legend", boxed, [None; 6]));
+                if def.kind == PlotKind::XY {
+                    for (k, x) in def.series.iter_mut().enumerate() {
+                        if k == 0 {
+                            x.data_labels = DataLabels::All;
+                        } else {
+                            x.data_labels = DataLabels::Selected;
+                            x.label_points = "1, 4-5".into();
+                        }
+                    }
+                    def.grid = true;
+                }
+                let spec0 = ui.spec(def, &inp, &base, false).unwrap();
+                if def.kind == PlotKind::Property {
+                    // zoom on the low-pressure side by hand
+                    variants.push(("limits", base.clone(), [Some(0.0), Some(9.0), Some(0.0), Some(120.0), None, None]));
+                } else {
+                    let xs: Vec<f64> = spec0.series.iter().flat_map(|x| x.pts.iter().map(|p| p[0])).collect();
+                    let (x0, x1) = (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    let lim = [Some(x0), Some(x1), Some(0.0), None, if has_y2 { Some(0.0) } else { None }, None];
+                    variants.push(("limits", base.clone(), lim));
+                }
+                for (tag, st, lim) in variants {
+                    let mut spec = ui.spec(def, &inp, &st, false).unwrap();
+                    spec.limits = lim;
+                    let fig = render(&spec, &st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm));
+                    out(&dir, &format!("{stem}_plot{i}_{tag}"), &fig, &[Format::Png, Format::Pdf, Format::Svg, Format::Emf]);
+                }
+            }
+        }
+    }
+
     /// A full report of every template, portrait and landscape, written to
     /// `$DF_GALLERY` when set.
     #[test]
