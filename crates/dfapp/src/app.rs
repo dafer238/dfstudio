@@ -198,7 +198,7 @@ fn default_decimals() -> u8 {
     crate::numfmt::DEFAULT_DECIMALS
 }
 
-fn yes() -> bool {
+pub(crate) fn yes() -> bool {
     true
 }
 
@@ -817,13 +817,15 @@ impl DfApp {
         use crate::export_ui::Target;
         use crate::figplot::{mm_to_pt, render};
         let a = self.analysis.clone()?;
-        match t {
+        let svg_text = self.s.export.svg_text;
+        let fig = match t {
             Target::Plot(i) => {
                 let def = self.s.plots.plots.get(*i)?.clone();
                 let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
                 let st = &self.s.plots.style;
                 let mut spec = self.plots.spec(&def, &inp, st, self.s.export.zoomed)?;
                 spec.limits = self.s.export.limits.get(&self.figure_name(t)).copied().unwrap_or_default();
+                spec.steps = self.s.export.steps.get(&self.figure_name(t)).copied().unwrap_or_default();
                 Some(render(&spec, st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
             }
             Target::Cycle => {
@@ -837,9 +839,14 @@ impl DfApp {
                 let st = &self.s.plots.style;
                 let mut spec = crate::components::chart_spec(ch, st);
                 spec.limits = self.s.export.limits.get(&self.figure_name(t)).copied().unwrap_or_default();
+                spec.steps = self.s.export.steps.get(&self.figure_name(t)).copied().unwrap_or_default();
                 Some(render(&spec, st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
             }
-        }
+        };
+        fig.map(|mut f| {
+            f.svg_text = svg_text;
+            f
+        })
     }
 
     fn figure_request(&mut self, t: crate::export_ui::Target, req: crate::export_ui::Request, ctx: &egui::Context) {
@@ -883,10 +890,7 @@ impl DfApp {
                 st.dark = self.s.plots.style.dark;
                 self.s.plots.apply_style(st, true);
             }
-            Action::Restyle => {
-                let st = self.s.plots.style.clone();
-                self.s.plots.apply_style(st, false);
-            }
+            Action::Restyle(part) => self.s.plots.apply_part(part),
             Action::None => {}
         }
         if before != (self.s.plots.style.clone(), self.s.export.clone()) || action != Action::None {

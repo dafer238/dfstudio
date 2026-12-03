@@ -180,6 +180,18 @@ fn key_name(k: Key) -> &'static str {
     }
 }
 
+/// An aspect of the plot style that the series take on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StylePart {
+    Colours,
+    /// Line kinds (solid, or cycling).
+    Lines,
+    Widths,
+    /// Marker shapes, or none.
+    Markers,
+    MarkerSize,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Series {
     pub y: String,
@@ -276,16 +288,36 @@ impl Series {
     }
     /// Take the look of the `k`-th series of a style.
     pub(crate) fn restyle(&mut self, k: usize, st: &PlotStyle) {
-        self.color = st.color(k);
-        self.marker_color = None;
-        self.width = st.line_pt;
-        self.size = st.marker_pt;
-        self.line = if st.cycle_lines { LineKind::CYCLE[k % LineKind::CYCLE.len()] } else { LineKind::Solid };
-        self.marker = match (st.markers, st.cycle_markers) {
-            (false, _) => Marker::None,
-            (true, false) => Marker::Circle,
-            (true, true) => Marker::CYCLE[k % Marker::CYCLE.len()],
-        };
+        for part in [StylePart::Colours, StylePart::Lines, StylePart::Widths, StylePart::Markers, StylePart::MarkerSize] {
+            self.restyle_part(k, st, part);
+        }
+        if self.line == LineKind::None {
+            self.line = if st.cycle_lines { LineKind::CYCLE[k % LineKind::CYCLE.len()] } else { LineKind::Solid };
+        }
+    }
+    /// Take one aspect of the look of the `k`-th series of a style, keeping
+    /// the rest (a colour set by hand stays when only the markers change).
+    pub(crate) fn restyle_part(&mut self, k: usize, st: &PlotStyle, part: StylePart) {
+        match part {
+            StylePart::Colours => {
+                self.color = st.color(k);
+                self.marker_color = None;
+            }
+            // a series drawn without a line keeps it so
+            StylePart::Lines if self.line != LineKind::None => {
+                self.line = if st.cycle_lines { LineKind::CYCLE[k % LineKind::CYCLE.len()] } else { LineKind::Solid };
+            }
+            StylePart::Lines => {}
+            StylePart::Widths => self.width = st.line_pt,
+            StylePart::Markers => {
+                self.marker = match (st.markers, st.cycle_markers) {
+                    (false, _) => Marker::None,
+                    (true, false) => Marker::Circle,
+                    (true, true) => Marker::CYCLE[k % Marker::CYCLE.len()],
+                };
+            }
+            StylePart::MarkerSize => self.size = st.marker_pt,
+        }
     }
     /// Data labels of the series: (index, value as shown).
     pub(crate) fn point_labels(&self, ys: &[f64]) -> Vec<(usize, String)> {
@@ -452,6 +484,9 @@ pub struct PlotDef {
     /// State order, e.g. `1,2,3,4,1; 5,6` (empty: ascending, closed).
     pub order: String,
     pub isobars: bool,
+    /// Pressure labels on the isobars (absent in files before 1.6: on).
+    #[serde(default = "crate::app::yes")]
+    pub isobar_labels: bool,
     pub labels: bool,
     /// Join consecutive states by the physical process (heat transfer,
     /// compression, expansion, throttling) instead of straight lines.
@@ -487,6 +522,7 @@ impl PlotDef {
             map: StateMap::default(),
             order: String::new(),
             isobars: true,
+            isobar_labels: true,
             labels: true,
             processes: false,
             y3: String::new(),
@@ -510,6 +546,16 @@ pub struct PlotsState {
 impl PlotsState {
     /// Apply a style to every plot: each series takes the look of its
     /// place in the style's cycles (and, with `grid`, plots its grid).
+    /// Apply one changed aspect of the style to every series.
+    pub fn apply_part(&mut self, part: StylePart) {
+        let st = self.style.clone();
+        for p in &mut self.plots {
+            for (k, s) in p.series.iter_mut().enumerate() {
+                s.restyle_part(k, &st, part);
+            }
+        }
+    }
+
     pub fn apply_style(&mut self, st: PlotStyle, grid: bool) {
         for p in &mut self.plots {
             for (k, s) in p.series.iter_mut().enumerate() {
@@ -1475,6 +1521,9 @@ impl PlotsUi {
         };
         ui.label(RichText::new(hint).small().weak());
         ui.checkbox(&mut def.isobars, "Isobars through the states");
+        ui.add_enabled_ui(def.isobars, |ui| {
+            ui.indent("isobar_labels", |ui| ui.checkbox(&mut def.isobar_labels, "Isobar labels").on_hover_text("The pressure of each isobar at its end"));
+        });
         ui.checkbox(&mut def.labels, "State numbers");
     }
 
@@ -1519,14 +1568,14 @@ impl PlotsUi {
         let cyc = c32(style.show(style.color(0)));
         let mut labs: Vec<ScreenLabel> = Vec::new();
         let mut scene = ScreenScene::default();
-        let state_r = style.marker_pt * 1.4 * SCREEN_PX_PER_PT;
+        let state_r = if style.markers { style.marker_pt * 1.4 * SCREEN_PX_PER_PT } else { 0.0 };
         if def.labels {
             let strong = ui.visuals().strong_text_color();
             for (k, s) in &data.states {
-                labs.push(ScreenLabel { at: [tx(s[0], lx), tx(s[1], ly)], text: k.to_string(), color: strong, small: false, clear: state_r + 1.0, above: true });
+                labs.push(ScreenLabel { at: [tx(s[0], lx), tx(s[1], ly)], text: k.to_string(), color: strong, small: false, clear: state_r + 3.0, above: true });
             }
         }
-        for (label, c) in &data.isobars {
+        for (label, c) in data.isobars.iter().filter(|_| def.isobar_labels) {
             if let Some(last) = pts(c, lx, ly).last() {
                 labs.push(ScreenLabel { at: *last, text: label.clone(), color: c32(ISOBAR), small: true, clear: 2.0, above: true });
             }
@@ -1577,10 +1626,16 @@ impl PlotsUi {
             }
             let cyc_w = style.line_pt * 1.2 * SCREEN_PX_PER_PT;
             for (k, p) in data.paths.iter().enumerate() {
-                pu.line(Line::new(if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }, pts(p, lx, ly)).color(cyc).width(cyc_w));
+                pu.line(Line::new(if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }, pts(p, lx, ly)).color(cyc).width(cyc_w).style(if style.cycle_lines {
+                    LineKind::CYCLE[k % LineKind::CYCLE.len()].egui()
+                } else {
+                    LineStyle::Solid
+                }));
             }
             let sp: Vec<[f64; 2]> = pts(&data.states.iter().map(|s| s.1).collect::<Vec<_>>(), lx, ly);
-            pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(state_r).color(cyc).filled(true));
+            if style.markers {
+                pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(state_r).color(cyc).filled(true));
+            }
             // hover read-out: computed cycle paths only (no dome or isobars),
             // snapping to the state points
             let hs: Vec<(String, Color32, Vec<[f64; 2]>)> =
@@ -1746,13 +1801,17 @@ impl PlotsUi {
             s.line = LineKind::Dashed;
             spec.series.push(s);
             let finite = |p: &&[f64; 2]| tx(p[0], def.log_x).is_finite() && tx(p[1], def.log_y).is_finite();
-            if let Some(last) = c.iter().rev().find(finite) {
+            if let Some(last) = c.iter().rev().find(finite).filter(|_| def.isobar_labels) {
                 spec.texts.push(TextSpec { at: *last, text: label.clone(), color: Some(ISOBAR), above: true, bold: false, rel: 0.75 });
             }
         }
         let cyc = style.color(0);
         for (k, p) in data.paths.iter().enumerate() {
             let mut s = SeriesSpec::line(p.clone(), cyc, style.line_pt * 1.2);
+            // further paths (a second loop) in other line kinds with "cycle lines"
+            if style.cycle_lines {
+                s.line = LineKind::CYCLE[k % LineKind::CYCLE.len()];
+            }
             if k == 0 {
                 s.label = vec![Lbl::Text("Cycle".into())];
                 s.legend = true;
@@ -1761,7 +1820,7 @@ impl PlotsUi {
         }
         let mut st = SeriesSpec::line(data.states.iter().map(|s| s.1).collect(), cyc, 0.0);
         st.line = LineKind::None;
-        st.marker = Marker::Circle;
+        st.marker = if style.markers { Marker::Circle } else { Marker::None };
         st.size = style.marker_pt * 1.4;
         spec.series.push(st);
         if def.labels {

@@ -56,6 +56,10 @@ pub struct ExportOpts {
     /// Axis limits set by hand, by figure name: x min, x max, y min, y max,
     /// right y min, right y max (`None`: automatic).
     pub limits: std::collections::BTreeMap<String, Limits>,
+    /// Major tick steps set by hand, by figure name: x, y, right y.
+    pub steps: std::collections::BTreeMap<String, [Option<f64>; 3]>,
+    /// SVG text as editable text instead of glyph outlines.
+    pub svg_text: bool,
 }
 
 /// Hand-set axis limits of a figure (see [`ExportOpts::limits`]).
@@ -72,7 +76,7 @@ fn parse_limit(s: &str) -> Result<Option<f64>, ()> {
 
 impl Default for ExportOpts {
     fn default() -> Self {
-        ExportOpts { format: Format::Pdf, dpi: 600.0, zoomed: false, diagram_scale: 1.0, dir: None, limits: Default::default() }
+        ExportOpts { format: Format::Pdf, dpi: 600.0, zoomed: false, diagram_scale: 1.0, dir: None, limits: Default::default(), steps: Default::default(), svg_text: false }
     }
 }
 
@@ -82,8 +86,8 @@ pub enum Action {
     None,
     /// Apply a preset to the style and every plot.
     Preset(Preset),
-    /// The colours or line cycle changed: restyle every series.
-    Restyle,
+    /// An aspect of the style changed: apply it to every series.
+    Restyle(crate::plots::StylePart),
 }
 
 /// Plot settings shown in the window (per plot, not part of the style).
@@ -102,7 +106,7 @@ pub struct ExportWindow {
     /// The plot has a right y axis (shows its limits).
     pub y2: bool,
     /// Limits as typed (`None`: not read from the settings yet).
-    lim_text: Option<[String; 6]>,
+    lim_text: Option<[String; 9]>,
 }
 
 impl ExportWindow {
@@ -198,6 +202,13 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
             }
         });
         ui.end_row();
+        if opts.format == Format::Svg {
+            ui.label("");
+            ui.checkbox(&mut opts.svg_text, "Editable text").on_hover_text(
+                "Off (default): text as shapes, the same in every program. On: text that Inkscape or Illustrator can edit, shown in the fonts installed where the file is opened (Times New Roman or Arial, else a substitute, which can change sizes and placement)",
+            );
+            ui.end_row();
+        }
         ui.label("Resolution");
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut opts.dpi).range(72.0..=1200.0).speed(5.0).suffix(" dpi"));
@@ -279,7 +290,7 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
         egui::ComboBox::from_id_salt("exp_pal").width(190.0).selected_text(style.palette.label()).show_ui(ui, |ui| {
             for p in Palette::ALL {
                 if ui.selectable_value(&mut style.palette, p, p.label()).clicked() {
-                    action = Action::Restyle;
+                    action = Action::Restyle(crate::plots::StylePart::Colours);
                 }
             }
         });
@@ -287,10 +298,10 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
         ui.label("Series");
         ui.horizontal(|ui| {
             if ui.checkbox(&mut style.cycle_lines, "cycle lines").on_hover_text("Solid, dashed, dotted, dash-dot: tells series apart in greyscale").changed() {
-                action = Action::Restyle;
+                action = Action::Restyle(crate::plots::StylePart::Lines);
             }
             if ui.checkbox(&mut style.cycle_markers, "cycle markers").changed() {
-                action = Action::Restyle;
+                action = Action::Restyle(crate::plots::StylePart::Markers);
             }
         });
         ui.end_row();
@@ -307,7 +318,7 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
         ui.label("Lines");
         ui.horizontal(|ui| {
             if ui.add(egui::DragValue::new(&mut style.line_pt).range(0.25..=6.0).speed(0.05).prefix("series ").suffix(" pt")).changed() {
-                action = Action::Restyle;
+                action = Action::Restyle(crate::plots::StylePart::Widths);
             }
             ui.add(egui::DragValue::new(&mut style.axes_pt).range(0.25..=3.0).speed(0.05).prefix("axes ").suffix(" pt"));
         });
@@ -315,10 +326,10 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
         ui.label("Markers");
         ui.horizontal(|ui| {
             if ui.checkbox(&mut style.markers, "").changed() {
-                action = Action::Restyle;
+                action = Action::Restyle(crate::plots::StylePart::Markers);
             }
             if ui.add_enabled(style.markers, egui::DragValue::new(&mut style.marker_pt).range(0.5..=8.0).speed(0.05).prefix("radius ").suffix(" pt")).changed() {
-                action = Action::Restyle;
+                action = Action::Restyle(crate::plots::StylePart::MarkerSize);
             }
         });
         ui.end_row();
@@ -397,33 +408,46 @@ fn colour_or_auto(ui: &mut egui::Ui, c: &mut Option<[u8; 3]>, auto: [u8; 3], hin
 /// Rows of axis limits: min and max of each axis, empty for automatic.
 fn limit_rows(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts) {
     let cur = opts.limits.get(&w.name).copied().unwrap_or_default();
-    let text = w.lim_text.get_or_insert_with(|| cur.map(|v| v.map(|x| format!("{x}")).unwrap_or_default()));
-    let mut lim = cur;
-    let axes: &[(&str, usize)] = if w.y2 { &[("x limits", 0), ("y limits", 2), ("Right y limits", 4)] } else { &[("x limits", 0), ("y limits", 2)] };
-    for (name, k) in axes {
-        ui.label(*name).on_hover_text("Empty: automatic (all the data, or the zoomed region). Either end can be set alone; \",\" or \".\" as the decimal sign");
+    let cur_steps = opts.steps.get(&w.name).copied().unwrap_or_default();
+    let show = |v: Option<f64>| v.map(|x| format!("{x}")).unwrap_or_default();
+    let text = w.lim_text.get_or_insert_with(|| std::array::from_fn(|i| if i < 6 { show(cur[i]) } else { show(cur_steps[i - 6]) }));
+    let (mut lim, mut steps) = (cur, cur_steps);
+    let axes: &[(&str, usize)] = if w.y2 { &[("x axis", 0), ("y axis", 1), ("Right y axis", 2)] } else { &[("x axis", 0), ("y axis", 1)] };
+    for (name, a) in axes {
+        ui.label(*name).on_hover_text(
+            "From, to and major tick step. Empty: automatic (all the data or the zoomed region, and round steps). Each value can be set alone; \",\" or \".\" as the decimal sign. The step applies to linear axes.",
+        );
         ui.horizontal(|ui| {
-            for (j, hint) in [(*k, "auto min"), (*k + 1, "auto max")] {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (j, hint, width) in [(2 * a, "auto", 58.0), (2 * a + 1, "auto", 58.0), (6 + a, "auto", 50.0)] {
+                if j == 2 * a + 1 {
+                    ui.label("to");
+                } else if j == 6 + a {
+                    ui.label("step");
+                }
                 let ok = parse_limit(&text[j]);
-                let mut te = egui::TextEdit::singleline(&mut text[j]).hint_text(hint).desired_width(78.0);
+                let mut te = egui::TextEdit::singleline(&mut text[j]).hint_text(hint).desired_width(width);
                 if ok.is_err() {
                     te = te.text_color(egui::Color32::from_rgb(220, 60, 60));
                 }
                 ui.add(te);
                 if let Ok(v) = parse_limit(&text[j]) {
-                    lim[j] = v;
-                }
-                if j == *k {
-                    ui.label("to");
+                    if j < 6 {
+                        lim[j] = v;
+                    } else {
+                        // a step must be positive
+                        steps[j - 6] = v.map(f64::abs).filter(|s| *s > 0.0);
+                    }
                 }
             }
         });
         ui.end_row();
     }
-    if lim.iter().any(Option::is_some) {
+    if lim.iter().chain(&steps).any(Option::is_some) {
         ui.label("");
         if ui.small_button("All automatic").clicked() {
             lim = [None; 6];
+            steps = [None; 3];
             *text = Default::default();
         }
         ui.end_row();
@@ -433,6 +457,13 @@ fn limit_rows(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts) {
             opts.limits.remove(&w.name);
         } else {
             opts.limits.insert(w.name.clone(), lim);
+        }
+    }
+    if steps != cur_steps {
+        if steps.iter().all(Option::is_none) {
+            opts.steps.remove(&w.name);
+        } else {
+            opts.steps.insert(w.name.clone(), steps);
         }
     }
 }

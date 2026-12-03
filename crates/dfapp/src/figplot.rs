@@ -121,6 +121,8 @@ pub struct PlotSpec {
     /// Axis limits set by hand (x min, x max, y min, y max, y2 min, y2 max),
     /// in data units; each `None` keeps the automatic (or zoomed) value.
     pub limits: [Option<f64>; 6],
+    /// Major tick steps set by hand (x, y, y2); `None`: automatic.
+    pub steps: [Option<f64>; 3],
 }
 
 /// Apply hand-set limits to a range (in the axis' own scale); a pair that
@@ -224,9 +226,24 @@ fn linear_axis(lo: f64, hi: f64, nbins: usize, minor_on: bool) -> Axis {
             break;
         }
     }
-    let first = (lo / step).ceil() as i64;
-    let last = (hi / step).floor() as i64;
-    let major: Vec<f64> = (first..=last).map(|k| k as f64 * step).collect();
+    stepped_axis(lo, hi, step, ndiv, minor_on)
+}
+
+/// Minor divisions of a major step: four for steps of 2 × 10ⁿ, else five.
+fn divisions(step: f64) -> usize {
+    let m = step / 10f64.powf(step.log10().floor());
+    if (m - 2.0).abs() < 1e-6 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Linear axis with major ticks at the multiples of `step`.
+fn stepped_axis(lo: f64, hi: f64, step: f64, ndiv: usize, minor_on: bool) -> Axis {
+    let first = (lo / step - 1e-9).ceil() as i64;
+    let last = (hi / step + 1e-9).floor() as i64;
+    let major: Vec<f64> = (first..=last).map(|k| k as f64 * step).map(|v| if v.abs() < 1e-12 * step { 0.0 } else { v }).collect();
     let mut minor = Vec::new();
     if minor_on {
         let ms = step / ndiv as f64;
@@ -323,12 +340,52 @@ fn log_axis(lo: f64, hi: f64, nbins: usize, minor_on: bool) -> Axis {
     Axis { lo, hi, major, minor, labels, offset: None }
 }
 
-fn make_axis(r: (f64, f64), log: bool, nbins: usize, minor: bool) -> Axis {
+fn make_axis(r: (f64, f64), log: bool, nbins: usize, minor: bool, step: Option<f64>) -> Axis {
     if log {
         log_axis(r.0, r.1, nbins, minor)
     } else {
-        linear_axis(r.0, r.1, nbins, minor)
+        match step.filter(|s| *s > 0.0 && ((r.1 - r.0) / s) <= 60.0) {
+            Some(s) => stepped_axis(r.0, r.1, s, divisions(s), minor),
+            None => linear_axis(r.0, r.1, nbins, minor),
+        }
     }
+}
+
+/// Round step (1, 2 or 5 × 10ⁿ) of at least `x`.
+fn nice_step(x: f64) -> f64 {
+    let e = 10f64.powf(x.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * e).find(|s| *s >= x * (1.0 - 1e-12)).unwrap_or(10.0 * e)
+}
+
+/// Secondary axis lined up with the primary one: every primary major tick
+/// falls on a round secondary value, and the secondary data `sec` (with
+/// `margin` of its span on each side) fit in the frame. `step`: a
+/// secondary step set by hand. `None` when the primary axis has fewer than
+/// two major ticks or no round step fits.
+fn aligned_axis(ay: &Axis, sec: (f64, f64), margin: f64, step: Option<f64>, minor: bool) -> Option<Axis> {
+    if ay.major.len() < 2 {
+        return None;
+    }
+    let sp = ay.major[1] - ay.major[0];
+    let m0 = ay.major[0];
+    let span = (sec.1 - sec.0).abs().max(1e-12 * sec.0.abs().max(1.0));
+    let (s0, s1) = (sec.0 - margin * span, sec.1 + margin * span);
+    // frame of the primary axis in primary steps, below and above the first tick
+    let (below, above) = ((m0 - ay.lo) / sp, (ay.hi - m0) / sp);
+    let mut ss = step.filter(|s| *s > 0.0).unwrap_or_else(|| nice_step((s1 - s0) / (below + above)));
+    for _ in 0..12 {
+        // the first primary tick on the largest multiple of ss that keeps s0 inside
+        let z = ((s0 + below * ss) / ss + 1e-9).floor() * ss;
+        let (lo2, hi2) = (z - below * ss, z + above * ss);
+        if lo2 <= s0 + 1e-9 * ss && hi2 >= s1 - 1e-9 * ss {
+            return Some(stepped_axis(lo2, hi2, ss, divisions(ss), minor));
+        }
+        if step.is_some() {
+            return None;
+        }
+        ss = nice_step(ss * 1.0001);
+    }
+    None
 }
 
 /// Liang–Barsky clipping of a polyline to a rectangle (x0, y0, x1, y1):
@@ -437,6 +494,11 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         None => range(spec.series.iter().filter(|s| !s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), ly),
     };
     let yr = limit(yr, spec.limits[2], spec.limits[3], ly).unwrap_or((0.0, 1.0));
+    let y2_data = range(spec.series.iter().filter(|s| s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), false).map(|(a, b)| {
+        // without range()'s margins
+        let m = (b - a) / 1.1 * 0.05;
+        (a + m, b - m)
+    });
     let y2r = if has_y2 {
         let auto = spec.view_y2.map(|v| (v[0], v[1])).or_else(|| range(spec.series.iter().filter(|s| s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), false));
         limit(auto, spec.limits[4], spec.limits[5], false)
@@ -483,9 +545,22 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     for _ in 0..2 {
         let nx = if bars { 1 } else { ((r - l) / (fs * 3.0)).floor().clamp(2.0, 9.0) as usize };
         let ny = ((b - t) / (fs * 2.0)).floor().clamp(2.0, 9.0) as usize;
-        let ax = make_axis(xr, lx, nx, st.minor_ticks && !bars);
-        let ay = make_axis(yr, ly, ny, st.minor_ticks);
-        let ay2 = y2r.map(|r2| make_axis(r2, false, ny, st.minor_ticks));
+        let ax = make_axis(xr, lx, nx, st.minor_ticks && !bars, spec.steps[0]);
+        let ay = make_axis(yr, ly, ny, st.minor_ticks, spec.steps[1]);
+        // the right axis lines up with the left one (each left major tick on
+        // a round right value), as on screen, unless its limits are set by
+        // hand or the left axis is logarithmic
+        let ay2 = y2r.map(|r2| {
+            let aligned = if ly || spec.limits[4].is_some() || spec.limits[5].is_some() {
+                None
+            } else {
+                match spec.view_y2 {
+                    Some(v) => aligned_axis(&ay, (v[0].min(v[1]), v[0].max(v[1])), 0.0, spec.steps[2], st.minor_ticks),
+                    None => y2_data.and_then(|d| aligned_axis(&ay, d, 0.05, spec.steps[2], st.minor_ticks)),
+                }
+            };
+            aligned.unwrap_or_else(|| make_axis(r2, false, ny, st.minor_ticks, spec.steps[2]))
+        });
         let yw = ay.labels.iter().map(&pw).fold(0.0, f32::max);
         let y2w = ay2.as_ref().map(|a| a.labels.iter().map(&pw).fold(0.0, f32::max)).unwrap_or(0.0);
         let has_ylabel = !spec.y_label.is_empty();
@@ -827,6 +902,27 @@ mod tests {
         assert_eq!(lg.major, vec![-1.0, 0.0, 1.0, 2.0]);
         assert_eq!(lg.labels[0][0].0, "0.1");
         assert_eq!(lg.minor.len(), 24);
+    }
+
+    #[test]
+    fn right_axis_lines_up_with_the_left() {
+        let ay = linear_axis(0.226, 0.397, 6, true);
+        let a2 = aligned_axis(&ay, (241.8, 299.0), 0.05, None, true).unwrap();
+        // same frame, a right tick at every left tick, round right values
+        assert_eq!(a2.major.len(), ay.major.len());
+        let f = |a: &Axis, v: f64| (v - a.lo) / (a.hi - a.lo);
+        for (p, q) in ay.major.iter().zip(&a2.major) {
+            assert!((f(&ay, *p) - f(&a2, *q)).abs() < 1e-9);
+        }
+        let step = a2.major[1] - a2.major[0];
+        assert!(a2.major.iter().all(|v| ((v / step) - (v / step).round()).abs() < 1e-6));
+        assert!(a2.lo <= 241.8 && a2.hi >= 299.0);
+        // a step set by hand is kept when it fits
+        let a3 = aligned_axis(&ay, (241.8, 299.0), 0.0, Some(20.0), true).unwrap();
+        assert!((a3.major[1] - a3.major[0] - 20.0).abs() < 1e-9);
+        // fixed steps on a plain axis
+        let s = make_axis((0.0, 1.0), false, 5, false, Some(0.25));
+        assert_eq!(s.major, vec![0.0, 0.25, 0.5, 0.75, 1.0]);
     }
 
     #[test]

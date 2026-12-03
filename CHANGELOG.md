@@ -7,6 +7,11 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 ## [Unreleased]
 
 ### Added
+- Figure export: major tick **step** for each axis (automatic by default).
+- The right y axis of exported figures **lines up with the left one**
+  (shared grid lines and round values), as on screen.
+- *Isobar labels* option on property diagrams.
+- SVG export: *Editable text* option (text as shapes by default).
 - Figure export: hand-set **axis limits** (x, y and right y), automatic by
   default, remembered per figure; either end can be set alone.
 - **Label placement** without overlaps, on screen and in exported figures:

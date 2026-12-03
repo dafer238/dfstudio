@@ -715,6 +715,7 @@ dependencies = [
  "egui_extras",
  "egui_plot",
  "image",
+ "miniz_oxide 0.8.9",
  "png 0.17.16",
  "resvg",
  "rfd",
