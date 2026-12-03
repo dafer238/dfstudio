@@ -25,6 +25,7 @@ mod plots;
 mod plotstyle;
 mod project;
 mod recent;
+mod report;
 mod sidebar;
 mod studies_ui;
 mod support;

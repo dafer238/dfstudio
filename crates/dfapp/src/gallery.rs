@@ -83,4 +83,81 @@ mod tests {
             }
         }
     }
+
+    /// A full report of every template, portrait and landscape, written to
+    /// `$DF_GALLERY` when set.
+    #[test]
+    fn report_gallery() {
+        use crate::report::{build, Content, Paper, ReportOpts};
+        let dir = std::env::var("DF_GALLERY").ok();
+        for t in &crate::templates::ALL {
+            let mut s = crate::app::Settings::default();
+            s.text = t.script.to_string();
+            s.cycle = (t.diagram)();
+            (t.studies)(&mut s);
+            let a = run(Request {
+                gen: 1,
+                text: s.text.clone(),
+                opts: dfcore::CompileOptions { unit_system: Some(s.unit_system.clone()), check_fluids: true, files: Default::default() },
+                solve: true,
+                solve_opts: Default::default(),
+                warm: None,
+                init: Default::default(),
+            });
+            let du = s.units_for(&a.model);
+            for table in &mut s.tables {
+                let _ = table.solve_now(&a, &du);
+            }
+            let st = PlotStyle::preset(Preset::Ieee);
+            let size = (mm_to_pt(st.width_mm), mm_to_pt(st.height_mm));
+            let studies = crate::studies_ui::StudiesUi::default();
+            let role = |_: usize| "calc";
+            let opts = ReportOpts::default();
+            let src = crate::tables::Source {
+                a: &a,
+                units: &du,
+                script: &s.text,
+                init: &s.init,
+                tables: &s.tables,
+                opt: &s.opt,
+                opt_result: None,
+                opt_vars: &[],
+                goal: None,
+                cycle: &s.cycle,
+                role: &role,
+            };
+            let book = crate::tables::collect(&src, opts.include());
+            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, script: &s.text };
+            let mut ui = PlotsUi::default();
+            let mut ps = s.plots.clone();
+            ps.apply_style(st.clone(), true);
+            let plots = ps
+                .plots
+                .iter()
+                .filter(|d| d.kind != PlotKind::Surface)
+                .filter_map(|d| ui.spec(d, &inp, &st, false).map(|sp| (d.name.clone(), render(&sp, &st, size.0, size.1))))
+                .collect();
+            let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, script: &s.text };
+            let diagram = crate::cycle::diagram_figure(&s.cycle, &cinp, 1.0);
+            let charts = crate::cycle::component_order(&s.cycle)
+                .into_iter()
+                .map(|(id, _, _)| {
+                    let r = crate::components::report(&s.cycle, &cinp, id, s.cycle.path_diagram);
+                    let figs = r.charts.iter().filter(|c| c.missing.is_empty()).map(|ch| render(&crate::components::chart_spec(ch, &st), &st, size.0, size.1)).collect();
+                    (r.title.clone(), figs)
+                })
+                .collect();
+            let c = Content { title: t.name.to_string(), subtitle: "Unit system: test".into(), script: s.text.clone(), book, plots, opt_plot: None, diagram, charts };
+            let stem = t.name.replace(' ', "_");
+            for (tag, o) in
+                [("A4", opts.clone()), ("A4_landscape", ReportOpts { landscape: true, ..opts.clone() }), ("Letter", ReportOpts { paper: Paper::Letter, ..opts.clone() })]
+            {
+                let b = build(&c, &o);
+                assert!(b.starts_with(b"%PDF") && b.len() > 5000, "{stem} {tag}");
+                if let Some(d) = &dir {
+                    std::fs::write(format!("{d}/{stem}_report_{tag}.pdf"), b).unwrap();
+                }
+            }
+        }
+    }
 }

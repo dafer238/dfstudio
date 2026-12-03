@@ -90,6 +90,8 @@ pub struct Page {
     ops: String,
     /// The page uses the Symbol font (Greek letters of typeset names).
     symbol: bool,
+    /// The page uses Courier (code).
+    mono: bool,
 }
 
 impl Page {
@@ -189,6 +191,13 @@ impl Page {
             _ => "f",
         };
         let _ = writeln!(self.ops, "{op} Q");
+    }
+    /// Monospaced text (Courier, 0.6 em per character) with its baseline
+    /// at `y`.
+    pub fn mono(&mut self, x: f32, y: f32, size: f32, s: &str, c: Rgb) {
+        self.fill_col(c);
+        self.mono = true;
+        let _ = writeln!(self.ops, "BT /F6 {size:.2} Tf {x:.2} {:.2} Td {} Tj ET", self.y(y), pdf_string(s));
     }
     /// Text with its baseline at `y`.
     pub fn text(&mut self, x: f32, y: f32, size: f32, s: &str, bold: bool, align: Align, c: Rgb) {
@@ -390,8 +399,19 @@ impl Pdf {
         Pdf { width, height, pages: Vec::new(), title: title.into() }
     }
     pub fn page(&mut self) -> &mut Page {
-        self.pages.push(Page { h: self.height, ops: String::new(), symbol: false });
+        self.pages.push(Page { h: self.height, ops: String::new(), symbol: false, mono: false });
         self.pages.last_mut().unwrap()
+    }
+    /// The last page (a new one when there is none).
+    pub fn current(&mut self) -> &mut Page {
+        if self.pages.is_empty() {
+            return self.page();
+        }
+        self.pages.last_mut().unwrap()
+    }
+    /// All pages, e.g. to add page numbers once the count is known.
+    pub fn pages_mut(&mut self) -> &mut [Page] {
+        &mut self.pages
     }
     pub fn finish(self) -> Vec<u8> {
         let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
@@ -403,6 +423,9 @@ impl Pdf {
         let first = 8;
         let symbol = self.pages.iter().any(|p| p.symbol);
         let f3 = if symbol { format!(" /F3 {} 0 R", first + 2 * n_pages) } else { String::new() };
+        // Courier, when a page uses it, after the Symbol font
+        let mono = self.pages.iter().any(|p| p.mono);
+        let f6 = if mono { format!(" /F6 {} 0 R", first + 2 * n_pages + symbol as usize) } else { String::new() };
         let mut obj = |out: &mut Vec<u8>, body: &[u8]| {
             offsets.push(out.len());
             let n = offsets.len();
@@ -422,7 +445,7 @@ impl Pdf {
             obj(
                 &mut out,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F4 6 0 R /F5 7 0 R{f3} >> >> /Contents {} 0 R >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F4 6 0 R /F5 7 0 R{f3}{f6} >> >> /Contents {} 0 R >>",
                     self.width,
                     self.height,
                     first + 1 + 2 * i
@@ -436,6 +459,9 @@ impl Pdf {
         }
         if symbol {
             obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>");
+        }
+        if mono {
+            obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>");
         }
         let xref = out.len();
         let mut x = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
