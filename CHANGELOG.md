@@ -6,6 +6,22 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **dF and dR** temperature-difference units (a degree Fahrenheit or a
+  rankine of difference, 5/9 K), next to dK and dC.
+- *Units > Units per quantity*: **Temperature difference** (dC, dK, dF,
+  dR), separate from absolute temperature, and **Dimensionless (per unit /
+  percent)**, to show every `-` or `%` value per unit or in percent.
+
+### Fixed
+- A variable written in a temperature-difference unit (`{dC}`, `[dK]`)
+  offered the absolute temperature units in its unit dropdown; choosing one
+  lost the difference unit and added the scale offset (a 20 dC difference
+  shown as 293.15 K). It now offers dC, dK, dF and dR, converted by the
+  degree size alone, and display presets give it the difference unit of
+  their temperature unit (dK in SI, dF in Imperial). An absolute unit saved
+  for a difference by an earlier version is ignored.
+
 ## [1.6.0] - 2026-12-03
 
 ### Added

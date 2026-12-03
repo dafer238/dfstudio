@@ -287,7 +287,7 @@ impl Unit {
     /// Temperature-difference unit (`dK`, `deltaC`, ...): converts without
     /// the affine offset of absolute temperature scales.
     pub fn is_delta(&self) -> bool {
-        self.dim == Dim::TEMP && DELTA_TEMP.contains(&self.symbol.trim().to_lowercase().as_str())
+        self.dim == Dim::TEMP && is_delta_symbol(&self.symbol)
     }
     /// Convert a value expressed in `self` into `other` (same dimension).
     /// When either side is a temperature difference only the scale factors
@@ -324,8 +324,31 @@ pub fn si_symbol(dim: Dim) -> String {
     }
 }
 
-/// Names of the temperature-difference unit (factor 1, no offset).
-const DELTA_TEMP: &[&str] = &["dk", "deltak", "deltac", "dc"];
+/// Names of the temperature-difference units (no offset): a kelvin or
+/// degree Celsius of difference, and a rankine or degree Fahrenheit of
+/// difference (5/9 K).
+const DELTA_TEMP_K: &[&str] = &["dk", "deltak", "deltac", "dc"];
+const DELTA_TEMP_R: &[&str] = &["dr", "deltar", "deltaf", "df"];
+
+/// Whether a unit symbol names a temperature difference (`dK`, `dC`, `dF`,
+/// `dR`, `deltaC`, ...).
+pub fn is_delta_symbol(s: &str) -> bool {
+    let k = s.trim().to_lowercase();
+    DELTA_TEMP_K.contains(&k.as_str()) || DELTA_TEMP_R.contains(&k.as_str())
+}
+
+/// The temperature-difference unit with the degree size of an absolute
+/// temperature unit: `C` gives `dC`, `F` gives `dF`; a difference unit is
+/// returned as it is, and anything else gives `None`.
+pub fn delta_of(symbol: &str) -> Option<&'static str> {
+    match symbol.trim().to_lowercase().as_str() {
+        "k" | "kelvin" | "dk" | "deltak" => Some("dK"),
+        "c" | "degc" | "°c" | "ºc" | "celsius" | "dc" | "deltac" => Some("dC"),
+        "f" | "degf" | "°f" | "ºf" | "fahrenheit" | "df" | "deltaf" => Some("dF"),
+        "r" | "degr" | "rankine" | "dr" | "deltar" => Some("dR"),
+        _ => None,
+    }
+}
 
 struct Atom {
     factor: f64,
@@ -379,7 +402,8 @@ fn atoms() -> &'static HashMap<&'static str, (f64, f64, Dim)> {
         add(&["c", "degc", "°c", "ºc", "celsius"], 1.0, 273.15, D::TEMP);
         add(&["f", "degf", "°f", "ºf", "fahrenheit"], 5.0 / 9.0, 459.67 * 5.0 / 9.0, D::TEMP);
         add(&["r", "degr", "rankine"], 5.0 / 9.0, 0.0, D::TEMP);
-        add(DELTA_TEMP, 1.0, 0.0, D::TEMP);
+        add(DELTA_TEMP_K, 1.0, 0.0, D::TEMP);
+        add(DELTA_TEMP_R, 5.0 / 9.0, 0.0, D::TEMP);
         // amount
         add(&["mol"], 1.0, 0.0, D::AMOUNT);
         add(&["kmol"], 1e3, 0.0, D::AMOUNT);
@@ -1125,6 +1149,33 @@ mod tests {
         assert_eq!(c.convert(5.0, &dk), 5.0);
         let f = parse_unit("F").unwrap();
         assert!((dk.convert(5.0, &f) - 9.0).abs() < 1e-12);
+    }
+    /// dF and dR are a degree Fahrenheit (a rankine) of difference: 5/9 K,
+    /// with no offset in any direction.
+    #[test]
+    fn delta_temperature_imperial() {
+        let (dk, dc, df, dr) = (parse_unit("dK").unwrap(), parse_unit("dC").unwrap(), parse_unit("dF").unwrap(), parse_unit("dR").unwrap());
+        for u in [&dk, &dc, &df, &dr, &parse_unit("deltaF").unwrap(), &parse_unit("deltaR").unwrap()] {
+            assert!(u.is_delta() && u.dim == Dim::TEMP && u.offset == 0.0, "{u:?}");
+        }
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} != {b}");
+        close(dc.convert(10.0, &df), 18.0);
+        close(df.convert(18.0, &dk), 10.0);
+        close(dr.convert(9.0, &dc), 5.0);
+        close(df.convert(7.0, &dr), 7.0);
+        close(dk.convert(1.0, &dc), 1.0);
+        // a difference in a Fahrenheit model unit system is a rankine difference
+        let us = UnitSystem::imperial();
+        close(dk.convert(10.0, &us.unit_for(Dim::TEMP)), 18.0);
+        close(us.unit_for(Dim::TEMP).convert(18.0, &dc), 10.0);
+        // the absolute units are not differences
+        for s in ["K", "C", "F", "R", "d", "dPa"] {
+            assert!(!is_delta_symbol(s), "{s}");
+        }
+        assert_eq!(delta_of("C"), Some("dC"));
+        assert_eq!(delta_of("R"), Some("dR"));
+        assert_eq!(delta_of("deltaF"), Some("dF"));
+        assert_eq!(delta_of("bar"), None);
     }
     #[test]
     fn systems() {
