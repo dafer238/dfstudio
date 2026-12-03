@@ -306,8 +306,8 @@ pub fn candidates(text: &str, start: usize, prefix: &str, analysis: Option<&Anal
         }
         Ctx::Unit(dim) => {
             let mut seen = std::collections::HashSet::new();
-            for q in crate::units_ui::QUANTITIES.iter().map(|q| q.dim).chain([Dim::NONE]) {
-                for u in crate::units_ui::choices(q) {
+            for q in crate::units_ui::QUANTITIES {
+                for u in crate::units_ui::choices_of(q.dim, q.kind) {
                     if !seen.insert(u) {
                         continue;
                     }

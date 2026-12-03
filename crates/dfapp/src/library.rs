@@ -783,8 +783,10 @@ impl Library {
         let q = self.search.to_lowercase();
         egui::Grid::new("lib_units").striped(true).num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
             for qn in crate::units_ui::QUANTITIES {
-                let units: Vec<&str> =
-                    crate::units_ui::choices(qn.dim).into_iter().filter(|u| q.is_empty() || u.to_lowercase().contains(&q) || qn.label.to_lowercase().contains(&q)).collect();
+                let units: Vec<&str> = crate::units_ui::choices_of(qn.dim, qn.kind)
+                    .into_iter()
+                    .filter(|u| q.is_empty() || u.to_lowercase().contains(&q) || qn.label.to_lowercase().contains(&q))
+                    .collect();
                 if units.is_empty() {
                     continue;
                 }
@@ -798,15 +800,6 @@ impl Library {
                 });
                 ui.end_row();
             }
-            ui.label("Temperature difference");
-            ui.horizontal(|ui| {
-                for u in ["dK", "dC"] {
-                    if ui.small_button(u).clicked() {
-                        act = Some(Action::Insert(format!("[{u}]")));
-                    }
-                }
-            });
-            ui.end_row();
         });
         ui.label(RichText::new("Compound units are written with / and - (or *), powers with ^ or **: kJ/kg-K, W/m^2-K, m**3/kg.").small().weak());
         act

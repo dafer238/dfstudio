@@ -6,7 +6,7 @@ use crate::deps::{DepAction, Deps, GraphState};
 use crate::editor::{fmt_num, status_color, Editor, EditorContext, Focus};
 use crate::plots::{PlotInputs, PlotsState, PlotsUi};
 use crate::studies_ui::{GoalForm, OptForm, ParamTable, StudiesUi};
-use crate::units_ui::{choices, choices_for, custom_key, effective_units, DisplayPreset, UnitPrefs, QUANTITIES};
+use crate::units_ui::{choices_for, choices_for_var, choices_of, custom_key, effective_units, unit_fits, var_kind, DisplayPreset, Kind, UnitPrefs, QUANTITIES};
 use dfcore::dffile::{Artifact, DfFile, Meta};
 use dfcore::locale::Separators;
 use dfcore::units::parse_unit;
@@ -1438,7 +1438,12 @@ impl DfApp {
             Some(u) => self.s.unit_prefs.quantities.insert(key.to_string(), u),
             None => self.s.unit_prefs.quantities.remove(key),
         };
-        self.s.display_units.retain(|_, u| parse_unit(u).map_or(true, |x| x.dim != dim));
+        // the per-variable units of that quantity only: a choice for
+        // temperature differences leaves absolute temperatures alone
+        match QUANTITIES.iter().find(|q| q.key == key) {
+            Some(q) => self.s.display_units.retain(|_, u| !unit_fits(q, u)),
+            None => self.s.display_units.retain(|_, u| parse_unit(u).map_or(true, |x| x.dim != dim)),
+        }
     }
 
     fn reset_display_units(&mut self) {
@@ -1451,20 +1456,20 @@ impl DfApp {
         let a = self.analysis.clone();
         let model_us = a.as_ref().map(|a| a.model.unit_system.clone()).unwrap_or_else(|| self.s.unit_system.clone());
         // number of variables of each quantity in the model
-        let mut count: HashMap<dfcore::units::Dim, usize> = HashMap::new();
+        let mut count: HashMap<(dfcore::units::Dim, Kind), usize> = HashMap::new();
         if let Some(a) = &a {
             for i in 0..a.model.vars.len() {
                 if let Some(d) = a.model.var_dim(i as u32) {
-                    *count.entry(d).or_default() += 1;
+                    *count.entry((d, var_kind(&a.model, i, d))).or_default() += 1;
                 }
             }
         }
         ui.label(RichText::new("Applies to every variable of the quantity; a preset resets these.").small().weak());
         let mut change: Option<(String, dfcore::units::Dim, Option<String>)> = None;
         for q in QUANTITIES {
-            let n = count.get(&q.dim).copied().unwrap_or(0);
+            let n = count.get(&(q.dim, q.kind)).copied().unwrap_or(0);
             let chosen = self.s.unit_prefs.chosen(q).map(str::to_string);
-            let current = self.s.unit_prefs.unit_for(q.dim, &model_us);
+            let current = self.s.unit_prefs.unit_for(q.dim, q.kind, &model_us);
             let shown = current.clone().unwrap_or_else(|| "script".into());
             let mut title = format!("{}: {shown}", q.label);
             if n > 0 {
@@ -1478,15 +1483,15 @@ impl DfApp {
                 RichText::new(title)
             };
             let r = ui.menu_button(text, |ui| {
-                let preset = match self.s.unit_prefs.preset {
-                    Some(p) => format!("Preset ({})", p.unit_for(q.dim, &model_us).symbol),
+                let preset = match self.s.unit_prefs.preset_unit(q, &model_us) {
+                    Some(u) => format!("Preset ({u})"),
                     None => "As in the script".into(),
                 };
                 if ui.radio(chosen.is_none(), preset).clicked() {
                     change = Some((q.key.to_string(), q.dim, None));
                 }
                 ui.separator();
-                for o in choices(q.dim) {
+                for o in choices_of(q.dim, q.kind) {
                     if ui.radio(chosen.as_deref() == Some(o), o).clicked() {
                         change = Some((q.key.to_string(), q.dim, Some(o.to_string())));
                     }
@@ -1502,7 +1507,7 @@ impl DfApp {
         }
         // quantities with custom units (EUR, EUR/yr, ...) found in the model
         if let Some(a) = &a {
-            let mut customs: Vec<(dfcore::units::Dim, usize)> = count.iter().filter(|(d, _)| d.has_custom()).map(|(d, n)| (*d, *n)).collect();
+            let mut customs: Vec<(dfcore::units::Dim, usize)> = count.iter().filter(|((d, _), _)| d.has_custom()).map(|((d, _), n)| (*d, *n)).collect();
             customs.sort_by_key(|(d, _)| d.to_string());
             if !customs.is_empty() {
                 ui.separator();
@@ -1510,7 +1515,7 @@ impl DfApp {
             }
             for (dim, n) in customs {
                 let key = custom_key(dim);
-                let chosen = self.s.unit_prefs.unit_for(dim, &model_us);
+                let chosen = self.s.unit_prefs.unit_for(dim, Kind::Plain, &model_us);
                 let title = format!("{}: {}  ({n})", dim, chosen.clone().unwrap_or_else(|| "script".into()));
                 let text = if chosen.is_some() { RichText::new(title).strong() } else { RichText::new(title) };
                 ui.menu_button(text, |ui| {
@@ -1550,7 +1555,7 @@ impl DfApp {
             crate::varname::line_label(ui, &[crate::varname::Seg::Unit(current)], RichText::new(current), None);
             return;
         };
-        let mut opts = choices_for(&a.model, dim);
+        let mut opts = choices_for_var(&a.model, i, dim);
         if !opts.iter().any(|o| o == current) && !current.is_empty() {
             opts.insert(0, current.to_string());
         }
@@ -1914,7 +1919,7 @@ impl DfApp {
                             let before = unit.clone();
                             let mut sel = before.clone();
                             if let Some(dim) = m.var_dim(i as u32) {
-                                let mut opts = choices_for(m, dim);
+                                let mut opts = choices_for_var(m, i, dim);
                                 if !opts.iter().any(|o| *o == before) && !before.is_empty() {
                                     opts.insert(0, before.clone());
                                 }

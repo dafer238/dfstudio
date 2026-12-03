@@ -339,7 +339,9 @@ DeltaF Studio separates three things:
    Imperial (°F, psia, Btu), or a custom one: `$UnitSystem SI C bar kJ`.
 2. **Unit literals**: a number followed by `[unit]` is *converted* to the
    model unit system: `P = 10 [bar]` gives 1000 in a kPa model. Use
-   `[dK]`, `[deltaC]` for temperature *differences*; `dT = 5 [K]` is read
+   `[dK]`, `[dC]`, `[dF]`, `[dR]` (or `[deltaC]`, ...) for temperature
+   *differences*: they convert by the degree size alone (1 dC = 1 dK =
+   1.8 dF = 1.8 dR), without an offset; `dT = 5 [K]` is read
    as an absolute temperature (−268.15 °C in a °C model). Write differences
    without a unit or with `[dK]`.
    A unit at the end of an equation, after a space, applies to the
@@ -363,6 +365,20 @@ in it; *Preset* (or *As in the script*, before any preset) goes back. For
 example: *Display units preset > Engineering*, then *Units per quantity >
 Mass flow rate > t/h*: temperatures in °C, pressures in bar, enthalpies in
 kJ/kg and mass flows in t/h. Quantities you changed are shown in bold.
+
+Two entries are not dimensions of their own:
+
+- **Temperature difference**: temperature variables written in a
+  difference unit in the script (`dT_sh = 5 [dK]`, `dT_lm = ... {dK}`).
+  They are offered dC, dK, dF and dR, here and in the unit dropdown of each
+  variable, never C, K, F or R (which would add the scale offset). A preset
+  shows them in the difference unit of its temperature unit: dK in SI, dC
+  in Engineering, dF in Imperial.
+- **Dimensionless (per unit / percent)**: `-` shows every dimensionless
+  value per unit (0.85), `%` in percent (85 %). It covers values written in
+  `[-]` or `[%]` and ratios computed from dimensional values, not angles
+  (`deg`, `rad`), nor a bare number without a unit, whose dimension is not
+  known: write `eta = 0.85 [-]` to include it. Presets leave it alone.
 
 A value is shown in the first unit found in this order:
 
