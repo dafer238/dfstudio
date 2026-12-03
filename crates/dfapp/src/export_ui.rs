@@ -49,15 +49,15 @@ pub struct ExportOpts {
     pub dpi: f32,
     /// Plots: the region shown on screen instead of all the data.
     pub zoomed: bool,
-    /// Width of an exported cycle diagram (mm).
-    pub diagram_mm: f32,
+    /// Scale of an exported cycle diagram (1: as on the canvas at 100 %).
+    pub diagram_scale: f32,
     /// Folder of the last export.
     pub dir: Option<std::path::PathBuf>,
 }
 
 impl Default for ExportOpts {
     fn default() -> Self {
-        ExportOpts { format: Format::Pdf, dpi: 600.0, zoomed: false, diagram_mm: 180.0, dir: None }
+        ExportOpts { format: Format::Pdf, dpi: 600.0, zoomed: false, diagram_scale: 1.0, dir: None }
     }
 }
 
@@ -210,8 +210,17 @@ fn controls(ui: &mut egui::Ui, w: &ExportWindow, opts: &mut ExportOpts, style: &
             });
             ui.end_row();
         } else {
-            ui.label("Width");
-            ui.add(egui::DragValue::new(&mut opts.diagram_mm).range(40.0..=600.0).speed(1.0).suffix(" mm")).on_hover_text("The height follows the diagram");
+            ui.label("Scale");
+            let mut pct = opts.diagram_scale * 100.0;
+            if ui
+                .add(egui::DragValue::new(&mut pct).range(20.0..=400.0).speed(1.0).suffix(" %"))
+                .on_hover_text(
+                    "100 %: text at the sizes of the canvas (component labels 8 pt). The size follows the diagram; a vector figure can also be scaled where it is placed",
+                )
+                .changed()
+            {
+                opts.diagram_scale = pct / 100.0;
+            }
             ui.end_row();
         }
         if matches!(w.target, Target::Plot(_)) {

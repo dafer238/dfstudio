@@ -1259,7 +1259,7 @@ impl PlotsUi {
                 }
                 let (lc, mc) = (c32(style.show(s.color)), c32(style.show(s.marker_rgb())));
                 if s.line != LineKind::None {
-                    pu.line(Line::new(name.clone(), p.clone()).color(lc).width(s.width * SCREEN_PX_PER_PT).style(s.line.egui()));
+                    pu.line(Line::new(name.clone(), p.clone()).allow_band(false).color(lc).width(s.width * SCREEN_PX_PER_PT).style(s.line.egui()));
                 }
                 if let Some(shape) = s.marker.egui() {
                     pu.points(Points::new(name.clone(), p.clone()).shape(shape).radius(s.size * SCREEN_PX_PER_PT).color(mc).filled(true));

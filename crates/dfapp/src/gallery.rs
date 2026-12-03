@@ -69,7 +69,7 @@ mod tests {
                 }
             }
             let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, script: &s.text };
-            if let Some(fig) = crate::cycle::diagram_figure(&s.cycle, &cinp, 180.0) {
+            if let Some(fig) = crate::cycle::diagram_figure(&s.cycle, &cinp, 1.0) {
                 out(&dir, &format!("{stem}_diagram"), &fig, &Format::ALL);
             }
             let st = PlotStyle::preset(Preset::Ieee);

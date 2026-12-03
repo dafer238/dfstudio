@@ -808,7 +808,7 @@ impl DfApp {
             }
             Target::Cycle => {
                 let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
-                crate::cycle::diagram_figure(&self.s.cycle, &inp, self.s.export.diagram_mm)
+                crate::cycle::diagram_figure(&self.s.cycle, &inp, self.s.export.diagram_scale)
             }
             Target::Chart(id, key) => {
                 let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };

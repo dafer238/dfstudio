@@ -2862,16 +2862,16 @@ fn unit_legend_h(d: &CycleDiagram, inp: &CycleInputs) -> f32 {
     }
 }
 
-/// The cycle diagram alone as a figure `width_mm` wide (the height follows
-/// the diagram), for export.
-pub fn diagram_figure(d: &CycleDiagram, inp: &CycleInputs, width_mm: f32) -> Option<crate::figure::Figure> {
+/// The cycle diagram alone as a figure, `scale` points per diagram unit
+/// (1: the text at the sizes of the canvas at 100 %), for export.
+pub fn diagram_figure(d: &CycleDiagram, inp: &CycleInputs, scale: f32) -> Option<crate::figure::Figure> {
     let (lo, hi) = padded_bounds(d)?;
-    let w = crate::figplot::mm_to_pt(width_mm);
     let m = 6.0;
-    let s = (w - 2.0 * m) / (hi[0] - lo[0]);
+    let s = scale.clamp(0.2, 5.0);
+    let w = (hi[0] - lo[0]) * s + 2.0 * m;
     let h = (hi[1] - lo[1]) * s + 2.0 * m + unit_legend_h(d, inp);
     let mut fig = crate::figure::Figure::new(w, h, crate::figure::Family::Sans, Some([255, 255, 255]));
-    draw_diagram(&mut fig, d, inp, [m, m, w - m, h - m], f32::INFINITY);
+    draw_diagram(&mut fig, d, inp, [m, m, w - m, h - m], s);
     Some(fig)
 }
 
