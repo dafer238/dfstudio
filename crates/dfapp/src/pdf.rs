@@ -470,8 +470,9 @@ impl Pdf {
                 )
                 .as_bytes(),
             );
-            let mut body = format!("<< /Length {} >>\nstream\n", p.ops.len()).into_bytes();
-            body.extend_from_slice(p.ops.as_bytes());
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(p.ops.as_bytes(), 6);
+            let mut body = format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", z.len()).into_bytes();
+            body.extend_from_slice(&z);
             body.extend_from_slice(b"\nendstream");
             obj(&mut out, &body);
         }
@@ -568,6 +569,22 @@ impl Canvas for crate::figure::Figure {
     }
 }
 
+/// The document with its compressed streams inflated, for tests to read.
+#[cfg(test)]
+pub(crate) fn inflated(b: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(k) = b[i..].windows(7).position(|w| w == b"stream\n").map(|k| k + i + 7) {
+        let end = b[k..].windows(10).position(|w| w == b"\nendstream").unwrap() + k;
+        out.extend_from_slice(&b[i..k]);
+        out.extend_from_slice(&miniz_oxide::inflate::decompress_to_vec_zlib(&b[k..end]).unwrap_or_else(|_| b[k..end].to_vec()));
+        out.extend_from_slice(b"\nendstream");
+        i = end + 10;
+    }
+    out.extend_from_slice(&b[i..]);
+    String::from_utf8_lossy(&out).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,7 +598,7 @@ mod tests {
         p.circle([300.0, 300.0], 20.0, 1.0, Some([0, 0, 0]), None);
         pdf.page().line([0.0, 0.0], [10.0, 10.0], 1.0, [0, 0, 0]);
         let b = pdf.finish();
-        let s = String::from_utf8_lossy(&b);
+        let s = inflated(&b);
         assert!(s.starts_with("%PDF-1.4") && s.trim_end().ends_with("%%EOF"));
         assert!(s.contains("/Count 2") && s.contains("\\260") && s.contains("eta") && s.contains("(Test \\(1\\))"));
         // every xref offset points at the start of "n 0 obj"
@@ -599,12 +616,12 @@ mod tests {
         // names are formatted by default
         let mut pdf = Pdf::new(200.0, 100.0, "t");
         pdf.page().text(10.0, 10.0, 10.0, "plain", false, Align::Left, [0, 0, 0]);
-        let plain = String::from_utf8_lossy(&pdf.finish()).to_string();
+        let plain = inflated(&pdf.finish());
         assert!(!plain.contains("/Symbol"), "no Symbol font unless a page uses it");
         let mut pdf = Pdf::new(200.0, 100.0, "t");
         pdf.page().rich(10.0, 50.0, 10.0, &[Seg::Name("eta_th"), Seg::Text(" = 0.37")], false, Align::Left, [0, 0, 0]);
         let b = pdf.finish();
-        let s = String::from_utf8_lossy(&b);
+        let s = inflated(&b);
         assert!(s.contains("/F3 10 0 R") && s.contains("10 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>"));
         assert!(s.contains("/F3 10.00 Tf") && s.contains("(h) Tj") && s.contains("(th) Tj") && s.contains("( = 0.37) Tj"));
         // the subscript is smaller and lower

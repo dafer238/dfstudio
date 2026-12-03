@@ -123,6 +123,9 @@ pub struct Figure {
     pub bg: Option<Rgb>,
     pub family: Family,
     pub prims: Vec<Prim>,
+    /// SVG: text as editable `<text>` (shown in the fonts installed where it
+    /// is opened) instead of glyph outlines (the same everywhere).
+    pub svg_text: bool,
 }
 
 // ------------------------------------------------------------------ fonts
@@ -130,25 +133,112 @@ pub struct Figure {
 static SANS: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Regular.ttf");
 static SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Bold.ttf");
 static SERIF: &[u8] = include_bytes!("../assets/fonts/LiberationSerif-Regular.ttf");
+static SERIF_BOLD: &[u8] = include_bytes!("../assets/fonts/LiberationSerif-Bold.ttf");
 
-fn faces() -> &'static [ttf_parser::Face<'static>; 3] {
-    static F: OnceLock<[ttf_parser::Face<'static>; 3]> = OnceLock::new();
+fn faces() -> &'static [ttf_parser::Face<'static>; 4] {
+    static F: OnceLock<[ttf_parser::Face<'static>; 4]> = OnceLock::new();
     F.get_or_init(|| {
         let f = |d: &'static [u8]| ttf_parser::Face::parse(d, 0).expect("bundled font");
-        [f(SANS), f(SANS_BOLD), f(SERIF)]
+        [f(SANS), f(SANS_BOLD), f(SERIF), f(SERIF_BOLD)]
     })
+}
+
+fn face(family: Family, bold: bool) -> &'static ttf_parser::Face<'static> {
+    &faces()[match (family, bold) {
+        (Family::Sans, false) => 0,
+        (Family::Sans, true) => 1,
+        (Family::Serif, false) => 2,
+        (Family::Serif, true) => 3,
+    }]
 }
 
 /// Advance width of `s` at `size` points.
 pub fn text_width(family: Family, bold: bool, s: &str, size: f32) -> f32 {
-    let face = &faces()[match (family, bold) {
-        (Family::Sans, false) => 0,
-        (Family::Sans, true) => 1,
-        (Family::Serif, _) => 2,
-    }];
+    let face = face(family, bold);
     let upem = face.units_per_em() as f32;
     let w: f32 = s.chars().map(|c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).map(|a| a as f32 / upem).unwrap_or(0.5)).sum();
-    w * size * if bold && family == Family::Serif { 1.04 } else { 1.0 }
+    w * size
+}
+
+/// A piece of a glyph outline in figure coordinates (points, y down).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cmd {
+    M([f32; 2]),
+    L([f32; 2]),
+    /// Quadratic Bézier: control point, end point.
+    Q([f32; 2], [f32; 2]),
+    Z,
+}
+
+/// Collects a glyph's outline, mapped by `map` from font units.
+struct Outline<'a, F: Fn(f32, f32) -> [f32; 2]> {
+    out: &'a mut Vec<Cmd>,
+    map: F,
+}
+
+impl<F: Fn(f32, f32) -> [f32; 2]> ttf_parser::OutlineBuilder for Outline<'_, F> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.out.push(Cmd::M((self.map)(x, y)));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.out.push(Cmd::L((self.map)(x, y)));
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.out.push(Cmd::Q((self.map)(x1, y1), (self.map)(x, y)));
+    }
+    fn curve_to(&mut self, _x1: f32, _y1: f32, _x2: f32, _y2: f32, x: f32, y: f32) {
+        // TrueType (the bundled fonts) has quadratic outlines only
+        self.out.push(Cmd::L((self.map)(x, y)));
+    }
+    fn close(&mut self) {
+        self.out.push(Cmd::Z);
+    }
+}
+
+/// Outlines of the glyphs of a text, laid out as every backend lays it out
+/// (advance widths of the bundled fonts, no kerning), so that text drawn as
+/// shapes looks the same everywhere, with or without the fonts installed.
+pub fn text_outline(at: [f32; 2], rot: bool, runs: &[Run], family: Family, bold: bool) -> Vec<Cmd> {
+    let face = face(family, bold);
+    let upem = face.units_per_em() as f32;
+    let mut out = Vec::new();
+    for r in runs {
+        let k = r.size / upem;
+        let mut u = r.dx;
+        for ch in r.text.chars() {
+            let Some(g) = face.glyph_index(ch) else {
+                u += 0.5 * r.size;
+                continue;
+            };
+            let (pen, rise) = (u, r.rise);
+            // along the baseline x, up y; turned text reads upwards
+            let map = |gx: f32, gy: f32| {
+                let (x, y) = (pen + gx * k, rise + gy * k);
+                if rot {
+                    [at[0] - y, at[1] - x]
+                } else {
+                    [at[0] + x, at[1] - y]
+                }
+            };
+            face.outline_glyph(g, &mut Outline { out: &mut out, map });
+            u += face.glyph_hor_advance(g).map(|a| a as f32 * k).unwrap_or(0.5 * r.size);
+        }
+    }
+    out
+}
+
+/// SVG path data of an outline.
+fn svg_path_data(cmds: &[Cmd]) -> String {
+    let mut d = String::new();
+    for c in cmds {
+        let _ = match c {
+            Cmd::M(p) => write!(d, "M{:.2} {:.2}", p[0], p[1]),
+            Cmd::L(p) => write!(d, "L{:.2} {:.2}", p[0], p[1]),
+            Cmd::Q(c, p) => write!(d, "Q{:.2} {:.2} {:.2} {:.2}", c[0], c[1], p[0], p[1]),
+            Cmd::Z => write!(d, "Z"),
+        };
+    }
+    d
 }
 
 /// Font database of the rasteriser: the bundled fonts only, so a PNG looks
@@ -157,7 +247,7 @@ fn fontdb() -> Arc<resvg::usvg::fontdb::Database> {
     static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
-        for f in [SANS, SANS_BOLD, SERIF] {
+        for f in [SANS, SANS_BOLD, SERIF, SERIF_BOLD] {
             db.load_font_data(f.to_vec());
         }
         db.set_sans_serif_family("Liberation Sans");
@@ -229,7 +319,7 @@ impl Figure {
     }
 
     pub fn new(w: f32, h: f32, family: Family, bg: Option<Rgb>) -> Self {
-        Figure { w, h, bg, family, prims: Vec::new() }
+        Figure { w, h, bg, family, prims: Vec::new(), svg_text: false }
     }
 
     pub fn path(&mut self, pts: Vec<[f32; 2]>, closed: bool, stroke: Option<Stroke>, fill: Option<Rgb>) {
@@ -383,6 +473,10 @@ fn svg_paint(s: &mut String, stroke: &Option<Stroke>, fill: &Option<Rgb>) {
 
 /// The figure as an SVG document (sizes in points).
 pub fn to_svg(fig: &Figure) -> String {
+    svg_doc(fig, fig.svg_text)
+}
+
+fn svg_doc(fig: &Figure, editable: bool) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     let _ = writeln!(s, "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{:.2}pt\" height=\"{:.2}pt\" viewBox=\"0 0 {:.2} {:.2}\">", fig.w, fig.h, fig.w, fig.h);
@@ -411,6 +505,9 @@ pub fn to_svg(fig: &Figure) -> String {
                 let _ = write!(s, "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.3}\"", c[0], c[1], r);
                 svg_paint(&mut s, stroke, fill);
                 s.push_str("/>\n");
+            }
+            Prim::Text { at, rot, runs, family, bold, color } if !editable => {
+                let _ = writeln!(s, "<path d=\"{}\" fill=\"{}\"/>", svg_path_data(&text_outline(*at, *rot, runs, *family, *bold)), hex(*color));
             }
             Prim::Text { at, rot, runs, family, bold, color } => {
                 let _ = write!(
@@ -444,7 +541,7 @@ pub struct Raster {
 }
 
 pub fn rasterize(fig: &Figure, px_per_pt: f32) -> Option<Raster> {
-    let svg = to_svg(fig);
+    let svg = svg_doc(fig, false);
     let opt = resvg::usvg::Options { fontdb: fontdb(), ..Default::default() };
     let tree = resvg::usvg::Tree::from_str(&svg, &opt).ok()?;
     let (w, h) = (((fig.w * px_per_pt).round() as u32).max(1), ((fig.h * px_per_pt).round() as u32).max(1));
@@ -617,7 +714,44 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
                     (Family::Serif, false) => "F4",
                     (Family::Serif, true) => "F5",
                 };
-                let _ = write!(ops, "q {} rg BT ", col(*color));
+                // the glyphs as filled shapes (the same in every reader,
+                // whatever fonts it has), then the text invisibly over them
+                // (render mode 3) so that it can be searched and copied
+                let _ = write!(ops, "q {} rg ", col(*color));
+                let mut cur = [0.0f32; 2];
+                let mut start = [0.0f32; 2];
+                let mut any = false;
+                for c in text_outline(*at, *rot, runs, *family, *bold) {
+                    any = true;
+                    match c {
+                        Cmd::M(p) => {
+                            let q = tf(p);
+                            let _ = write!(ops, "{:.2} {:.2} m ", q[0], q[1]);
+                            (cur, start) = (q, q);
+                        }
+                        Cmd::L(p) => {
+                            let q = tf(p);
+                            let _ = write!(ops, "{:.2} {:.2} l ", q[0], q[1]);
+                            cur = q;
+                        }
+                        Cmd::Q(c, p) => {
+                            // quadratic to cubic: controls 2/3 of the way to c
+                            let (c, q) = (tf(c), tf(p));
+                            let c1 = [cur[0] + 2.0 / 3.0 * (c[0] - cur[0]), cur[1] + 2.0 / 3.0 * (c[1] - cur[1])];
+                            let c2 = [q[0] + 2.0 / 3.0 * (c[0] - q[0]), q[1] + 2.0 / 3.0 * (c[1] - q[1])];
+                            let _ = write!(ops, "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c ", c1[0], c1[1], c2[0], c2[1], q[0], q[1]);
+                            cur = q;
+                        }
+                        Cmd::Z => {
+                            ops.push_str("h ");
+                            cur = start;
+                        }
+                    }
+                }
+                if any {
+                    ops.push_str("f\n");
+                }
+                ops.push_str("BT 3 Tr ");
                 for r in runs {
                     // chunks in one font: Greek letters in Symbol
                     let mut u = r.dx;
@@ -1031,9 +1165,15 @@ mod tests {
     fn every_format_encodes() {
         let f = sample();
         let svg = to_svg(&f);
-        assert!(svg.contains("<svg") && svg.contains("stroke-dasharray") && svg.contains("rotate(-90)"));
+        // text as glyph outlines by default, as editable text on request
+        assert!(svg.contains("<svg") && svg.contains("stroke-dasharray") && !svg.contains("<text") && svg.contains("Q"));
+        let mut ft = f.clone();
+        ft.svg_text = true;
+        assert!(to_svg(&ft).contains("rotate(-90)"));
         let pdf = to_pdf(&f, "t");
-        assert!(pdf.starts_with(b"%PDF") && pdf.windows(8).any(|w| w == b"/F4 8.00".as_slice() || w.starts_with(b"/F4")));
+        let s = crate::pdf::inflated(&pdf);
+        // glyphs filled as shapes, and the text invisible over them
+        assert!(pdf.starts_with(b"%PDF") && s.contains("/F4 8.00 Tf") && s.contains("3 Tr") && s.contains(" c "));
         let emf = to_emf(&f);
         assert_eq!(u32::from_le_bytes(emf[0..4].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(emf[48..52].try_into().unwrap()) as usize, emf.len());

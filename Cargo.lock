@@ -707,7 +707,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dfapp"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "dfcore",
  "eframe",
@@ -715,6 +715,7 @@ dependencies = [
  "egui_extras",
  "egui_plot",
  "image",
+ "miniz_oxide 0.8.9",
  "png 0.17.16",
  "resvg",
  "rfd",
@@ -728,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "dfcli"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "dfcore",
  "serde_json",
@@ -737,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "dfcore"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "coolprop-sys",
  "crc32fast",

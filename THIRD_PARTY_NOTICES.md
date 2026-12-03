@@ -50,7 +50,8 @@ Vera, Bitstream Vera Licence), Noto Emoji (SIL Open Font Licence 1.1) and
 emoji-icon-font (MIT).
 
 Exported figures (SVG, PDF, EMF, PNG, JPEG) are laid out with, and images
-are drawn with, Liberation Sans and Liberation Serif 2.1
+are drawn with (as glyph outlines in SVG and PDF), Liberation Sans and
+Liberation Serif 2.1
 (https://github.com/liberationfonts/liberation-fonts), metric-compatible
 with Arial/Helvetica and Times New Roman: Digitized data copyright (c) 2010
 Google Corporation with Reserved Font Arimo, Tinos and Cousine; Copyright

@@ -84,7 +84,7 @@ mod tests {
         }
     }
 
-    /// The figure options of 0.6 (label placement with leader lines and
+    /// The figure options of 1.6 (label placement with leader lines and
     /// boxes, data labels, hand-set limits, grid and legend colours) on the
     /// examples, written to `$DF_GALLERY` when set.
     #[test]
@@ -141,6 +141,10 @@ mod tests {
                         }
                     }
                     def.grid = true;
+                }
+                if def.kind == PlotKind::Property {
+                    // process labels with typeset efficiencies (eta_s)
+                    def.processes = true;
                 }
                 let spec0 = ui.spec(def, &inp, &base, false).unwrap();
                 if def.kind == PlotKind::Property {

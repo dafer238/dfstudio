@@ -23,6 +23,8 @@ rfd = "0.15"
 resvg = { version = "0.45", default-features = false, features = ["text"] }
 png = "0.17"
 ttf-parser = "0.25"
+# PDF content streams (FlateDecode)
+miniz_oxide = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rust_xlsxwriter = { version = "0.105", default-features = false }
 

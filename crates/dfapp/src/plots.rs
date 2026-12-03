@@ -180,6 +180,18 @@ fn key_name(k: Key) -> &'static str {
     }
 }
 
+/// An aspect of the plot style that the series take on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StylePart {
+    Colours,
+    /// Line kinds (solid, or cycling).
+    Lines,
+    Widths,
+    /// Marker shapes, or none.
+    Markers,
+    MarkerSize,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Series {
     pub y: String,
@@ -197,7 +209,7 @@ pub struct Series {
     /// Plot against the secondary (right) y axis.
     #[serde(default)]
     pub y2: bool,
-    /// Value labels at the points (off in files before 0.6).
+    /// Value labels at the points (off in files before 1.6).
     #[serde(default)]
     pub data_labels: DataLabels,
     /// Points labelled with `DataLabels::Selected`: 1-based numbers and
@@ -276,16 +288,36 @@ impl Series {
     }
     /// Take the look of the `k`-th series of a style.
     pub(crate) fn restyle(&mut self, k: usize, st: &PlotStyle) {
-        self.color = st.color(k);
-        self.marker_color = None;
-        self.width = st.line_pt;
-        self.size = st.marker_pt;
-        self.line = if st.cycle_lines { LineKind::CYCLE[k % LineKind::CYCLE.len()] } else { LineKind::Solid };
-        self.marker = match (st.markers, st.cycle_markers) {
-            (false, _) => Marker::None,
-            (true, false) => Marker::Circle,
-            (true, true) => Marker::CYCLE[k % Marker::CYCLE.len()],
-        };
+        for part in [StylePart::Colours, StylePart::Lines, StylePart::Widths, StylePart::Markers, StylePart::MarkerSize] {
+            self.restyle_part(k, st, part);
+        }
+        if self.line == LineKind::None {
+            self.line = if st.cycle_lines { LineKind::CYCLE[k % LineKind::CYCLE.len()] } else { LineKind::Solid };
+        }
+    }
+    /// Take one aspect of the look of the `k`-th series of a style, keeping
+    /// the rest (a colour set by hand stays when only the markers change).
+    pub(crate) fn restyle_part(&mut self, k: usize, st: &PlotStyle, part: StylePart) {
+        match part {
+            StylePart::Colours => {
+                self.color = st.color(k);
+                self.marker_color = None;
+            }
+            // a series drawn without a line keeps it so
+            StylePart::Lines if self.line != LineKind::None => {
+                self.line = if st.cycle_lines { LineKind::CYCLE[k % LineKind::CYCLE.len()] } else { LineKind::Solid };
+            }
+            StylePart::Lines => {}
+            StylePart::Widths => self.width = st.line_pt,
+            StylePart::Markers => {
+                self.marker = match (st.markers, st.cycle_markers) {
+                    (false, _) => Marker::None,
+                    (true, false) => Marker::Circle,
+                    (true, true) => Marker::CYCLE[k % Marker::CYCLE.len()],
+                };
+            }
+            StylePart::MarkerSize => self.size = st.marker_pt,
+        }
     }
     /// Data labels of the series: (index, value as shown).
     pub(crate) fn point_labels(&self, ys: &[f64]) -> Vec<(usize, String)> {
@@ -337,7 +369,7 @@ fn user_or(user: &str, auto: Vec<Lbl>) -> Vec<Lbl> {
     if user.is_empty() {
         auto
     } else {
-        vec![Lbl::Text(user.into())]
+        owned(&varname::label_segs(user))
     }
 }
 
@@ -402,7 +434,7 @@ fn axis_parts(cols: &[&Column]) -> Vec<(String, Part)> {
 /// variable names typeset (see [`crate::varname`]).
 fn axis_text(ctx: &egui::Context, user: &str, auto: &[(String, Part)]) -> egui::WidgetText {
     if !user.is_empty() {
-        return user.to_string().into();
+        return varname::widget_text(ctx, &varname::label_segs(user), egui::TextStyle::Body.resolve(&ctx.global_style()));
     }
     let segs: Vec<Seg> = auto
         .iter()
@@ -452,7 +484,15 @@ pub struct PlotDef {
     /// State order, e.g. `1,2,3,4,1; 5,6` (empty: ascending, closed).
     pub order: String,
     pub isobars: bool,
+    /// Pressure labels on the isobars (absent in files before 1.6: on).
+    #[serde(default = "crate::app::yes")]
+    pub isobar_labels: bool,
+    /// State numbers.
     pub labels: bool,
+    /// Labels of the computed processes (`1-2 compression, eta_s = 0.85`);
+    /// before 1.6 they followed `labels`.
+    #[serde(default = "crate::app::yes")]
+    pub process_labels: bool,
     /// Join consecutive states by the physical process (heat transfer,
     /// compression, expansion, throttling) instead of straight lines.
     #[serde(default)]
@@ -487,7 +527,9 @@ impl PlotDef {
             map: StateMap::default(),
             order: String::new(),
             isobars: true,
+            isobar_labels: true,
             labels: true,
+            process_labels: true,
             processes: false,
             y3: String::new(),
             z3: String::new(),
@@ -510,6 +552,16 @@ pub struct PlotsState {
 impl PlotsState {
     /// Apply a style to every plot: each series takes the look of its
     /// place in the style's cycles (and, with `grid`, plots its grid).
+    /// Apply one changed aspect of the style to every series.
+    pub fn apply_part(&mut self, part: StylePart) {
+        let st = self.style.clone();
+        for p in &mut self.plots {
+            for (k, s) in p.series.iter_mut().enumerate() {
+                s.restyle_part(k, &st, part);
+            }
+        }
+    }
+
     pub fn apply_style(&mut self, st: PlotStyle, grid: bool) {
         for p in &mut self.plots {
             for (k, s) in p.series.iter_mut().enumerate() {
@@ -1059,11 +1111,13 @@ impl PlotsUi {
                 v.panel_fill = bg;
                 v.window_fill = bg;
                 ui.style_mut().visuals = v;
-                match def.kind {
+                // padding inside the background: egui_plot draws the axis
+                // labels a little outside the plot rectangle
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 14, top: 8, bottom: 10 }).show(ui, |ui| match def.kind {
                     PlotKind::XY => self.xy(ui, def, inp, style),
                     PlotKind::Property => self.property(ui, def, inp, style),
                     PlotKind::Surface => self.surface(ui, def, inp),
-                }
+                });
             });
         });
     }
@@ -1475,7 +1529,12 @@ impl PlotsUi {
         };
         ui.label(RichText::new(hint).small().weak());
         ui.checkbox(&mut def.isobars, "Isobars through the states");
+        ui.add_enabled_ui(def.isobars, |ui| {
+            ui.indent("isobar_labels", |ui| ui.checkbox(&mut def.isobar_labels, "Isobar labels").on_hover_text("The pressure of each isobar at its end"));
+        });
         ui.checkbox(&mut def.labels, "State numbers");
+        ui.add_enabled(def.processes, egui::Checkbox::new(&mut def.process_labels, "Process labels"))
+            .on_hover_text("The kind of each computed process and its isentropic efficiency (with Compute processes)");
     }
 
     fn prop_data(&mut self, def: &PlotDef, inp: &PlotInputs) -> Arc<PropData> {
@@ -1506,7 +1565,7 @@ impl PlotsUi {
         let xl = if def.x_label.is_empty() { format!("{} [{}]", key_name(xk), data.x_unit) } else { def.x_label.clone() };
         let yl = if def.y_label.is_empty() { format!("{} [{}]", key_name(yk), data.y_unit) } else { def.y_label.clone() };
         let body = egui::TextStyle::Body.resolve(ui.style());
-        let auto = |user: &str, l: String| if user.is_empty() { varname::widget_text(ui.ctx(), &varname::head_segs(&l), body.clone()) } else { l.into() };
+        let auto = |_user: &str, l: String| varname::widget_text(ui.ctx(), &varname::label_segs(&l), body.clone());
         let (xl, yl) = (auto(&def.x_label, xl), auto(&def.y_label, yl));
         let mut plot = Plot::new(("prop", def.name.as_str())).x_axis_label(xl).y_axis_label(yl).show_grid(def.grid).x_axis_formatter(axis_fmt(lx)).y_axis_formatter(axis_fmt(ly));
         plot = with_log_grids(plot, lx, ly);
@@ -1519,19 +1578,19 @@ impl PlotsUi {
         let cyc = c32(style.show(style.color(0)));
         let mut labs: Vec<ScreenLabel> = Vec::new();
         let mut scene = ScreenScene::default();
-        let state_r = style.marker_pt * 1.4 * SCREEN_PX_PER_PT;
+        let state_r = if style.markers { style.marker_pt * 1.4 * SCREEN_PX_PER_PT } else { 0.0 };
         if def.labels {
             let strong = ui.visuals().strong_text_color();
             for (k, s) in &data.states {
-                labs.push(ScreenLabel { at: [tx(s[0], lx), tx(s[1], ly)], text: k.to_string(), color: strong, small: false, clear: state_r + 1.0, above: true });
+                labs.push(ScreenLabel { at: [tx(s[0], lx), tx(s[1], ly)], text: k.to_string(), color: strong, small: false, clear: state_r + 3.0, above: true });
             }
         }
-        for (label, c) in &data.isobars {
+        for (label, c) in data.isobars.iter().filter(|_| def.isobar_labels) {
             if let Some(last) = pts(c, lx, ly).last() {
                 labs.push(ScreenLabel { at: *last, text: label.clone(), color: c32(ISOBAR), small: true, clear: 2.0, above: true });
             }
         }
-        if def.labels {
+        if def.process_labels {
             for (m, t) in &data.process_labels {
                 labs.push(ScreenLabel { at: [tx(m[0], lx), tx(m[1], ly)], text: t.clone(), color: cyc, small: true, clear: 2.0, above: false });
             }
@@ -1577,10 +1636,16 @@ impl PlotsUi {
             }
             let cyc_w = style.line_pt * 1.2 * SCREEN_PX_PER_PT;
             for (k, p) in data.paths.iter().enumerate() {
-                pu.line(Line::new(if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }, pts(p, lx, ly)).color(cyc).width(cyc_w));
+                pu.line(Line::new(if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }, pts(p, lx, ly)).color(cyc).width(cyc_w).style(if style.cycle_lines {
+                    LineKind::CYCLE[k % LineKind::CYCLE.len()].egui()
+                } else {
+                    LineStyle::Solid
+                }));
             }
             let sp: Vec<[f64; 2]> = pts(&data.states.iter().map(|s| s.1).collect::<Vec<_>>(), lx, ly);
-            pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(state_r).color(cyc).filled(true));
+            if style.markers {
+                pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(state_r).color(cyc).filled(true));
+            }
             // hover read-out: computed cycle paths only (no dome or isobars),
             // snapping to the state points
             let hs: Vec<(String, Color32, Vec<[f64; 2]>)> =
@@ -1704,7 +1769,7 @@ impl PlotsUi {
             let Some(yc) = find(&cols, &s.y) else { continue };
             let name = series_name(s, yc, has_y2);
             spec.series.push(SeriesSpec {
-                label: owned(&varname::head_segs(&name)),
+                label: owned(&varname::label_segs(&name)),
                 pts: xc.values.iter().zip(&yc.values).map(|(x, y)| [*x, *y]).collect(),
                 color: s.color,
                 width: s.width,
@@ -1725,7 +1790,8 @@ impl PlotsUi {
         let (xk, yk) = def.diagram.axes();
         let ink = style.ink();
         let mut spec = PlotSpec { title: def.title.clone(), log_x: def.log_x, log_y: def.log_y, legend: def.legend, grid: def.grid, ..Default::default() };
-        let auto = |user: &str, k: Key, unit: &str| if user.is_empty() { owned(&varname::head_segs(&format!("{} [{unit}]", key_name(k)))) } else { vec![Lbl::Text(user.into())] };
+        let auto =
+            |user: &str, k: Key, unit: &str| if user.is_empty() { owned(&varname::head_segs(&format!("{} [{unit}]", key_name(k)))) } else { owned(&varname::label_segs(user)) };
         spec.x_label = auto(&def.x_label, xk, &data.x_unit);
         spec.y_label = auto(&def.y_label, yk, &data.y_unit);
         let dome_w = (style.line_pt * 0.8).max(0.5);
@@ -1746,13 +1812,17 @@ impl PlotsUi {
             s.line = LineKind::Dashed;
             spec.series.push(s);
             let finite = |p: &&[f64; 2]| tx(p[0], def.log_x).is_finite() && tx(p[1], def.log_y).is_finite();
-            if let Some(last) = c.iter().rev().find(finite) {
+            if let Some(last) = c.iter().rev().find(finite).filter(|_| def.isobar_labels) {
                 spec.texts.push(TextSpec { at: *last, text: label.clone(), color: Some(ISOBAR), above: true, bold: false, rel: 0.75 });
             }
         }
         let cyc = style.color(0);
         for (k, p) in data.paths.iter().enumerate() {
             let mut s = SeriesSpec::line(p.clone(), cyc, style.line_pt * 1.2);
+            // further paths (a second loop) in other line kinds with "cycle lines"
+            if style.cycle_lines {
+                s.line = LineKind::CYCLE[k % LineKind::CYCLE.len()];
+            }
             if k == 0 {
                 s.label = vec![Lbl::Text("Cycle".into())];
                 s.legend = true;
@@ -1761,13 +1831,15 @@ impl PlotsUi {
         }
         let mut st = SeriesSpec::line(data.states.iter().map(|s| s.1).collect(), cyc, 0.0);
         st.line = LineKind::None;
-        st.marker = Marker::Circle;
+        st.marker = if style.markers { Marker::Circle } else { Marker::None };
         st.size = style.marker_pt * 1.4;
         spec.series.push(st);
-        if def.labels {
+        if def.process_labels {
             for (m, t) in &data.process_labels {
                 spec.texts.push(TextSpec { at: *m, text: t.clone(), color: Some(cyc), above: false, bold: false, rel: 0.75 });
             }
+        }
+        if def.labels {
             for (k, s) in &data.states {
                 spec.texts.push(TextSpec { at: *s, text: k.to_string(), color: None, above: true, bold: true, rel: 0.9 });
             }
@@ -2545,8 +2617,8 @@ fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, l
             continue;
         }
         let font = if l.small { egui::TextStyle::Small } else { egui::TextStyle::Body }.resolve(ui.style());
-        let g = painter.layout_no_wrap(l.text.clone(), font, l.color);
-        let lab = crate::labels::Label { anchor: a, w: g.size().x + 2.0 * bp, h: g.size().y + 2.0 * bp, clear: l.clear, above: l.above };
+        let g = varname::shape(&painter, &varname::label_segs(&l.text), &font, l.color);
+        let lab = crate::labels::Label { anchor: a, w: g.size.x + 2.0 * bp, h: g.size.y + 2.0 * bp, clear: l.clear, above: l.above };
         items.push((lab, g, l.color));
     }
     let mut sc = crate::labels::Scene { bounds: [frame.min.x + 2.0, frame.min.y + 2.0, frame.max.x - 2.0, frame.max.y - 2.0], ..Default::default() };
@@ -2572,7 +2644,7 @@ fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, l
         if style.label_boxes {
             painter.rect(r, 2.0, v.extreme_bg_color, Stroke::new(0.6, v.weak_text_color()), egui::StrokeKind::Inside);
         }
-        painter.galley(r.min + Vec2::splat(bp), g, color);
+        g.paint(&painter, r.min + Vec2::splat(bp), color);
     }
 }
 
@@ -2597,7 +2669,7 @@ fn own_legend_rect(ui: &egui::Ui, frame: egui::Rect, names: &[String]) -> Option
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
     let painter = ui.painter_at(frame);
-    let shaped: Vec<varname::Shaped> = names.iter().map(|n| varname::shape(&painter, &varname::head_segs(n), &font, Color32::PLACEHOLDER)).collect();
+    let shaped: Vec<varname::Shaped> = names.iter().map(|n| varname::shape(&painter, &varname::label_segs(n), &font, Color32::PLACEHOLDER)).collect();
     let icon = font.size;
     let (pad, gap) = (6.0, 4.0);
     let rh = shaped.iter().map(|s| s.size.y).fold(icon, f32::max);
@@ -2611,7 +2683,7 @@ fn legend(ui: &mut egui::Ui, frame: egui::Rect, entries: &[(String, &Series)], h
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
     let painter = ui.painter_at(frame);
-    let shaped: Vec<varname::Shaped> = entries.iter().map(|(n, _)| varname::shape(&painter, &varname::head_segs(n), &font, Color32::PLACEHOLDER)).collect();
+    let shaped: Vec<varname::Shaped> = entries.iter().map(|(n, _)| varname::shape(&painter, &varname::label_segs(n), &font, Color32::PLACEHOLDER)).collect();
     let icon = font.size;
     let (pad, gap) = (6.0, 4.0);
     let rh = shaped.iter().map(|s| s.size.y).fold(icon, f32::max);

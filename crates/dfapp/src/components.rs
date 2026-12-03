@@ -1759,8 +1759,8 @@ pub fn chart_spec(ch: &Chart, style: &crate::plotstyle::PlotStyle) -> crate::fig
     use crate::figplot::{owned, Lbl, PlotSpec, SeriesSpec, VLineSpec};
     use crate::plots::{LineKind, Marker};
     let mut spec = PlotSpec {
-        x_label: owned(&crate::varname::head_segs(&ch.x_label)),
-        y_label: owned(&crate::varname::head_segs(&ch.y_label)),
+        x_label: owned(&crate::varname::label_segs(&ch.x_label)),
+        y_label: owned(&crate::varname::label_segs(&ch.y_label)),
         log_y: ch.log_y,
         bars: ch.bars.clone(),
         legend: ch.bars.is_empty(),

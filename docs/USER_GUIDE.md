@@ -644,7 +644,9 @@ The Plots tab holds any number of plots, saved with the project.
   separated by spaces, with one unit when they share it
   (`W_net Q_in [kW]`) or each its own (`eta_th [-] W_net [kW]`).
 * **Property diagram**: T-s, P-h, P-v, h-s and T-h with saturation dome,
-  isobars through the states and the cycle path; map the arrays holding
+  isobars through the states (*Isobar labels* shows or hides their
+  pressures) and the cycle path; *State numbers* and *Process labels*
+  show or hide the two kinds of labels independently; map the arrays holding
   T, P, h, s, v and give the state order (`1,2,3,4,1; 5,6`).
   Without further options, consecutive states at equal pressure are joined
   along the isobar and the others by a straight line. **Compute
@@ -701,14 +703,22 @@ set in Liberation Sans or Liberation Serif, metric-compatible with
 Arial/Helvetica and Times New Roman, which PDF and EMF readers substitute
 for them; 3D plots are not exported yet.
 
-**Axis limits.** The export window has *x limits*, *y limits* and, for a
-plot with a right axis, *Right y limits* fields. Empty fields keep the
-automatic range (all the data with 5 % margins, or the zoomed region); a
-number fixes that end exactly (`0` to `1`, `-1000` to `10`), and either end
-can be set alone. A comma or a point is accepted as the decimal sign. The
-limits are remembered for each figure; *All automatic* clears them. The
-right axis keeps its own scale and ticks in the export, so its limits are
-independent of the left axis.
+**Axis limits and steps.** The export window has *x axis*, *y axis* and,
+for a plot with a right axis, *Right y axis* rows with three fields: from,
+to and the major tick *step*. Empty fields keep the automatic values (all
+the data with 5 % margins, or the zoomed region, and round steps); a number
+fixes that value exactly (`0` to `1`, `-1000` to `10`, step `0.25`), and
+each can be set alone. A comma or a point is accepted as the decimal sign.
+The step applies to linear axes. The values are remembered for each figure;
+*All automatic* clears them.
+
+**Right axis lined up with the left one.** As on screen, the right axis of
+an exported figure is scaled so that each major tick of the left axis falls
+on a round value of the right axis: both share the same horizontal grid
+lines (with or without a grid drawn), in *All data* and in *As zoomed on
+screen*. The right axis takes the smallest round step (1, 2, 2.5 or 5 ×
+10ⁿ) for which all its data fit. With right-axis limits set by hand, or a
+logarithmic left axis, the right axis gets its own ticks instead.
 
 **Labels that do not overlap.** State numbers, isobar pressures, process
 labels and data labels are placed, in this order, at the free position
@@ -730,6 +740,15 @@ background (*auto*: the figure background) and its opacity (0 lets the
 curves show through, as matplotlib's `framealpha`). Opacity is written as
 true transparency in PDF and SVG and blended with the background in EMF,
 which has no transparency.
+
+**Text in PDF and SVG.** Text is drawn as the shapes of the glyphs of the
+bundled Liberation fonts, so a figure looks the same in every viewer,
+whatever fonts are installed where it is opened, and the same as the PNG.
+In PDF the text is also written invisibly over the shapes, so it can still
+be searched and copied. For an SVG to edit in Inkscape or Illustrator, tick
+*Editable text*: the text is then kept as text and shown in the fonts
+installed there (Times New Roman or Arial, else a substitute, which can
+change sizes and placement).
 
 *Export > Python script (matplotlib)* writes or copies a self-contained
 matplotlib script with the data and the current style (`STYLES` and
