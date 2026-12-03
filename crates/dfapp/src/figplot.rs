@@ -685,7 +685,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     let boxed = st.label_boxes;
     let item = |fig: &Figure, anchor: [f32; 2], text: &str, size: f32, bold: bool, clear: f32, above: bool, color: Rgb| {
         let bp = if boxed { 0.25 * size } else { 0.0 };
-        let w = fig.width(&[Seg::Text(text)], size, bold) + 2.0 * bp;
+        let w = fig.width(&crate::varname::label_segs(text), size, bold) + 2.0 * bp;
         Item { lab: crate::labels::Label { anchor, w, h: 0.95 * size + 2.0 * bp, clear, above }, text: text.to_string(), size, bold, color }
     };
     let mut items: Vec<Item> = Vec::new();
@@ -761,7 +761,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             } else {
                 0.0
             };
-            fig.text([rc[0] + bp, rc[1] + bp + 0.74 * it.size], it.size, &it.text, it.bold, HAlign::Left, it.color);
+            fig.rich([rc[0] + bp, rc[1] + bp + 0.74 * it.size], it.size, &crate::varname::label_segs(&it.text), it.bold, HAlign::Left, it.color);
         }
     }
 
@@ -849,7 +849,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     }
     if !spec.title.is_empty() {
         let ty = pad + fs * 1.1 * 0.85;
-        fig.rich([(l + r) / 2.0, ty], fs * 1.1, &crate::varname::head_segs(&spec.title), false, HAlign::Center, fg);
+        fig.rich([(l + r) / 2.0, ty], fs * 1.1, &crate::varname::label_segs(&spec.title), false, HAlign::Center, fg);
     }
 
     // legend

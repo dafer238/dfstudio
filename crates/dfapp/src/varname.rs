@@ -294,7 +294,7 @@ pub struct Typeset {
 
 /// Text in a line: a variable name (typeset when names are formatted) or
 /// plain text.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Seg<'a> {
     Name(&'a str),
     Text(&'a str),
@@ -759,6 +759,64 @@ pub fn head_segs(s: &str) -> Vec<Seg<'_>> {
     v
 }
 
+/// Segments of free text (a title, an axis label or legend entry typed by
+/// the user, a plot annotation such as `1-2 compression, eta_s = 0.850`):
+/// words that are variable names, i.e. that hold an underscore (`eta_s`,
+/// `w_net`, `T_1`) or name a Greek letter (`eta`, `Delta`), are typeset;
+/// `[...]` holds a unit; the rest is text.
+pub fn text_segs(s: &str) -> Vec<Seg<'_>> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let is_name = |w: &str| {
+        let underscore = w.contains('_') && !w.starts_with('_') && !w.ends_with('_') && !w.contains("__");
+        (underscore && parse(w).is_some()) || greek(w).is_some()
+    };
+    let mut v = Vec::new();
+    let mut from = 0;
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        if c == '[' {
+            if let Some(k) = s[i..].find(']') {
+                v.push(Seg::Text(&s[from..=i]));
+                v.push(Seg::Unit(&s[i + 1..i + k]));
+                from = i + k;
+                i += k + 1;
+                prev = Some(']');
+                continue;
+            }
+        }
+        if c.is_alphabetic() && !prev.is_some_and(ident) {
+            let end = s[i..].find(|c: char| !ident(c)).map_or(s.len(), |k| i + k);
+            let w = &s[i..end];
+            if is_name(w) {
+                v.push(Seg::Text(&s[from..i]));
+                v.push(Seg::Name(w));
+                from = end;
+            }
+            prev = w.chars().last();
+            i = end;
+            continue;
+        }
+        prev = Some(c);
+        i += c.len_utf8();
+    }
+    v.push(Seg::Text(&s[from..]));
+    v.retain(|x| !matches!(x, Seg::Text("") | Seg::Unit("")));
+    v
+}
+
+/// Segments of any label: a column header or series name (`name [unit]`)
+/// as [`head_segs`], other text as [`text_segs`].
+pub fn label_segs(s: &str) -> Vec<Seg<'_>> {
+    let h = head_segs(s);
+    if matches!(h.first(), Some(Seg::Name(_))) {
+        h
+    } else {
+        text_segs(s)
+    }
+}
+
 /// Text for a widget that takes [`egui::WidgetText`] (plot axis labels):
 /// the plain text in raw mode, else one galley holding the typeset line
 /// (in the widget's text colour, accents included).
@@ -1045,5 +1103,19 @@ mod tests {
         assert_eq!(t.runs[0].text, "kJ/kg");
         assert!(!needs(&[Seg::Unit("kW")], both));
         assert!(needs(&[Seg::Unit("kW/K")], both));
+    }
+}
+
+#[cfg(test)]
+mod text_segs_tests {
+    use super::*;
+
+    #[test]
+    fn names_in_free_text() {
+        assert_eq!(text_segs("1-2 compression, eta_s = 0.850"), vec![Seg::Text("1-2 compression, "), Seg::Name("eta_s"), Seg::Text(" = 0.850")]);
+        assert_eq!(text_segs("Specific work [kJ/kg]"), vec![Seg::Text("Specific work ["), Seg::Unit("kJ/kg"), Seg::Text("]")]);
+        assert_eq!(text_segs("Delta T over eta"), vec![Seg::Name("Delta"), Seg::Text(" T over "), Seg::Name("eta")]);
+        assert_eq!(text_segs("P = 150 bar"), vec![Seg::Text("P = 150 bar")]);
+        assert_eq!(label_segs("eta_th [-]")[0], Seg::Name("eta_th"));
     }
 }

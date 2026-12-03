@@ -645,7 +645,8 @@ The Plots tab holds any number of plots, saved with the project.
   (`W_net Q_in [kW]`) or each its own (`eta_th [-] W_net [kW]`).
 * **Property diagram**: T-s, P-h, P-v, h-s and T-h with saturation dome,
   isobars through the states (*Isobar labels* shows or hides their
-  pressures) and the cycle path; map the arrays holding
+  pressures) and the cycle path; *State numbers* and *Process labels*
+  show or hide the two kinds of labels independently; map the arrays holding
   T, P, h, s, v and give the state order (`1,2,3,4,1; 5,6`).
   Without further options, consecutive states at equal pressure are joined
   along the isobar and the others by a straight line. **Compute

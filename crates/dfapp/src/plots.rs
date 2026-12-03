@@ -209,7 +209,7 @@ pub struct Series {
     /// Plot against the secondary (right) y axis.
     #[serde(default)]
     pub y2: bool,
-    /// Value labels at the points (off in files before 0.6).
+    /// Value labels at the points (off in files before 1.6).
     #[serde(default)]
     pub data_labels: DataLabels,
     /// Points labelled with `DataLabels::Selected`: 1-based numbers and
@@ -369,7 +369,7 @@ fn user_or(user: &str, auto: Vec<Lbl>) -> Vec<Lbl> {
     if user.is_empty() {
         auto
     } else {
-        vec![Lbl::Text(user.into())]
+        owned(&varname::label_segs(user))
     }
 }
 
@@ -434,7 +434,7 @@ fn axis_parts(cols: &[&Column]) -> Vec<(String, Part)> {
 /// variable names typeset (see [`crate::varname`]).
 fn axis_text(ctx: &egui::Context, user: &str, auto: &[(String, Part)]) -> egui::WidgetText {
     if !user.is_empty() {
-        return user.to_string().into();
+        return varname::widget_text(ctx, &varname::label_segs(user), egui::TextStyle::Body.resolve(&ctx.global_style()));
     }
     let segs: Vec<Seg> = auto
         .iter()
@@ -487,7 +487,12 @@ pub struct PlotDef {
     /// Pressure labels on the isobars (absent in files before 1.6: on).
     #[serde(default = "crate::app::yes")]
     pub isobar_labels: bool,
+    /// State numbers.
     pub labels: bool,
+    /// Labels of the computed processes (`1-2 compression, eta_s = 0.85`);
+    /// before 1.6 they followed `labels`.
+    #[serde(default = "crate::app::yes")]
+    pub process_labels: bool,
     /// Join consecutive states by the physical process (heat transfer,
     /// compression, expansion, throttling) instead of straight lines.
     #[serde(default)]
@@ -524,6 +529,7 @@ impl PlotDef {
             isobars: true,
             isobar_labels: true,
             labels: true,
+            process_labels: true,
             processes: false,
             y3: String::new(),
             z3: String::new(),
@@ -1105,11 +1111,13 @@ impl PlotsUi {
                 v.panel_fill = bg;
                 v.window_fill = bg;
                 ui.style_mut().visuals = v;
-                match def.kind {
+                // padding inside the background: egui_plot draws the axis
+                // labels a little outside the plot rectangle
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 14, top: 8, bottom: 10 }).show(ui, |ui| match def.kind {
                     PlotKind::XY => self.xy(ui, def, inp, style),
                     PlotKind::Property => self.property(ui, def, inp, style),
                     PlotKind::Surface => self.surface(ui, def, inp),
-                }
+                });
             });
         });
     }
@@ -1525,6 +1533,8 @@ impl PlotsUi {
             ui.indent("isobar_labels", |ui| ui.checkbox(&mut def.isobar_labels, "Isobar labels").on_hover_text("The pressure of each isobar at its end"));
         });
         ui.checkbox(&mut def.labels, "State numbers");
+        ui.add_enabled(def.processes, egui::Checkbox::new(&mut def.process_labels, "Process labels"))
+            .on_hover_text("The kind of each computed process and its isentropic efficiency (with Compute processes)");
     }
 
     fn prop_data(&mut self, def: &PlotDef, inp: &PlotInputs) -> Arc<PropData> {
@@ -1555,7 +1565,7 @@ impl PlotsUi {
         let xl = if def.x_label.is_empty() { format!("{} [{}]", key_name(xk), data.x_unit) } else { def.x_label.clone() };
         let yl = if def.y_label.is_empty() { format!("{} [{}]", key_name(yk), data.y_unit) } else { def.y_label.clone() };
         let body = egui::TextStyle::Body.resolve(ui.style());
-        let auto = |user: &str, l: String| if user.is_empty() { varname::widget_text(ui.ctx(), &varname::head_segs(&l), body.clone()) } else { l.into() };
+        let auto = |_user: &str, l: String| varname::widget_text(ui.ctx(), &varname::label_segs(&l), body.clone());
         let (xl, yl) = (auto(&def.x_label, xl), auto(&def.y_label, yl));
         let mut plot = Plot::new(("prop", def.name.as_str())).x_axis_label(xl).y_axis_label(yl).show_grid(def.grid).x_axis_formatter(axis_fmt(lx)).y_axis_formatter(axis_fmt(ly));
         plot = with_log_grids(plot, lx, ly);
@@ -1580,7 +1590,7 @@ impl PlotsUi {
                 labs.push(ScreenLabel { at: *last, text: label.clone(), color: c32(ISOBAR), small: true, clear: 2.0, above: true });
             }
         }
-        if def.labels {
+        if def.process_labels {
             for (m, t) in &data.process_labels {
                 labs.push(ScreenLabel { at: [tx(m[0], lx), tx(m[1], ly)], text: t.clone(), color: cyc, small: true, clear: 2.0, above: false });
             }
@@ -1759,7 +1769,7 @@ impl PlotsUi {
             let Some(yc) = find(&cols, &s.y) else { continue };
             let name = series_name(s, yc, has_y2);
             spec.series.push(SeriesSpec {
-                label: owned(&varname::head_segs(&name)),
+                label: owned(&varname::label_segs(&name)),
                 pts: xc.values.iter().zip(&yc.values).map(|(x, y)| [*x, *y]).collect(),
                 color: s.color,
                 width: s.width,
@@ -1780,7 +1790,8 @@ impl PlotsUi {
         let (xk, yk) = def.diagram.axes();
         let ink = style.ink();
         let mut spec = PlotSpec { title: def.title.clone(), log_x: def.log_x, log_y: def.log_y, legend: def.legend, grid: def.grid, ..Default::default() };
-        let auto = |user: &str, k: Key, unit: &str| if user.is_empty() { owned(&varname::head_segs(&format!("{} [{unit}]", key_name(k)))) } else { vec![Lbl::Text(user.into())] };
+        let auto =
+            |user: &str, k: Key, unit: &str| if user.is_empty() { owned(&varname::head_segs(&format!("{} [{unit}]", key_name(k)))) } else { owned(&varname::label_segs(user)) };
         spec.x_label = auto(&def.x_label, xk, &data.x_unit);
         spec.y_label = auto(&def.y_label, yk, &data.y_unit);
         let dome_w = (style.line_pt * 0.8).max(0.5);
@@ -1823,10 +1834,12 @@ impl PlotsUi {
         st.marker = if style.markers { Marker::Circle } else { Marker::None };
         st.size = style.marker_pt * 1.4;
         spec.series.push(st);
-        if def.labels {
+        if def.process_labels {
             for (m, t) in &data.process_labels {
                 spec.texts.push(TextSpec { at: *m, text: t.clone(), color: Some(cyc), above: false, bold: false, rel: 0.75 });
             }
+        }
+        if def.labels {
             for (k, s) in &data.states {
                 spec.texts.push(TextSpec { at: *s, text: k.to_string(), color: None, above: true, bold: true, rel: 0.9 });
             }
@@ -2604,8 +2617,8 @@ fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, l
             continue;
         }
         let font = if l.small { egui::TextStyle::Small } else { egui::TextStyle::Body }.resolve(ui.style());
-        let g = painter.layout_no_wrap(l.text.clone(), font, l.color);
-        let lab = crate::labels::Label { anchor: a, w: g.size().x + 2.0 * bp, h: g.size().y + 2.0 * bp, clear: l.clear, above: l.above };
+        let g = varname::shape(&painter, &varname::label_segs(&l.text), &font, l.color);
+        let lab = crate::labels::Label { anchor: a, w: g.size.x + 2.0 * bp, h: g.size.y + 2.0 * bp, clear: l.clear, above: l.above };
         items.push((lab, g, l.color));
     }
     let mut sc = crate::labels::Scene { bounds: [frame.min.x + 2.0, frame.min.y + 2.0, frame.max.x - 2.0, frame.max.y - 2.0], ..Default::default() };
@@ -2631,7 +2644,7 @@ fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, l
         if style.label_boxes {
             painter.rect(r, 2.0, v.extreme_bg_color, Stroke::new(0.6, v.weak_text_color()), egui::StrokeKind::Inside);
         }
-        painter.galley(r.min + Vec2::splat(bp), g, color);
+        g.paint(&painter, r.min + Vec2::splat(bp), color);
     }
 }
 
@@ -2656,7 +2669,7 @@ fn own_legend_rect(ui: &egui::Ui, frame: egui::Rect, names: &[String]) -> Option
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
     let painter = ui.painter_at(frame);
-    let shaped: Vec<varname::Shaped> = names.iter().map(|n| varname::shape(&painter, &varname::head_segs(n), &font, Color32::PLACEHOLDER)).collect();
+    let shaped: Vec<varname::Shaped> = names.iter().map(|n| varname::shape(&painter, &varname::label_segs(n), &font, Color32::PLACEHOLDER)).collect();
     let icon = font.size;
     let (pad, gap) = (6.0, 4.0);
     let rh = shaped.iter().map(|s| s.size.y).fold(icon, f32::max);
@@ -2670,7 +2683,7 @@ fn legend(ui: &mut egui::Ui, frame: egui::Rect, entries: &[(String, &Series)], h
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
     let painter = ui.painter_at(frame);
-    let shaped: Vec<varname::Shaped> = entries.iter().map(|(n, _)| varname::shape(&painter, &varname::head_segs(n), &font, Color32::PLACEHOLDER)).collect();
+    let shaped: Vec<varname::Shaped> = entries.iter().map(|(n, _)| varname::shape(&painter, &varname::label_segs(n), &font, Color32::PLACEHOLDER)).collect();
     let icon = font.size;
     let (pad, gap) = (6.0, 4.0);
     let rh = shaped.iter().map(|s| s.size.y).fold(icon, f32::max);

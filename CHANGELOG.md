@@ -6,7 +6,15 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-03
+
 ### Added
+- *Process labels* option on property diagrams, independent of *State
+  numbers*.
+- Variable names written in free text are typeset everywhere in plots and
+  exported figures: titles, axis labels and legend entries typed by hand,
+  process labels (`eta_s` → η with subscript s), annotations and data
+  labels; `[...]` in such text is shown as a unit.
 - Figure export: major tick **step** for each axis (automatic by default).
 - The right y axis of exported figures **lines up with the left one**
   (shared grid lines and round values), as on screen.
@@ -46,6 +54,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   tables, column groups for wide ones).
 
 ### Fixed
+- The axis labels of plots on screen touched the side panel divider and
+  the edges of the plot background; the plot now has padding inside it.
 - XY plots whose x values go back and forth (two-input parametric tables)
   no longer show a filled band.
 - PDF and SVG figures looked different from the preview in some viewers
@@ -573,7 +583,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/dafer238/dfstudio/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/dafer238/dfstudio/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/dafer238/dfstudio/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/dafer238/dfstudio/compare/v1.4.0...v1.4.1
