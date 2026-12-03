@@ -48,6 +48,13 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 ### Fixed
 - XY plots whose x values go back and forth (two-input parametric tables)
   no longer show a filled band.
+- PDF and SVG figures looked different from the preview in some viewers
+  (narrower, other fonts, shifted text): text is now drawn with the glyph
+  shapes of the bundled fonts (searchable in PDF), and PDF streams are
+  compressed. Bold serif text uses Liberation Serif Bold.
+- The *Markers*, *cycle lines* and *cycle markers* style options had no
+  effect on property diagrams; each style option now changes only its own
+  aspect of the series, keeping colours set by hand.
 
 ## [1.5.1] - 2026-11-26
 
