@@ -54,6 +54,14 @@ enum CycleView {
     Components,
 }
 
+/// Export > Tables: the kind of file.
+#[derive(Clone, Copy)]
+enum TablesAs {
+    Xlsx,
+    Csv,
+    CsvFiles,
+}
+
 /// What a variable is in the model, for the Variables panel.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -178,6 +186,9 @@ pub struct Settings {
     /// Figure export settings (format, resolution, ...), kept between exports.
     #[serde(default)]
     pub export: crate::export_ui::ExportOpts,
+    /// Export > Tables: which groups of tables to write.
+    #[serde(default)]
+    pub tables_include: crate::tables::Include,
 }
 
 fn default_decimals() -> u8 {
@@ -254,6 +265,7 @@ impl Default for Settings {
             unit_style: Default::default(),
             decimals: default_decimals(),
             export: Default::default(),
+            tables_include: Default::default(),
         }
     }
 }
@@ -896,6 +908,74 @@ impl DfApp {
     }
 
     /// Export menu.
+    /// The tables of Export > Tables, as the app shows them.
+    fn tables_book(&self) -> Option<crate::tables::Book> {
+        let a = self.analysis.clone()?;
+        let role = |i: usize| Role::of(&a, i).tag();
+        let src = crate::tables::Source {
+            a: &a,
+            units: &self.units,
+            script: &self.s.text,
+            init: &self.s.init,
+            tables: &self.s.tables,
+            opt: &self.s.opt,
+            opt_result: self.studies.opt_result.as_ref(),
+            opt_vars: &self.studies.opt_units,
+            goal: self.studies.goal_result.as_deref(),
+            cycle: &self.s.cycle,
+            role: &role,
+        };
+        Some(crate::tables::collect(&src, self.s.tables_include))
+    }
+
+    fn export_tables(&mut self, how: TablesAs) {
+        let Some(book) = self.tables_book() else {
+            self.status = "Nothing to export yet: solve the model first".into();
+            return;
+        };
+        if book.is_empty() {
+            self.status = "No table to export with the groups chosen in Export > Tables to include".into();
+            return;
+        }
+        let stem = self.s.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "results".into());
+        let sep = dfcore::locale::detect(&self.s.text);
+        let n: usize = book.iter().map(|s| s.tables.len()).sum();
+        let dir = self.s.export.dir.clone();
+        let dialog = || {
+            let d = rfd::FileDialog::new();
+            match &dir {
+                Some(p) => d.set_directory(p),
+                None => d,
+            }
+        };
+        let res: Option<Result<PathBuf, String>> = match how {
+            TablesAs::Xlsx => dialog().add_filter("Excel workbook", &["xlsx"]).set_file_name(format!("{stem}_tables.xlsx")).save_file().map(|p| {
+                let bytes = crate::tables::book_xlsx(&book)?;
+                std::fs::write(&p, bytes).map_err(|e| format!("Cannot write {}: {e}", p.display()))?;
+                Ok(p)
+            }),
+            TablesAs::Csv => dialog().add_filter("CSV", &["csv"]).set_file_name(format!("{stem}_tables.csv")).save_file().map(|p| {
+                std::fs::write(&p, crate::tables::book_csv(&book, sep)).map_err(|e| format!("Cannot write {}: {e}", p.display()))?;
+                Ok(p)
+            }),
+            TablesAs::CsvFiles => dialog().set_title("Folder for the CSV files").pick_folder().map(|p| {
+                for (name, text) in crate::tables::book_csv_files(&book, sep) {
+                    let f = p.join(format!("{stem}_{name}"));
+                    std::fs::write(&f, text).map_err(|e| format!("Cannot write {}: {e}", f.display()))?;
+                }
+                Ok(p)
+            }),
+        };
+        match res {
+            Some(Ok(p)) => {
+                self.s.export.dir = if p.is_dir() { Some(p.clone()) } else { p.parent().map(|d| d.to_path_buf()) };
+                self.status = format!("{n} tables written to {}", p.display());
+            }
+            Some(Err(e)) => self.status = e,
+            None => {}
+        }
+    }
+
     fn export_menu(&mut self, ui: &mut egui::Ui) {
         use crate::figure::Format;
         let cur = self.current_figure();
@@ -936,6 +1016,40 @@ impl DfApp {
                     self.copy_figure(t, false, &ui.ctx().clone());
                 }
             }
+        });
+        ui.separator();
+        ui.label(egui::RichText::new("All tables, in display units and decimals").small().weak());
+        ui.add_enabled_ui(self.analysis.is_some(), |ui| {
+            if crate::icons::menu_item(ui, "table", "Tables as Excel (XLSX)…", "")
+                .on_hover_text("One sheet per group: variables, parametric, optimisation, cycle, components")
+                .clicked()
+            {
+                self.export_tables(TablesAs::Xlsx);
+            }
+            if crate::icons::menu_item(ui, "table", "Tables as CSV…", "").on_hover_text("Every table in one file, one after the other").clicked() {
+                self.export_tables(TablesAs::Csv);
+            }
+            if crate::icons::menu_item(ui, "table", "Tables as CSV, one file each…", "").on_hover_text("One CSV file per table in a folder").clicked() {
+                self.export_tables(TablesAs::CsvFiles);
+            }
+            ui.menu_button("Tables to include", |ui| {
+                let inc = &mut self.s.tables_include;
+                ui.checkbox(&mut inc.variables, "Variables and arrays");
+                ui.checkbox(&mut inc.initial, "Initial values (guesses and bounds)");
+                ui.checkbox(&mut inc.parametric, "Parametric tables");
+                ui.checkbox(&mut inc.studies, "Goal seek and optimisation");
+                ui.checkbox(&mut inc.cycle, "Cycle KPIs and states");
+                ui.checkbox(&mut inc.components, "Component results");
+            });
+            let sep = dfcore::locale::detect(&self.s.text);
+            ui.label(
+                egui::RichText::new(match sep {
+                    Separators::Comma => "CSV: decimal comma, ';' between values (as the equations)",
+                    Separators::Point => "CSV: decimal point, ',' between values (as the equations)",
+                })
+                .small()
+                .weak(),
+            );
         });
         ui.separator();
         let plot = if self.tab == Tab::Plots { self.s.plots.plots.get(self.s.plots.sel).cloned() } else { None };

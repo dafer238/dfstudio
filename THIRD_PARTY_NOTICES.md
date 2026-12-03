@@ -119,6 +119,7 @@ package). Regenerate with `cargo metadata` (see docs/BUILDING.md).
 | color | 0.3.3 | Apache-2.0 OR MIT |
 | combine | 4.6.9 | MIT |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | coolprop-sys | 8.0.0 | MIT |
 | coolprop-sys-linux-aarch64 | 8.0.0 | MIT |
 | coolprop-sys-linux-x86-64 | 8.0.0 | MIT |
@@ -261,6 +262,7 @@ package). Regenerate with `cargo metadata` (see docs/BUILDING.md).
 | ndk | 0.9.0 | MIT OR Apache-2.0 |
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 |
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 |
+| nix | 0.32.0 | MIT |
 | nohash-hasher | 0.2.0 | Apache-2.0 OR MIT |
 | nom | 8.0.0 | MIT |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
@@ -354,6 +356,7 @@ package). Regenerate with `cargo metadata` (see docs/BUILDING.md).
 | rgb | 0.8.53 | MIT |
 | ron | 0.12.3 | MIT OR Apache-2.0 |
 | roxmltree | 0.20.0 | MIT OR Apache-2.0 |
+| rust_xlsxwriter | 0.105.0 | MIT OR Apache-2.0 |
 | rustc-hash | 1.1.0 | Apache-2.0/MIT |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
@@ -419,6 +422,7 @@ package). Regenerate with `cargo metadata` (see docs/BUILDING.md).
 | tree_magic_mini | 3.2.2 | MIT |
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 |
 | type-map | 0.5.1 | MIT/Apache-2.0 |
+| typed-path | 0.13.0 | MIT OR Apache-2.0 |
 | typeid | 1.0.3 | MIT OR Apache-2.0 |
 | uds_windows | 1.2.1 | MIT |
 | unicase | 2.10.0 | MIT OR Apache-2.0 |
@@ -520,11 +524,15 @@ package). Regenerate with `cargo metadata` (see docs/BUILDING.md).
 | zerocopy-derive | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerofrom | 0.1.8 | Unicode-3.0 |
 | zerofrom-derive | 0.1.8 | Unicode-3.0 |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT |
+| zeroize_derive | 1.5.0 | Apache-2.0 OR MIT |
 | zerotrie | 0.2.5 | Unicode-3.0 |
 | zerovec | 0.11.9 | Unicode-3.0 |
 | zerovec-derive | 0.11.7 | Unicode-3.0 |
+| zip | 9.9.0 | MIT |
 | zlib-rs | 0.6.8 | Zlib |
 | zmij | 1.0.23 | MIT |
+| zopfli | 0.8.4 | Apache-2.0 |
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib |
 | zvariant | 5.15.1 | MIT |

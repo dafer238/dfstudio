@@ -28,6 +28,7 @@ mod recent;
 mod sidebar;
 mod studies_ui;
 mod support;
+mod tables;
 mod templates;
 mod units_ui;
 mod varname;

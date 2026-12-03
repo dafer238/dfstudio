@@ -24,6 +24,7 @@ resvg = { version = "0.45", default-features = false, features = ["text"] }
 png = "0.17"
 ttf-parser = "0.25"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+rust_xlsxwriter = { version = "0.105", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # vector (EMF) and image formats on the clipboard
