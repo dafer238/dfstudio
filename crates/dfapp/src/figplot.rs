@@ -54,11 +54,25 @@ pub struct SeriesSpec {
     pub y2: bool,
     /// Listed in the legend.
     pub legend: bool,
+    /// Data labels: (index of the point, text).
+    pub point_labels: Vec<(usize, String)>,
 }
 
 impl SeriesSpec {
     pub fn line(pts: Vec<[f64; 2]>, color: Rgb, width: f32) -> Self {
-        SeriesSpec { label: Vec::new(), pts, color, width, line: LineKind::Solid, marker: Marker::None, marker_color: color, size: 0.0, y2: false, legend: false }
+        SeriesSpec {
+            label: Vec::new(),
+            pts,
+            color,
+            width,
+            line: LineKind::Solid,
+            marker: Marker::None,
+            marker_color: color,
+            size: 0.0,
+            y2: false,
+            legend: false,
+            point_labels: Vec::new(),
+        }
     }
 }
 
@@ -104,6 +118,31 @@ pub struct PlotSpec {
     pub view: Option<[f64; 4]>,
     /// Visible range of the secondary axis with `view`.
     pub view_y2: Option<[f64; 2]>,
+    /// Axis limits set by hand (x min, x max, y min, y max, y2 min, y2 max),
+    /// in data units; each `None` keeps the automatic (or zoomed) value.
+    pub limits: [Option<f64>; 6],
+}
+
+/// Apply hand-set limits to a range (in the axis' own scale); a pair that
+/// leaves no positive span is ignored.
+fn limit(r: Option<(f64, f64)>, lo: Option<f64>, hi: Option<f64>, log: bool) -> Option<(f64, f64)> {
+    let lo = lo.map(|v| tx(v, log)).filter(|v| v.is_finite());
+    let hi = hi.map(|v| tx(v, log)).filter(|v| v.is_finite());
+    let base = r.unwrap_or((0.0, 1.0));
+    let (a, b) = (lo.unwrap_or(base.0), hi.unwrap_or(base.1));
+    if b > a {
+        Some((a, b))
+    } else if lo.is_some() && hi.is_some() {
+        r
+    } else {
+        // one side set past the other automatic end: keep a span of the old width
+        let span = (base.1 - base.0).abs().max(1e-12);
+        match (lo, hi) {
+            (Some(a), None) => Some((a, a + span)),
+            (None, Some(b)) => Some((b - span, b)),
+            _ => r,
+        }
+    }
 }
 
 fn tx(v: f64, log: bool) -> f64 {
@@ -390,15 +429,20 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         Some(v) => Some((tx(v[0], lx), tx(v[1], lx))),
         None if bars => Some((-0.6, spec.bars.len() as f64 - 0.4)),
         None => range(spec.series.iter().flat_map(|s| s.pts.iter().map(|p| p[0])).chain(spec.vlines.iter().map(|v| v.x)), lx),
-    }
-    .unwrap_or((0.0, 1.0));
+    };
+    let xr = limit(xr, spec.limits[0], spec.limits[1], lx).unwrap_or((0.0, 1.0));
     let yr = match spec.view {
         Some(v) => Some((tx(v[2], ly), tx(v[3], ly))),
         None if bars => range(spec.bars.iter().map(|b| b.1).chain([0.0]), ly).map(|(a, b)| (if a < 0.0 { a } else { 0.0 }, b)),
         None => range(spec.series.iter().filter(|s| !s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), ly),
-    }
-    .unwrap_or((0.0, 1.0));
-    let y2r = if has_y2 { spec.view_y2.map(|v| (v[0], v[1])).or_else(|| range(spec.series.iter().filter(|s| s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), false)) } else { None };
+    };
+    let yr = limit(yr, spec.limits[2], spec.limits[3], ly).unwrap_or((0.0, 1.0));
+    let y2r = if has_y2 {
+        let auto = spec.view_y2.map(|v| (v[0], v[1])).or_else(|| range(spec.series.iter().filter(|s| s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), false));
+        limit(auto, spec.limits[4], spec.limits[5], false)
+    } else {
+        None
+    };
 
     let label_h = fs * 1.15;
     let tick_h = fs * 0.75;
@@ -484,14 +528,17 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
 
     // grid
     if spec.grid {
-        let gs = Some(Stroke::solid((st.axes_pt * 0.8).max(0.3), ink.grid));
-        for v in &ax.major {
-            let x = fx(*v);
-            fig.path(vec![[x, t], [x, b]], false, gs.clone(), None);
-        }
-        for v in &ay.major {
-            let y = fy(*v);
-            fig.path(vec![[l, y], [r, y]], false, gs.clone(), None);
+        let gs = Some(Stroke::solid((st.axes_pt * 0.8).max(0.3), st.grid_rgb()));
+        let ga = st.grid_alpha.clamp(0.0, 1.0);
+        if ga > 0.0 {
+            for v in &ax.major {
+                let x = fx(*v);
+                fig.path_alpha(vec![[x, t], [x, b]], false, gs.clone(), None, ga);
+            }
+            for v in &ay.major {
+                let y = fy(*v);
+                fig.path_alpha(vec![[l, y], [r, y]], false, gs.clone(), None, ga);
+            }
         }
     }
     // bars
@@ -529,25 +576,118 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             }
         }
     }
-    for v in &spec.vlines {
-        let (x, y) = (tx(v.x, lx), tx(v.y, ly));
-        if x.is_finite() && y.is_finite() && x >= ax.lo && x <= ax.hi && y >= ay.lo && y <= ay.hi && !v.label.is_empty() {
-            // left of the line and above the point, as on screen
-            fig.text([fx(x) - 0.3 * fs, (fy(y) - 0.3 * fs).max(t + fs)], fs * 0.8, &v.label, false, HAlign::Right, st.show(v.color));
+    // legend box, before the labels so that they keep clear of it
+    let legend_pos = (!legend_items.is_empty()).then(|| {
+        let inset = 0.5 * fsl;
+        let (lw, lh) = (leg_w, leg_h);
+        let corners = [[r - inset - lw, t + inset], [l + inset, t + inset], [l + inset, b - inset - lh], [r - inset - lw, b - inset - lh]];
+        match st.legend_loc {
+            LegendLoc::UpperRight => corners[0],
+            LegendLoc::UpperLeft => corners[1],
+            LegendLoc::LowerLeft => corners[2],
+            LegendLoc::LowerRight => corners[3],
+            LegendLoc::Outside => [r + pad + if has_y2 { 0.0 } else { tick }, t],
+            LegendLoc::Best => {
+                // the corner covering the fewest points (vertices of every series)
+                let pts: Vec<[f32; 2]> = spec.series.iter().flat_map(|s| to_screen(s).into_iter().flatten()).collect();
+                let count = |c: &[f32; 2]| pts.iter().filter(|p| p[0] >= c[0] && p[0] <= c[0] + lw && p[1] >= c[1] && p[1] <= c[1] + lh).count();
+                *corners.iter().min_by_key(|c| count(c)).unwrap()
+            }
         }
+    });
+
+    // annotations: states first, then reference lines, curve labels and data
+    // labels, each placed clear of the others, the frame, the legend,
+    // markers and curves
+    struct Item {
+        lab: crate::labels::Label,
+        text: String,
+        size: f32,
+        bold: bool,
+        color: Rgb,
     }
+    let inside = |p: [f32; 2]| p[0].is_finite() && p[1].is_finite() && p[0] >= l - 0.01 && p[0] <= r + 0.01 && p[1] >= t - 0.01 && p[1] <= b + 0.01;
+    let boxed = st.label_boxes;
+    let item = |fig: &Figure, anchor: [f32; 2], text: &str, size: f32, bold: bool, clear: f32, above: bool, color: Rgb| {
+        let bp = if boxed { 0.25 * size } else { 0.0 };
+        let w = fig.width(&[Seg::Text(text)], size, bold) + 2.0 * bp;
+        Item { lab: crate::labels::Label { anchor, w, h: 0.95 * size + 2.0 * bp, clear, above }, text: text.to_string(), size, bold, color }
+    };
+    let mut items: Vec<Item> = Vec::new();
+    let mut later: Vec<Item> = Vec::new();
     for tsp in &spec.texts {
-        let (x, y) = (tx(tsp.at[0], lx), tx(tsp.at[1], ly));
-        if !(x.is_finite() && y.is_finite() && x >= ax.lo && x <= ax.hi && y >= ay.lo && y <= ay.hi) {
+        let p = [fx(tx(tsp.at[0], lx)), fy(tx(tsp.at[1], ly))];
+        if !inside(p) {
             continue;
         }
         let size = fs * tsp.rel;
-        // beside the point (clear of a state marker), kept inside the figure
-        let off = 0.3 * size + if tsp.bold { st.marker_pt } else { 0.0 };
-        let tw = fig.width(&[Seg::Text(&tsp.text)], size, tsp.bold);
-        let px = (fx(x) + off).min(w - 1.0 - tw);
-        let p = [px, if tsp.above { fy(y) - off } else { fy(y) + 0.85 * size }];
-        fig.text(p, size, &tsp.text, tsp.bold, HAlign::Left, tsp.color.map(|c| st.show(c)).unwrap_or(fg));
+        let clear = 0.2 * size + if tsp.bold { st.marker_pt } else { 0.0 };
+        let it = item(&fig, p, &tsp.text, size, tsp.bold, clear, tsp.above, tsp.color.map(|c| st.show(c)).unwrap_or(fg));
+        if tsp.bold {
+            items.push(it);
+        } else {
+            later.push(it);
+        }
+    }
+    for v in &spec.vlines {
+        let p = [fx(tx(v.x, lx)), fy(tx(v.y, ly))];
+        if inside(p) && !v.label.is_empty() {
+            items.push(item(&fig, p, &v.label, fs * 0.8, false, 0.2 * fs, true, st.show(v.color)));
+        }
+    }
+    items.append(&mut later);
+    for s in &spec.series {
+        for (i, text) in &s.point_labels {
+            let Some(pt) = s.pts.get(*i) else { continue };
+            let (x, y) = (tx(pt[0], lx), if s.y2 { pt[1] } else { tx(pt[1], ly) });
+            let p = [fx(x), if s.y2 { fy2(y) } else { fy(y) }];
+            if inside(p) {
+                let clear = 0.15 * fs + if s.marker != Marker::None { s.size } else { 0.0 };
+                items.push(item(&fig, p, text, fs * 0.75, false, clear, true, st.show(s.color)));
+            }
+        }
+    }
+    if !items.is_empty() {
+        let mut scene = crate::labels::Scene { bounds: [l + 1.0, t + 1.0, r - 1.0, b - 1.0], ..Default::default() };
+        if let (Some(pos), false) = (legend_pos, outside) {
+            scene.boxes.push([pos[0], pos[1], pos[0] + leg_w, pos[1] + leg_h]);
+        }
+        for s in &spec.series {
+            if s.line != LineKind::None && s.width > 0.0 {
+                for part in to_screen(s) {
+                    for piece in clip(&part, rect) {
+                        crate::labels::add_path(&mut scene.segs, &piece, 0.5 * fs);
+                    }
+                }
+            }
+            if s.marker != Marker::None {
+                for p in to_screen(s).into_iter().flatten().filter(|p| inside(*p)) {
+                    scene.dots.push((p, s.size));
+                }
+            }
+        }
+        for v in &spec.vlines {
+            let x = fx(tx(v.x, lx));
+            if x.is_finite() && x >= l && x <= r {
+                scene.segs.push([[x, t], [x, b]]);
+            }
+        }
+        let labs: Vec<crate::labels::Label> = items.iter().map(|i| i.lab.clone()).collect();
+        let spots = crate::labels::place(&labs, &scene);
+        for (it, sp) in items.iter().zip(&spots) {
+            let rc = sp.rect;
+            if sp.moved && st.label_leaders {
+                let (a, z) = crate::labels::leader(&it.lab, rc);
+                fig.path(vec![a, z], false, Some(Stroke::solid(0.5, it.color)), None);
+            }
+            let bp = if boxed {
+                fig.rect(rc[0], rc[1], rc[2] - rc[0], rc[3] - rc[1], Some(Stroke::solid(0.4, ink.aux)), Some(ink.bg));
+                0.25 * it.size
+            } else {
+                0.0
+            };
+            fig.text([rc[0] + bp, rc[1] + bp + 0.74 * it.size], it.size, &it.text, it.bold, HAlign::Left, it.color);
+        }
     }
 
     // frame and ticks
@@ -638,25 +778,14 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     }
 
     // legend
-    if !legend_items.is_empty() {
-        let inset = 0.5 * fsl;
+    if let Some(pos) = legend_pos {
         let (lw, lh) = (leg_w, leg_h);
-        let corners = [[r - inset - lw, t + inset], [l + inset, t + inset], [l + inset, b - inset - lh], [r - inset - lw, b - inset - lh]];
-        let pos = match st.legend_loc {
-            LegendLoc::UpperRight => corners[0],
-            LegendLoc::UpperLeft => corners[1],
-            LegendLoc::LowerLeft => corners[2],
-            LegendLoc::LowerRight => corners[3],
-            LegendLoc::Outside => [r + pad + if has_y2 { 0.0 } else { tick }, t],
-            LegendLoc::Best => {
-                // the corner covering the fewest points (vertices of every series)
-                let pts: Vec<[f32; 2]> = spec.series.iter().flat_map(|s| to_screen(s).into_iter().flatten()).collect();
-                let count = |c: &[f32; 2]| pts.iter().filter(|p| p[0] >= c[0] && p[0] <= c[0] + lw && p[1] >= c[1] && p[1] <= c[1] + lh).count();
-                *corners.iter().min_by_key(|c| count(c)).unwrap()
-            }
-        };
+        let la = st.legend_alpha.clamp(0.0, 1.0);
+        if la > 0.0 {
+            fig.path_alpha(vec![pos, [pos[0] + lw, pos[1]], [pos[0] + lw, pos[1] + lh], [pos[0], pos[1] + lh]], true, None, Some(st.legend_rgb()), la);
+        }
         if st.legend_frame {
-            fig.rect(pos[0], pos[1], lw, lh, Some(Stroke::solid(0.5, if st.dark { [90, 90, 90] } else { [204, 204, 204] })), Some(ink.bg));
+            fig.rect(pos[0], pos[1], lw, lh, Some(Stroke::solid(0.5, if st.dark { [90, 90, 90] } else { [204, 204, 204] })), None);
         }
         let bp = 0.4 * fsl;
         for (i, s) in legend_items.iter().enumerate() {
@@ -698,6 +827,19 @@ mod tests {
         assert_eq!(lg.major, vec![-1.0, 0.0, 1.0, 2.0]);
         assert_eq!(lg.labels[0][0].0, "0.1");
         assert_eq!(lg.minor.len(), 24);
+    }
+
+    #[test]
+    fn hand_set_limits() {
+        let auto = Some((-0.5, 10.5));
+        assert_eq!(limit(auto, Some(0.0), Some(1.0), false), Some((0.0, 1.0)));
+        assert_eq!(limit(auto, None, Some(5.0), false), Some((-0.5, 5.0)));
+        // an end past the other automatic one keeps the old span
+        assert_eq!(limit(auto, Some(20.0), None, false), Some((20.0, 31.0)));
+        // an empty span is ignored
+        assert_eq!(limit(auto, Some(2.0), Some(1.0), false), auto);
+        // log axes take the limits in data units
+        assert_eq!(limit(Some((0.0, 3.0)), Some(10.0), Some(1000.0), true), Some((1.0, 3.0)));
     }
 
     #[test]

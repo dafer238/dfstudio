@@ -181,6 +181,18 @@ pub struct PlotStyle {
     pub height_mm: f32,
     /// Dark background (white text and axes).
     pub dark: bool,
+    /// Grid colour; `None`: the light grey (dark grey on dark) of the theme.
+    pub grid_color: Option<[u8; 3]>,
+    /// Grid opacity (0 to 1).
+    pub grid_alpha: f32,
+    /// Legend background; `None`: the plot background.
+    pub legend_color: Option<[u8; 3]>,
+    /// Legend background opacity (0: curves show through, 1: opaque).
+    pub legend_alpha: f32,
+    /// Labels moved away from their point are joined to it by a thin line.
+    pub label_leaders: bool,
+    /// Labels on a box with a thin border.
+    pub label_boxes: bool,
 }
 
 impl Default for PlotStyle {
@@ -220,6 +232,12 @@ impl PlotStyle {
             width_mm: 88.9,
             height_mm: 66.7,
             dark: false,
+            grid_color: None,
+            grid_alpha: 1.0,
+            legend_color: None,
+            legend_alpha: 1.0,
+            label_leaders: true,
+            label_boxes: false,
         };
         match p {
             Preset::Ieee => PlotStyle { palette: Palette::Ieee, cycle_lines: true, cycle_markers: true, font_pt: 8.0, ..base },
@@ -267,6 +285,15 @@ impl PlotStyle {
         } else {
             Ink { bg: [255, 255, 255], fg: [0, 0, 0], grid: [222, 222, 222], aux: [110, 110, 110] }
         }
+    }
+
+    /// Grid colour as drawn.
+    pub fn grid_rgb(&self) -> [u8; 3] {
+        self.grid_color.map(|c| self.show(c)).unwrap_or(self.ink().grid)
+    }
+    /// Legend background as drawn.
+    pub fn legend_rgb(&self) -> [u8; 3] {
+        self.legend_color.unwrap_or(self.ink().bg)
     }
 
     /// A series colour as drawn: black and dark greys turn light on a dark

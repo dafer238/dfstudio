@@ -12,7 +12,7 @@ use crate::varname::{self, Seg};
 use dfcore::diagrams;
 use dfcore::props::{backend, coolprop_fluid, Key, PROPERTY_FUNCTIONS};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
-use egui_plot::{AxisHints, GridMark, HPlacement, HoverPosition, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotUi, Points, Text, VLine};
+use egui_plot::{AxisHints, GridMark, HPlacement, HoverPosition, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotUi, Points, VLine};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
@@ -197,6 +197,57 @@ pub struct Series {
     /// Plot against the secondary (right) y axis.
     #[serde(default)]
     pub y2: bool,
+    /// Value labels at the points (off in files before 0.6).
+    #[serde(default)]
+    pub data_labels: DataLabels,
+    /// Points labelled with `DataLabels::Selected`: 1-based numbers and
+    /// ranges, such as "1, 3, 5-8".
+    #[serde(default)]
+    pub label_points: String,
+}
+
+/// Which points of a series show their value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DataLabels {
+    #[default]
+    Off,
+    All,
+    Selected,
+}
+
+impl DataLabels {
+    pub const ALL: [DataLabels; 3] = [DataLabels::Off, DataLabels::All, DataLabels::Selected];
+    pub fn label(self) -> &'static str {
+        match self {
+            DataLabels::Off => "No values",
+            DataLabels::All => "All values",
+            DataLabels::Selected => "Values at",
+        }
+    }
+}
+
+/// Indices (0-based) of the points named in a list such as "1, 3, 5-8"
+/// (1-based, ranges inclusive); unreadable parts are skipped.
+pub fn parse_points(s: &str, n: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in s.split([',', ';', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<usize>().ok(), b.trim().parse::<usize>().ok()),
+            None => {
+                let v = part.parse::<usize>().ok();
+                (v, v)
+            }
+        };
+        if let (Some(a), Some(b)) = (a, b) {
+            for k in a.min(b)..=a.max(b).min(n) {
+                if k >= 1 && !out.contains(&(k - 1)) {
+                    out.push(k - 1);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 impl Series {
@@ -207,8 +258,19 @@ impl Series {
     /// The `k`-th series of a plot: colour, line kind, marker and widths
     /// from the style's cycles.
     pub(crate) fn styled(y: &str, k: usize, st: &PlotStyle) -> Self {
-        let mut s =
-            Series { y: y.into(), label: String::new(), color: [0, 0, 0], marker_color: None, width: 1.0, line: LineKind::Solid, marker: Marker::Circle, size: 2.0, y2: false };
+        let mut s = Series {
+            y: y.into(),
+            label: String::new(),
+            color: [0, 0, 0],
+            marker_color: None,
+            width: 1.0,
+            line: LineKind::Solid,
+            marker: Marker::Circle,
+            size: 2.0,
+            y2: false,
+            data_labels: DataLabels::Off,
+            label_points: String::new(),
+        };
         s.restyle(k, st);
         s
     }
@@ -224,6 +286,15 @@ impl Series {
             (true, false) => Marker::Circle,
             (true, true) => Marker::CYCLE[k % Marker::CYCLE.len()],
         };
+    }
+    /// Data labels of the series: (index, value as shown).
+    pub(crate) fn point_labels(&self, ys: &[f64]) -> Vec<(usize, String)> {
+        let idx: Vec<usize> = match self.data_labels {
+            DataLabels::Off => return Vec::new(),
+            DataLabels::All => (0..ys.len()).collect(),
+            DataLabels::Selected => parse_points(&self.label_points, ys.len()),
+        };
+        idx.into_iter().filter(|i| ys[*i].is_finite()).map(|i| (i, crate::numfmt::fmt(ys[i]))).collect()
     }
     fn color32(&self) -> Color32 {
         Color32::from_rgb(self.color[0], self.color[1], self.color[2])
@@ -1159,7 +1230,23 @@ impl PlotsUi {
                     ui.add(egui::DragValue::new(&mut s.size).range(0.5..=10.0).speed(0.05).prefix("size ").suffix(" pt")).on_hover_text("Marker radius in points (as exported)");
                     ui.add(egui::TextEdit::singleline(&mut s.label).hint_text("legend").desired_width(80.0));
                 });
-                ui.checkbox(&mut s.y2, "Right y axis").on_hover_text("Plot this series against a secondary y axis (e.g. efficiencies next to powers)");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.y2, "Right y axis").on_hover_text("Plot this series against a secondary y axis (e.g. efficiencies next to powers)");
+                    egui::ComboBox::from_id_salt("dlabels")
+                        .width(80.0)
+                        .selected_text(s.data_labels.label())
+                        .show_ui(ui, |ui| {
+                            for d in DataLabels::ALL {
+                                ui.selectable_value(&mut s.data_labels, d, d.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Show the y value next to the points (placed clear of other labels, curves and the legend)");
+                    if s.data_labels == DataLabels::Selected {
+                        ui.add(egui::TextEdit::singleline(&mut s.label_points).hint_text("1, 3, 5-8").desired_width(70.0))
+                            .on_hover_text("Point numbers (1 = first row) and ranges");
+                    }
+                });
                 ui.add_space(4.0);
             });
         }
@@ -1229,8 +1316,11 @@ impl PlotsUi {
         let hidden_id = ui.scope_id().with(("xy_hidden", def.name.as_str()));
         let hidden: std::collections::HashSet<String> = if own_legend { ui.data(|d| d.get_temp(hidden_id)).unwrap_or_default() } else { Default::default() };
         if def.legend && !own_legend {
-            plot = plot.legend(Legend::default());
+            plot = plot.legend(Legend::default().background_alpha(style.legend_alpha));
         }
+        plot = screen_style(ui, plot, style);
+        let mut labs: Vec<ScreenLabel> = Vec::new();
+        let mut scene = ScreenScene::default();
         plot = plot.label_formatter(move |h| {
             let (name, p) = hover(h);
             let on_y2 = y2_names.iter().any(|n| name.trim_end() == n);
@@ -1263,6 +1353,17 @@ impl PlotsUi {
                 }
                 if let Some(shape) = s.marker.egui() {
                     pu.points(Points::new(name.clone(), p.clone()).shape(shape).radius(s.size * SCREEN_PX_PER_PT).color(mc).filled(true));
+                    scene.dots.extend(p.iter().map(|q| (*q, s.size * SCREEN_PX_PER_PT)));
+                }
+                if s.line != LineKind::None {
+                    scene.curves.push(p.clone());
+                }
+                let r = if s.marker.egui().is_some() { s.size * SCREEN_PX_PER_PT } else { 0.0 };
+                for (i, text) in s.point_labels(&yc.values) {
+                    let at = [tx(raw[i][0], lx), if s.y2 { raw[i][1] } else { tx(raw[i][1], ly) }];
+                    if at[0].is_finite() && at[1].is_finite() {
+                        labs.push(ScreenLabel { at, text, color: lc, small: true, clear: r + 2.0, above: true });
+                    }
                 }
                 hov.push((name, if s.line == LineKind::None { mc } else { lc }, p, s.y2));
             }
@@ -1297,6 +1398,14 @@ impl PlotsUi {
                 hover_tooltip(r.response, format!("{} = {x}", x_name), &rows);
             }
         }
+        let names: Vec<String> = if def.legend { def.series.iter().filter_map(|s| find(&cols, &s.y).map(|yc| series_name(s, yc, has_y2))).collect() } else { Vec::new() };
+        scene.legend = if own_legend {
+            own_legend_rect(ui, frame, &names)
+        } else {
+            let shown: Vec<String> = names.iter().filter(|n| !hidden.contains(*n)).cloned().collect();
+            plot_legend_rect(ui, frame, &shown)
+        };
+        draw_labels(ui, &r.transform, style, &labs, &scene);
         if own_legend {
             let entries: Vec<(String, &Series)> = def.series.iter().filter_map(|s| find(&cols, &s.y).map(|yc| (series_name(s, yc, has_y2), s))).collect();
             if let Some(name) = legend(ui, frame, &entries, &hidden) {
@@ -1401,16 +1510,58 @@ impl PlotsUi {
         let (xl, yl) = (auto(&def.x_label, xl), auto(&def.y_label, yl));
         let mut plot = Plot::new(("prop", def.name.as_str())).x_axis_label(xl).y_axis_label(yl).show_grid(def.grid).x_axis_formatter(axis_fmt(lx)).y_axis_formatter(axis_fmt(ly));
         plot = with_log_grids(plot, lx, ly);
+        plot = screen_style(ui, plot, style);
         if def.legend {
-            plot = plot.legend(Legend::default());
+            plot = plot.legend(Legend::default().background_alpha(style.legend_alpha));
         }
+        // labels: drawn over the plot once its frame is known, placed clear
+        // of each other, the legend, markers and curves
+        let cyc = c32(style.show(style.color(0)));
+        let mut labs: Vec<ScreenLabel> = Vec::new();
+        let mut scene = ScreenScene::default();
+        let state_r = style.marker_pt * 1.4 * SCREEN_PX_PER_PT;
+        if def.labels {
+            let strong = ui.visuals().strong_text_color();
+            for (k, s) in &data.states {
+                labs.push(ScreenLabel { at: [tx(s[0], lx), tx(s[1], ly)], text: k.to_string(), color: strong, small: false, clear: state_r + 1.0, above: true });
+            }
+        }
+        for (label, c) in &data.isobars {
+            if let Some(last) = pts(c, lx, ly).last() {
+                labs.push(ScreenLabel { at: *last, text: label.clone(), color: c32(ISOBAR), small: true, clear: 2.0, above: true });
+            }
+        }
+        if def.labels {
+            for (m, t) in &data.process_labels {
+                labs.push(ScreenLabel { at: [tx(m[0], lx), tx(m[1], ly)], text: t.clone(), color: cyc, small: true, clear: 2.0, above: false });
+            }
+        }
+        scene.curves.push(pts(&data.liquid, lx, ly));
+        scene.curves.push(pts(&data.vapor, lx, ly));
+        scene.curves.extend(data.isobars.iter().map(|(_, c)| pts(c, lx, ly)));
+        scene.curves.extend(data.paths.iter().map(|p| pts(p, lx, ly)));
+        scene.dots.extend(pts(&data.states.iter().map(|s| s.1).collect::<Vec<_>>(), lx, ly).into_iter().map(|p| (p, state_r)));
+        if let Some(c) = data.critical {
+            scene.dots.extend(pts(&[c], lx, ly).into_iter().map(|p| (p, 3.5)));
+        }
+        let legend_names: Vec<String> = if def.legend {
+            let mut n = vec!["Saturated liquid".to_string(), "Saturated vapour".to_string()];
+            if data.critical.is_some() {
+                n.push("Critical point".into());
+            }
+            n.extend(data.isobars.iter().map(|(l, _)| format!("P = {l}")));
+            n.extend((0..data.paths.len()).map(|k| if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }));
+            n.push("States".into());
+            n
+        } else {
+            Vec::new()
+        };
         let (xs, ys) = (key_name(xk), key_name(yk));
         plot = plot.label_formatter(move |h| {
             let (name, p) = hover(h);
             let (x, y) = (if lx { 10f64.powf(p.x) } else { p.x }, if ly { 10f64.powf(p.y) } else { p.y });
             Some(format!("{name}{xs} = {}\n{ys} = {}", fmt_num(x), fmt_num(y)))
         });
-        let labels = def.labels;
         let plot = plot.show_x(false).show_y(false);
         let r = plot.show(ui, |pu| {
             let dome = c32(style.ink().aux);
@@ -1422,34 +1573,14 @@ impl PlotsUi {
             for (label, c) in data.isobars.iter() {
                 let p = pts(c, lx, ly);
                 let col = c32(ISOBAR);
-                pu.line(Line::new(format!("P = {label}"), p.clone()).color(col).width(0.9).style(LineStyle::Dashed { length: 6.0 }));
-                if let Some(last) = p.last() {
-                    pu.text(Text::new("", PlotPoint::new(last[0], last[1]), RichText::new(label).small()).color(col).anchor(egui::Align2::LEFT_BOTTOM));
-                }
+                pu.line(Line::new(format!("P = {label}"), p).color(col).width(0.9).style(LineStyle::Dashed { length: 6.0 }));
             }
-            let cyc = c32(style.show(style.color(0)));
             let cyc_w = style.line_pt * 1.2 * SCREEN_PX_PER_PT;
             for (k, p) in data.paths.iter().enumerate() {
                 pu.line(Line::new(if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }, pts(p, lx, ly)).color(cyc).width(cyc_w));
             }
-            if labels {
-                for (m, t) in &data.process_labels {
-                    let p = [tx(m[0], lx), tx(m[1], ly)];
-                    if p[0].is_finite() && p[1].is_finite() {
-                        pu.text(Text::new("", PlotPoint::new(p[0], p[1]), RichText::new(t).small()).color(cyc).anchor(egui::Align2::LEFT_TOP));
-                    }
-                }
-            }
             let sp: Vec<[f64; 2]> = pts(&data.states.iter().map(|s| s.1).collect::<Vec<_>>(), lx, ly);
-            pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(style.marker_pt * 1.4 * SCREEN_PX_PER_PT).color(cyc).filled(true));
-            if labels {
-                for (k, s) in &data.states {
-                    let p = [tx(s[0], lx), tx(s[1], ly)];
-                    if p[0].is_finite() && p[1].is_finite() {
-                        pu.text(Text::new("", PlotPoint::new(p[0], p[1]), RichText::new(format!(" {k}")).strong()).anchor(egui::Align2::LEFT_BOTTOM));
-                    }
-                }
-            }
+            pu.points(Points::new("States", sp).shape(MarkerShape::Circle).radius(state_r).color(cyc).filled(true));
             // hover read-out: computed cycle paths only (no dome or isobars),
             // snapping to the state points
             let hs: Vec<(String, Color32, Vec<[f64; 2]>)> =
@@ -1469,6 +1600,8 @@ impl PlotsUi {
         let bd = r.transform.bounds();
         let back = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
         self.views.insert(def.name.clone(), ([back(bd.min()[0], lx), back(bd.max()[0], lx), back(bd.min()[1], ly), back(bd.max()[1], ly)], None));
+        scene.legend = plot_legend_rect(ui, *r.transform.frame(), &legend_names);
+        draw_labels(ui, &r.transform, style, &labs, &scene);
         if let Some((head, rows)) = r.inner {
             if r.response.hovered() {
                 hover_tooltip(r.response, head, &rows);
@@ -1581,6 +1714,7 @@ impl PlotsUi {
                 size: s.size,
                 y2: s.y2,
                 legend: true,
+                point_labels: s.point_labels(&yc.values),
             });
         }
         spec
@@ -2229,6 +2363,13 @@ mod y2_tests {
     use super::*;
 
     #[test]
+    fn point_lists() {
+        assert_eq!(parse_points("1, 3, 5-7", 10), vec![0, 2, 4, 5, 6]);
+        assert_eq!(parse_points("8-6; 2 2 x 40", 9), vec![1, 5, 6, 7]);
+        assert!(parse_points("", 5).is_empty());
+    }
+
+    #[test]
     fn axis_labels() {
         let c = |n: &str, u: &str| Column { name: n.into(), unit: u.into(), values: Vec::new() };
         let (w, q, eta) = (c("W_net", "kW"), c("Q_in", "kW"), c("eta_th", "-"));
@@ -2351,6 +2492,119 @@ pub fn hover_readout(pu: &mut PlotUi, series: &[HoverSeries], keys: &[f64]) -> O
 
 /// Legend of an x-y plot with typeset names, in the top-right corner of the
 /// plot frame like egui_plot's; returns the series clicked (to hide or show).
+/// Grid colour and opacity of the plot style on screen (egui_plot's own
+/// grid colour when the style keeps the default).
+fn screen_style<'a>(ui: &egui::Ui, plot: Plot<'a>, style: &PlotStyle) -> Plot<'a> {
+    if style.grid_color.is_none() && style.grid_alpha >= 1.0 {
+        return plot;
+    }
+    let base = style.grid_color.map(|c| c32(style.show(c))).unwrap_or_else(|| ui.visuals().text_color());
+    plot.grid_color(base.gamma_multiply(style.grid_alpha.clamp(0.0, 1.0)))
+}
+
+/// A label on a plot on screen, at a point in plot coordinates (after the
+/// log transform).
+struct ScreenLabel {
+    at: [f64; 2],
+    text: String,
+    color: Color32,
+    small: bool,
+    /// Pixels around the point to keep free (its marker).
+    clear: f32,
+    above: bool,
+}
+
+/// What on-screen labels should avoid, in plot coordinates.
+#[derive(Default)]
+struct ScreenScene {
+    curves: Vec<Vec<[f64; 2]>>,
+    /// Markers: point and radius in pixels.
+    dots: Vec<([f64; 2], f32)>,
+    /// The legend, in screen coordinates.
+    legend: Option<egui::Rect>,
+}
+
+/// Draw labels over a plot, placed as in the exported figures
+/// ([`crate::labels`]): clear of each other, the frame, the legend,
+/// markers and curves, with leader lines and boxes as the style asks.
+fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, labels: &[ScreenLabel], scene: &ScreenScene) {
+    if labels.is_empty() {
+        return;
+    }
+    let frame = *t.frame();
+    let painter = ui.painter_at(frame);
+    let scr = |p: [f64; 2]| {
+        let q = t.position_from_point(&PlotPoint::new(p[0], p[1]));
+        [q.x, q.y]
+    };
+    let bp = if style.label_boxes { 3.0 } else { 0.0 };
+    let mut items = Vec::new();
+    for l in labels {
+        let a = scr(l.at);
+        if !frame.contains(Pos2::new(a[0], a[1])) {
+            continue;
+        }
+        let font = if l.small { egui::TextStyle::Small } else { egui::TextStyle::Body }.resolve(ui.style());
+        let g = painter.layout_no_wrap(l.text.clone(), font, l.color);
+        let lab = crate::labels::Label { anchor: a, w: g.size().x + 2.0 * bp, h: g.size().y + 2.0 * bp, clear: l.clear, above: l.above };
+        items.push((lab, g, l.color));
+    }
+    let mut sc = crate::labels::Scene { bounds: [frame.min.x + 2.0, frame.min.y + 2.0, frame.max.x - 2.0, frame.max.y - 2.0], ..Default::default() };
+    if let Some(r) = scene.legend {
+        sc.boxes.push([r.min.x, r.min.y, r.max.x, r.max.y]);
+    }
+    for c in &scene.curves {
+        let p: Vec<[f32; 2]> = c.iter().map(|p| scr(*p)).collect();
+        crate::labels::add_path(&mut sc.segs, &p, 5.0);
+    }
+    for (p, r) in &scene.dots {
+        sc.dots.push((scr(*p), *r));
+    }
+    let labs: Vec<crate::labels::Label> = items.iter().map(|i| i.0.clone()).collect();
+    let spots = crate::labels::place(&labs, &sc);
+    let v = ui.visuals();
+    for ((lab, g, color), sp) in items.into_iter().zip(spots) {
+        let r = egui::Rect::from_min_max(Pos2::new(sp.rect[0], sp.rect[1]), Pos2::new(sp.rect[2], sp.rect[3]));
+        if sp.moved && style.label_leaders {
+            let (a, z) = crate::labels::leader(&lab, sp.rect);
+            painter.line_segment([Pos2::new(a[0], a[1]), Pos2::new(z[0], z[1])], Stroke::new(0.8, color));
+        }
+        if style.label_boxes {
+            painter.rect(r, 2.0, v.extreme_bg_color, Stroke::new(0.6, v.weak_text_color()), egui::StrokeKind::Inside);
+        }
+        painter.galley(r.min + Vec2::splat(bp), g, color);
+    }
+}
+
+/// Where egui_plot puts its legend (top right), for labels to keep clear.
+fn plot_legend_rect(ui: &egui::Ui, frame: egui::Rect, names: &[String]) -> Option<egui::Rect> {
+    if names.is_empty() {
+        return None;
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let painter = ui.painter();
+    let sizes: Vec<Vec2> = names.iter().map(|n| painter.layout_no_wrap(n.clone(), font.clone(), Color32::PLACEHOLDER).size()).collect();
+    let rh = sizes.iter().map(|s| s.y).fold(0.0, f32::max);
+    let w = sizes.iter().map(|s| s.x).fold(0.0, f32::max) + 1.2 * rh + 16.0;
+    let h = names.len() as f32 * (rh + ui.spacing().item_spacing.y) + 8.0;
+    Some(egui::Rect::from_min_size(Pos2::new(frame.max.x - 4.0 - w, frame.min.y + 4.0), egui::vec2(w, h)))
+}
+
+/// Box of the typeset legend drawn by [`legend`].
+fn own_legend_rect(ui: &egui::Ui, frame: egui::Rect, names: &[String]) -> Option<egui::Rect> {
+    if names.is_empty() {
+        return None;
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let painter = ui.painter_at(frame);
+    let shaped: Vec<varname::Shaped> = names.iter().map(|n| varname::shape(&painter, &varname::head_segs(n), &font, Color32::PLACEHOLDER)).collect();
+    let icon = font.size;
+    let (pad, gap) = (6.0, 4.0);
+    let rh = shaped.iter().map(|s| s.size.y).fold(icon, f32::max);
+    let w = shaped.iter().map(|s| s.size.x).fold(0.0, f32::max) + icon + gap + 2.0 * pad;
+    Some(egui::Rect::from_min_size(egui::Pos2::new(frame.max.x - w - 6.0, frame.min.y + 6.0), egui::vec2(w, rh * names.len() as f32 + 2.0 * pad)))
+}
+
 fn legend(ui: &mut egui::Ui, frame: egui::Rect, entries: &[(String, &Series)], hidden: &std::collections::HashSet<String>) -> Option<String> {
     if entries.is_empty() {
         return None;

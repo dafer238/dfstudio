@@ -94,6 +94,8 @@ pub enum Prim {
         closed: bool,
         stroke: Option<Stroke>,
         fill: Option<Rgb>,
+        /// Opacity of stroke and fill (1: opaque).
+        alpha: f32,
     },
     Circle {
         c: [f32; 2],
@@ -232,7 +234,13 @@ impl Figure {
 
     pub fn path(&mut self, pts: Vec<[f32; 2]>, closed: bool, stroke: Option<Stroke>, fill: Option<Rgb>) {
         if pts.len() >= 2 && (stroke.is_some() || fill.is_some()) {
-            self.prims.push(Prim::Path { pts, closed, stroke, fill });
+            self.prims.push(Prim::Path { pts, closed, stroke, fill, alpha: 1.0 });
+        }
+    }
+    /// A path drawn with opacity `alpha` (0 to 1).
+    pub fn path_alpha(&mut self, pts: Vec<[f32; 2]>, closed: bool, stroke: Option<Stroke>, fill: Option<Rgb>, alpha: f32) {
+        if pts.len() >= 2 && (stroke.is_some() || fill.is_some()) && alpha > 0.0 {
+            self.prims.push(Prim::Path { pts, closed, stroke, fill, alpha: alpha.min(1.0) });
         }
     }
     pub fn line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, color: Rgb) {
@@ -384,7 +392,7 @@ pub fn to_svg(fig: &Figure) -> String {
     }
     for p in &fig.prims {
         match p {
-            Prim::Path { pts, closed, stroke, fill } => {
+            Prim::Path { pts, closed, stroke, fill, alpha } => {
                 let mut d = String::new();
                 for (i, q) in pts.iter().enumerate() {
                     let _ = write!(d, "{}{:.2} {:.2}", if i == 0 { "M" } else { " L" }, q[0], q[1]);
@@ -393,6 +401,9 @@ pub fn to_svg(fig: &Figure) -> String {
                     d.push_str(" Z");
                 }
                 let _ = write!(s, "<path d=\"{d}\"");
+                if *alpha < 1.0 {
+                    let _ = write!(s, " opacity=\"{alpha:.3}\"");
+                }
                 svg_paint(&mut s, stroke, fill);
                 s.push_str("/>\n");
             }
@@ -502,6 +513,15 @@ pub fn to_pdf(fig: &Figure, title: &str) -> Vec<u8> {
     pdf.finish()
 }
 
+/// `c` at opacity `alpha` over the background `bg` (white without one).
+fn blend(c: Rgb, bg: Option<Rgb>, alpha: f32) -> Rgb {
+    if alpha >= 1.0 {
+        return c;
+    }
+    let b = bg.unwrap_or([255, 255, 255]);
+    std::array::from_fn(|i| (c[i] as f32 * alpha + b[i] as f32 * (1.0 - alpha)).round() as u8)
+}
+
 /// Draw the figure on a PDF page with its top-left corner at `origin`,
 /// scaled by `scale` (used to place figures in reports).
 pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], scale: f32) {
@@ -520,10 +540,15 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
         }
     };
     let mut symbol = false;
+    let mut uses_alpha = false;
     for p in &fig.prims {
         match p {
-            Prim::Path { pts, closed, stroke, fill } => {
+            Prim::Path { pts, closed, stroke, fill, alpha } => {
                 ops.push_str("q ");
+                if *alpha < 1.0 {
+                    let _ = write!(ops, "/{} gs ", crate::pdf::alpha_state(*alpha));
+                    uses_alpha = true;
+                }
                 if let Some(st) = stroke {
                     stroke_ops(&mut ops, st);
                 }
@@ -626,6 +651,9 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
         }
     }
     page.raw(&ops, symbol);
+    if uses_alpha {
+        page.use_alpha();
+    }
 }
 
 // ------------------------------------------------------------------ EMF
@@ -792,9 +820,9 @@ pub fn to_emf(fig: &Figure) -> Vec<u8> {
     }
     for p in &fig.prims {
         match p {
-            Prim::Path { pts, closed, stroke: Some(st), fill: None } if !st.dash.is_empty() => {
+            Prim::Path { pts, closed, stroke: Some(st), fill: None, alpha } if !st.dash.is_empty() => {
                 // dashes as separate solid strokes: readers differ on user pen styles
-                let solid = Some(Stroke::solid(st.width, st.color));
+                let solid = Some(Stroke::solid(st.width, blend(st.color, fig.bg, *alpha)));
                 let mut pts = pts.clone();
                 if *closed {
                     pts.push(pts[0]);
@@ -813,7 +841,10 @@ pub fn to_emf(fig: &Figure) -> Vec<u8> {
                     e.unpaint(&solid, &None);
                 }
             }
-            Prim::Path { pts, closed, stroke, fill } => {
+            Prim::Path { pts, closed, stroke, fill, alpha } => {
+                // EMF has no opacity: the colour is mixed with the background
+                let stroke = &stroke.as_ref().map(|st| Stroke { color: blend(st.color, fig.bg, *alpha), ..st.clone() });
+                let fill = &fill.map(|f| blend(f, fig.bg, *alpha));
                 let ip: Vec<[i32; 2]> = pts.iter().map(|q| [e.u(q[0]), e.u(q[1])]).collect();
                 let (x0, x1) = (ip.iter().map(|q| q[0]).min().unwrap_or(0), ip.iter().map(|q| q[0]).max().unwrap_or(0));
                 let (y0, y1) = (ip.iter().map(|q| q[1]).min().unwrap_or(0), ip.iter().map(|q| q[1]).max().unwrap_or(0));

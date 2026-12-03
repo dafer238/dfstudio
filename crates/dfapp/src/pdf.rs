@@ -92,6 +92,8 @@ pub struct Page {
     symbol: bool,
     /// The page uses Courier (code).
     mono: bool,
+    /// The page sets opacity (graphics states `GA0` to `GA20`).
+    alpha: bool,
 }
 
 impl Page {
@@ -101,6 +103,10 @@ impl Page {
     /// PDF y coordinate (from the bottom) of a top-down `y`.
     pub(crate) fn flip(&self, y: f32) -> f32 {
         self.h - y
+    }
+    /// The page's operators set opacity with [`alpha_state`].
+    pub(crate) fn use_alpha(&mut self) {
+        self.alpha = true;
     }
     /// Append content-stream operators (`symbol`: they use the Symbol font).
     pub(crate) fn raw(&mut self, ops: &str, symbol: bool) {
@@ -386,6 +392,14 @@ impl Page {
     }
 }
 
+/// Opacity levels available to pages (1/20 steps).
+const ALPHA_STEPS: usize = 20;
+
+/// Name of the graphics state with the opacity closest to `a`.
+pub(crate) fn alpha_state(a: f32) -> String {
+    format!("GA{}", (a.clamp(0.0, 1.0) * ALPHA_STEPS as f32).round() as usize)
+}
+
 pub struct Pdf {
     pub width: f32,
     pub height: f32,
@@ -399,7 +413,7 @@ impl Pdf {
         Pdf { width, height, pages: Vec::new(), title: title.into() }
     }
     pub fn page(&mut self) -> &mut Page {
-        self.pages.push(Page { h: self.height, ops: String::new(), symbol: false, mono: false });
+        self.pages.push(Page { h: self.height, ops: String::new(), symbol: false, mono: false, alpha: false });
         self.pages.last_mut().unwrap()
     }
     /// The last page (a new one when there is none).
@@ -426,6 +440,10 @@ impl Pdf {
         // Courier, when a page uses it, after the Symbol font
         let mono = self.pages.iter().any(|p| p.mono);
         let f6 = if mono { format!(" /F6 {} 0 R", first + 2 * n_pages + symbol as usize) } else { String::new() };
+        // opacity: 21 graphics states (0, 0.05, ... 1) after the fonts
+        let alpha = self.pages.iter().any(|p| p.alpha);
+        let ga0 = first + 2 * n_pages + symbol as usize + mono as usize;
+        let gs = if alpha { format!(" /ExtGState << {} >>", (0..=ALPHA_STEPS).map(|k| format!("/GA{k} {} 0 R", ga0 + k)).collect::<Vec<_>>().join(" ")) } else { String::new() };
         let mut obj = |out: &mut Vec<u8>, body: &[u8]| {
             offsets.push(out.len());
             let n = offsets.len();
@@ -445,7 +463,7 @@ impl Pdf {
             obj(
                 &mut out,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F4 6 0 R /F5 7 0 R{f3}{f6} >> >> /Contents {} 0 R >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F4 6 0 R /F5 7 0 R{f3}{f6} >>{gs} >> /Contents {} 0 R >>",
                     self.width,
                     self.height,
                     first + 1 + 2 * i
@@ -462,6 +480,12 @@ impl Pdf {
         }
         if mono {
             obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>");
+        }
+        if alpha {
+            for k in 0..=ALPHA_STEPS {
+                let a = k as f32 / ALPHA_STEPS as f32;
+                obj(&mut out, format!("<< /Type /ExtGState /CA {a:.2} /ca {a:.2} >>").as_bytes());
+            }
         }
         let xref = out.len();
         let mut x = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
