@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-03
+
 ### Added
 - **dF and dR** temperature-difference units (a degree Fahrenheit or a
   rankine of difference, 5/9 K), next to dK and dC.
@@ -599,7 +601,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/dafer238/dfstudio/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/dafer238/dfstudio/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/dafer238/dfstudio/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/dafer238/dfstudio/compare/v1.4.1...v1.5.0
