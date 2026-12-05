@@ -6,6 +6,17 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **Robust start-up of Newton blocks**: a block that Newton's method cannot
+  solve from its start values (e.g. a recuperated cycle started from the
+  automatic 25 °C / 1 bar / 1 values) is solved again from a consistent
+  start built by a tearing sweep of its own equations, then by Newton and
+  Newton or fixed-point homotopies followed by pseudo-arclength
+  continuation, from up to eight start points. Converged points that are
+  singular (such as the zero-flow solution of a cycle) are rejected and
+  deflated. Blocks Newton already solves are unaffected. See
+  docs/HOW_IT_WORKS.md §5.2.
+
 ## [1.6.1] - 2026-12-03
 
 ### Added

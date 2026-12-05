@@ -268,6 +268,46 @@ of the Newton form (Dennis and Schnabel, 1996, ch. 6; Nocedal and Wright,
    stagnated block whose residual is below √1e-10 = 1e-5 is accepted and
    reported as "converged to reduced tolerance".
 
+If Newton's method fails on both forms (§2.2), the block is solved again by
+a **robust start-up** that needs no guesses (`solver::robust_solve`):
+
+1. *Tearing sweep.* The block's equations are solved one at a time, each for
+   its only unknown not yet set (direct evaluation of `v = expression`, else
+   a safeguarded scalar Newton iteration), in causal order. When no equation
+   has a single unknown left, one variable is *torn*: preferably a guessed
+   variable, then an absolute temperature or pressure, then a fraction, the
+   one that unlocks the most equations. A torn temperature or pressure
+   starts from the mean of the absolute states of the same kind found
+   nearest to it in the equation graph (at most four equation hops), e.g.
+   the inlet and outlet temperatures of the streams it exchanges heat with.
+   Temperature differences (`dK`, `dC`) never seed a state. A property
+   inversion that cannot start from its automatic value (an enthalpy at
+   1 kJ/kg) is started from the values of the same quantity nearby.
+2. Newton's method from that consistent point.
+3. If it fails, a **Newton homotopy** H(x, λ) = F(x) − (1 − λ)·F(x₀) and
+   then a **fixed-point homotopy** H(x, λ) = λ·F(x) + (1 − λ)·(x − x₀) are
+   followed from λ = 0, where x₀ solves them, to λ = 1 by
+   **pseudo-arclength continuation**: tangent predictor and Newton corrector
+   on the system augmented with the arclength condition, which also passes
+   turning points of the path in λ (Keller, 1977; Allgower and Georg, 2003;
+   Wayburn and Seader, 1987). The unknowns are scaled by their magnitude,
+   and trial points outside `$Bounds` shorten the step.
+4. A converged point is accepted only if it is a **regular root**: the
+   smallest-to-largest pivot ratio of the equilibrated Jacobian exceeds
+   1e-12. A singular root, such as the zero-flow solution of a cycle where
+   the states of a stream drop out of every balance, is removed by
+   **deflation** (the residuals are multiplied by 1/‖(x − r)/s‖² + 1; Farrell,
+   Birkisson and Funke, 2015) and the same start is tried again.
+5. Steps 1–4 are repeated from up to eight start points: the first as in
+   step 1, the others with the torn temperatures and pressures spread over
+   the range of the states already known (a Halton sequence; Halton, 1960).
+
+Blocks that Newton's method solves are not affected. The robust start-up
+costs seconds for a block of 30 to 60 equations with property calls, so
+guesses or the warm start remain the faster route once a model has been
+solved. A block for which it finds only a singular root is reported as not
+converged.
+
 Unknowns of a block that did not converge keep their last iterate, and the
 following blocks are still solved with those values, so that as much of the
 model as possible is evaluated; the solution is marked as not converged and
@@ -485,11 +525,12 @@ tables or another solver.
 
 ## 10. Limitations
 
-* Newton's method converges locally. A block started far from its solution
-  can fail or, for equations with several roots, converge to a different
-  root. Give guesses (`$Guess`) and bounds (`$Bounds`) for the unknowns of
-  implicit blocks; the warm start from the last solution usually takes care
-  of this once a model has been solved.
+* Newton's method converges locally. The robust start-up (§5.2) widens the
+  region of convergence but is not global: a block started far from its
+  solution can still fail or, for equations with several roots, converge to
+  a different root. Give guesses (`$Guess`) and bounds (`$Bounds`) for the
+  unknowns of such blocks; the warm start from the last solution usually
+  takes care of this once a model has been solved.
 * The convergence test is on the scaled residual (§5.4), not on the error of
   the variables. A badly conditioned block (nearly dependent equations) can
   satisfy the test while its variables are poorly determined; the
@@ -504,6 +545,7 @@ tables or another solver.
 
 ## 11. References
 
+* Allgower, E.L., Georg, K. (2003). *Introduction to Numerical Continuation Methods*. SIAM Classics in Applied Mathematics 45. doi:10.1137/1.9780898719154
 * Bell, I.H., Wronski, J., Quoilin, S., Lemort, V. (2014). Pure and pseudo-pure fluid thermophysical property evaluation and the open-source thermophysical property library CoolProp. *Industrial & Engineering Chemistry Research* 53(6), 2498–2508. doi:10.1021/ie4033999
 * Berge, C. (1957). Two theorems in graph theory. *Proceedings of the National Academy of Sciences* 43(9), 842–844. doi:10.1073/pnas.43.9.842
 * Brent, R.P. (1973). *Algorithms for Minimization without Derivatives*. Prentice-Hall (ch. 4, root finding; ch. 5, minimisation).
@@ -512,8 +554,11 @@ tables or another solver.
 * Dennis, J.E., Schnabel, R.B. (1996). *Numerical Methods for Unconstrained Optimization and Nonlinear Equations*. SIAM. doi:10.1137/1.9781611971200
 * Duff, I.S., Reid, J.K. (1978). An implementation of Tarjan's algorithm for the block triangularization of a matrix. *ACM Transactions on Mathematical Software* 4(2), 137–147. doi:10.1145/355780.355785
 * Dulmage, A.L., Mendelsohn, N.S. (1958). Coverings of bipartite graphs. *Canadian Journal of Mathematics* 10, 517–534. doi:10.4153/CJM-1958-052-0
+* Farrell, P.E., Birkisson, Á., Funke, S.W. (2015). Deflation techniques for finding distinct solutions of nonlinear partial differential equations. *SIAM Journal on Scientific Computing* 37(4), A2026–A2045. doi:10.1137/140984798
 * Griewank, A., Walther, A. (2008). *Evaluating Derivatives: Principles and Techniques of Algorithmic Differentiation*, 2nd ed. SIAM. doi:10.1137/1.9780898717761
+* Halton, J.H. (1960). On the efficiency of certain quasi-random sequences of points in evaluating multi-dimensional integrals. *Numerische Mathematik* 2, 84–90. doi:10.1007/BF01386213
 * Herrmann, S., Kretzschmar, H.-J., Gatley, D.P. (2009). Thermodynamic properties of real moist air, dry air, steam, water, and ice (ASHRAE RP-1485). *HVAC&R Research* 15(5), 961–986. doi:10.1080/10789669.2009.10390874
+* Keller, H.B. (1977). Numerical solution of bifurcation and nonlinear eigenvalue problems. In Rabinowitz, P.H. (ed.), *Applications of Bifurcation Theory*, 359–384. Academic Press.
 * Moré, J.J. (1978). The Levenberg–Marquardt algorithm: implementation and theory. In *Numerical Analysis*, Lecture Notes in Mathematics 630, 105–116. Springer. doi:10.1007/BFb0067700
 * Nelder, J.A., Mead, R. (1965). A simplex method for function minimization. *The Computer Journal* 7(4), 308–313. doi:10.1093/comjnl/7.4.308
 * Nocedal, J., Wright, S.J. (2006). *Numerical Optimization*, 2nd ed. Springer. doi:10.1007/978-0-387-40065-5
@@ -521,4 +566,5 @@ tables or another solver.
 * Pothen, A., Fan, C.-J. (1990). Computing the block triangular form of a sparse matrix. *ACM Transactions on Mathematical Software* 16(4), 303–324. doi:10.1145/98267.98287
 * Storn, R., Price, K. (1997). Differential evolution: a simple and efficient heuristic for global optimization over continuous spaces. *Journal of Global Optimization* 11, 341–359. doi:10.1023/A:1008202821328
 * Tarjan, R.E. (1972). Depth-first search and linear graph algorithms. *SIAM Journal on Computing* 1(2), 146–160. doi:10.1137/0201010
+* Wayburn, T.L., Seader, J.D. (1987). Homotopy continuation methods for computer-aided process design. *Computers & Chemical Engineering* 11(1), 7–25. doi:10.1016/0098-1354(87)80002-9
 * Zavoico, A.B. (2001). *Solar Power Tower Design Basis Document*. SAND2001-2100, Sandia National Laboratories.

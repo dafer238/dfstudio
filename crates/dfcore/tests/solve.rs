@@ -319,3 +319,13 @@ fn more_thermophysical_functions() {
     assert!((v("big") - 1.0 / 300.0).abs() < 1e-12 && (v("kapig") - 0.01).abs() < 1e-12);
     assert!(v("nu_oil") > 0.0 && v("b_oil") > 1e-4 && v("b_oil") < 2e-3);
 }
+
+/// Newton's method from the automatic start (x = 1) ends at the local
+/// minimum of |f| near x = 0.82 (f' = 0) without converging; the robust
+/// fallback (pseudo-arclength continuation) reaches the real root.
+#[test]
+fn cold_start_past_a_newton_trap() {
+    let (m, s) = run("x^3 - 2*x + 2 = 0");
+    assert!(s.converged, "{}", s.message);
+    assert!((val(&m, &s, "x") + 1.769292354238631).abs() < 1e-9);
+}

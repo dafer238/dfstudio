@@ -216,6 +216,10 @@ struct Ctx<'a> {
     /// Newton on the equations as written instead of the form with the
     /// denominators cleared (fallback when that form has a spurious root).
     natural: bool,
+    /// Roots of the current block to steer away from (deflation): the
+    /// residuals are multiplied by Π (1/‖(x - r)/s‖² + 1) (Farrell,
+    /// Birkisson & Funke, SIAM J. Sci. Comput. 37 (2015) A2026-A2045).
+    deflate: Vec<(Vec<f64>, Vec<f64>)>,
 }
 
 impl Ctx<'_> {
@@ -238,7 +242,7 @@ fn Scratch_val(s: &Scratch, n: u32) -> f64 {
 /// on entry and the solution on exit.
 pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOptions) -> Solution {
     let t0 = Instant::now();
-    let mut ctx = Ctx { model, sc: Scratch::default(), grad: Vec::new(), natural: false };
+    let mut ctx = Ctx { model, sc: Scratch::default(), grad: Vec::new(), natural: false, deflate: Vec::new() };
     let mut reports = Vec::with_capacity(plan.blocks.len());
     let mut known = plan.fixed.clone();
     let mut converged = true;
@@ -273,10 +277,21 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
                 if rep2.converged {
                     rep2
                 } else {
+                    // robust start: rebuild a consistent start point from the
+                    // block's own equations (tearing sweep), then Newton, then a
+                    // Newton homotopy from that point
                     for (k, v) in b.vars.iter().enumerate() {
-                        x[*v as usize] = first[k];
+                        x[*v as usize] = start[k];
                     }
-                    rep
+                    let rep3 = robust_solve(&mut ctx, b, x, opts, &known);
+                    if rep3.converged {
+                        rep3
+                    } else {
+                        for (k, v) in b.vars.iter().enumerate() {
+                            x[*v as usize] = first[k];
+                        }
+                        rep
+                    }
                 }
             }
         };
@@ -388,6 +403,652 @@ fn presweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64]) {
     }
 }
 
+/// Robust solution of a block whose Newton iteration failed from the given
+/// start (typically automatic start values: 25 °C, 1 bar and 1 for every
+/// other quantity, which leave e.g. enthalpies outside the range of the fluid).
+///
+/// For each of up to [`ROBUST_STARTS`] start points:
+///
+/// 1. *Consistent start by tearing* ([`tearing_sweep`]): the block's
+///    equations are solved one at a time for their single unassigned
+///    unknown, in causal order, from a few torn variables. Tears are chosen
+///    among the variables whose start value is meaningful (user guesses,
+///    temperatures, pressures, fractions), so that derived quantities
+///    (enthalpies, entropies, flows, duties) follow from them. A torn
+///    temperature or pressure starts from the mean of the absolute states
+///    near it in the equation graph (first start) or from a Halton sample of
+///    the range of the states already known (later starts).
+/// 2. Newton's method from that point.
+/// 3. A Newton homotopy `F(x) - (1 - λ) F(x₀)`, then a fixed-point homotopy
+///    `λ F(x) + (1 - λ)(x - x₀)`, each followed from λ = 0 to 1 by
+///    pseudo-arclength continuation ([`homotopy`]; Allgower & Georg,
+///    *Introduction to Numerical Continuation Methods*, SIAM 2003; Wayburn &
+///    Seader, Comput. Chem. Eng. 11 (1987) 7-25).
+///
+/// A converged point is accepted only if it is a regular root ([`pivot_ratio`]).
+/// A singular one (e.g. the zero-flow solution of a cycle) is deflated
+/// ([`deflate`]) and the same start is tried again; if no regular root is
+/// found, the block is reported as not converged.
+fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, known: &[bool]) -> BlockReport {
+    let n = b.vars.len();
+    let start: Vec<f64> = b.vars.iter().map(|v| x[*v as usize]).collect();
+    let span = state_span(ctx.model, x, known);
+    let get = |x: &[f64]| -> Vec<f64> { b.vars.iter().map(|v| x[*v as usize]).collect() };
+    let put = |x: &mut [f64], vals: &[f64]| {
+        for (k, v) in b.vars.iter().enumerate() {
+            x[*v as usize] = vals[k];
+        }
+    };
+    let mut last = None;
+    // singular roots found so far: kept aside (returned only if no start
+    // leads to a regular root) and deflated in the following solves
+    let mut singular: Vec<(BlockReport, Vec<f64>)> = Vec::new();
+    let mut result = None;
+    'starts: for attempt in 0..ROBUST_STARTS {
+        put(x, &start);
+        let torn = tearing_sweep(ctx, b, x, known, attempt, &span);
+        if attempt > 0 && torn == 0 {
+            break; // nothing to vary: further starts would repeat the first
+        }
+        let x0 = get(x);
+        // a second pass from the same start when the first ends on a
+        // singular root, now deflated
+        for _pass in 0..2 {
+            let found = singular.len();
+            for method in 0..3 {
+                put(x, &x0);
+                ctx.natural = false;
+                let rep = match method {
+                    0 => newton(ctx, b, x, opts),
+                    1 => homotopy(ctx, b, x, opts, false),
+                    _ => homotopy(ctx, b, x, opts, true),
+                };
+                if !rep.converged {
+                    last = Some(rep);
+                    continue;
+                }
+                let ratio = pivot_ratio(ctx, b, x);
+                if ratio > SINGULAR_RATIO {
+                    result = Some(rep);
+                    break 'starts;
+                }
+                let root = get(x);
+                let scale: Vec<f64> = root.iter().map(|v| v.abs().max(1.0)).collect();
+                ctx.deflate.push((root.clone(), scale));
+                singular.push((rep, root));
+                break;
+            }
+            if singular.len() == found {
+                break;
+            }
+        }
+    }
+    ctx.deflate.clear();
+    if let Some(rep) = result {
+        return rep;
+    }
+    if let Some((rep, _)) = singular.into_iter().next() {
+        return BlockReport {
+            converged: false,
+            message: Some("found only a singular solution (e.g. zero flow, where the stream states drop out of the balances); give guess values".into()),
+            ..rep
+        };
+    }
+    last.unwrap_or_else(|| BlockReport { size: n, iterations: 0, residual: f64::NAN, converged: false, explicit: false, message: Some("no start point".into()) })
+}
+
+/// Smallest-to-largest pivot ratio of the block Jacobian at `x`, after
+/// row and column equilibration (Gaussian elimination with partial
+/// pivoting): a rough reciprocal condition number. A converged point where
+/// it is tiny is not an isolated root, e.g. the zero-flow solution of a
+/// cycle, where the states of the stream no longer enter any balance.
+fn pivot_ratio(ctx: &mut Ctx, b: &PBlock, x: &[f64]) -> f64 {
+    let n = b.vars.len();
+    let mut r = vec![0.0; n];
+    let mut a = vec![0.0; n * n];
+    let mut scl = vec![0.0; n];
+    if block_eval(ctx, b, x, &mut r, Some(&mut a), &mut scl).is_err() || a.iter().any(|v| !v.is_finite()) {
+        return 0.0;
+    }
+    for c in 0..n {
+        let m = (0..n).fold(0.0f64, |q, i| q.max(a[i * n + c].abs()));
+        if m == 0.0 {
+            return 0.0;
+        }
+        (0..n).for_each(|i| a[i * n + c] /= m);
+    }
+    for i in 0..n {
+        let m = a[i * n..(i + 1) * n].iter().fold(0.0f64, |q, v| q.max(v.abs()));
+        if m == 0.0 {
+            return 0.0;
+        }
+        a[i * n..(i + 1) * n].iter_mut().for_each(|v| *v /= m);
+    }
+    let (mut pmin, mut pmax) = (f64::INFINITY, 0.0f64);
+    for k in 0..n {
+        let (mut p, mut pv) = (k, a[k * n + k].abs());
+        for i in k + 1..n {
+            if a[i * n + k].abs() > pv {
+                p = i;
+                pv = a[i * n + k].abs();
+            }
+        }
+        pmin = pmin.min(pv);
+        pmax = pmax.max(pv);
+        if pv == 0.0 {
+            return 0.0;
+        }
+        if p != k {
+            for c in 0..n {
+                a.swap(k * n + c, p * n + c);
+            }
+        }
+        let d = a[k * n + k];
+        for i in k + 1..n {
+            let f = a[i * n + k] / d;
+            if f != 0.0 {
+                for c in k..n {
+                    a[i * n + c] -= f * a[k * n + c];
+                }
+            }
+        }
+    }
+    pmin / pmax
+}
+
+/// Pivot ratio below which a converged point is taken as a singular root.
+const SINGULAR_RATIO: f64 = 1e-12;
+
+/// Start points tried by [`robust_solve`]: the first from neighbouring
+/// values, the others spread over the model's temperature and pressure range.
+const ROBUST_STARTS: usize = 8;
+
+/// Range of the absolute temperatures and pressures already set (known
+/// from earlier blocks or fixed by the start values of the block).
+fn state_span(model: &Model, x: &[f64], known: &[bool]) -> [(f64, f64); 2] {
+    let mut span = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+    for v in 0..model.vars.len() {
+        if !known.get(v).copied().unwrap_or(false) || !x[v].is_finite() {
+            continue;
+        }
+        let i = match state_dim(model, v as VarId) {
+            Some(Dim::TEMP) => 0,
+            Some(Dim::PRESSURE) => 1,
+            _ => continue,
+        };
+        span[i] = (span[i].0.min(x[v]), span[i].1.max(x[v]));
+    }
+    span
+}
+
+/// Radical inverse of `i` in base `p` (Halton sequence, a low-discrepancy
+/// sample of (0, 1); Halton, Numer. Math. 2 (1960) 84-90).
+fn halton(mut i: usize, p: usize) -> f64 {
+    let (mut f, mut r) = (1.0, 0.0);
+    while i > 0 {
+        f /= p as f64;
+        r += f * (i % p) as f64;
+        i /= p;
+    }
+    r
+}
+
+/// Variables whose start value carries information: user guesses, and
+/// temperatures, pressures and fractions (their automatic values are valid
+/// states).
+fn meaningful_start(model: &Model, v: VarId) -> u32 {
+    if model.guesses.contains_key(&v) {
+        return 3;
+    }
+    let kind = model.var_kinds.get(v as usize).copied().flatten();
+    match (kind, model.var_dim(v)) {
+        (Some(ArgKind::AbsTemp), _) | (_, Some(Dim::TEMP)) => 2,
+        (Some(ArgKind::AbsPressure), _) | (_, Some(Dim::PRESSURE)) => 2,
+        (Some(ArgKind::Fraction), _) => 1,
+        _ => 0,
+    }
+}
+
+/// Assign the block's unknowns one equation at a time (see [`robust_solve`]).
+fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attempt: usize, span: &[(f64, f64); 2]) -> usize {
+    const PRIMES: [usize; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    let mut torn = 0usize;
+    let n = b.vars.len();
+    let model = ctx.model;
+    let mut assigned = vec![false; n];
+    let mut used = vec![false; b.eqs.len()];
+    // user guesses are kept
+    for (k, v) in b.vars.iter().enumerate() {
+        if model.guesses.contains_key(v) {
+            assigned[k] = true;
+        }
+    }
+    let unassigned_in = |i: usize, assigned: &[bool]| -> Vec<usize> { b.cols[i].iter().filter(|&&c| c != usize::MAX && !assigned[c]).copied().collect() };
+    loop {
+        // an equation with exactly one unassigned unknown: solve it for that unknown
+        let mut progress = false;
+        for i in 0..b.eqs.len() {
+            if used[i] {
+                continue;
+            }
+            let un = unassigned_in(i, &assigned);
+            match un.len() {
+                0 => used[i] = true,
+                1 => {
+                    let k = un[0];
+                    let v = b.vars[k];
+                    if !solve_scalar(ctx, b.eqs[i], v, x) && !model.guesses.contains_key(&v) {
+                        // e.g. a property inversion that cannot start from
+                        // the automatic value: start from the values of the
+                        // same quantity nearby
+                        let x_keep = x[v as usize];
+                        let is_set = |u: VarId| known[u as usize] || b.vars.iter().position(|w| *w == u).is_some_and(|p| assigned[p]);
+                        let mut cands = neighbour_values(model, v, x, is_set);
+                        if !cands.is_empty() {
+                            cands.insert(0, cands.iter().sum::<f64>() / cands.len() as f64);
+                        }
+                        let mut solved = false;
+                        let fallback = cands.first().copied().unwrap_or(x_keep);
+                        for c in cands.into_iter().take(8) {
+                            x[v as usize] = c;
+                            if solve_scalar(ctx, b.eqs[i], v, x) {
+                                solved = true;
+                                break;
+                            }
+                        }
+                        if !solved {
+                            x[v as usize] = fallback;
+                        }
+                    }
+                    assigned[k] = true;
+                    used[i] = true;
+                    progress = true;
+                }
+                _ => {}
+            }
+        }
+        if progress {
+            continue;
+        }
+        if assigned.iter().all(|a| *a) {
+            break;
+        }
+        // tear: the unassigned variable with a meaningful start that unlocks
+        // the most equations (those left with two unknowns)
+        let mut best: Option<(usize, (u32, usize, usize))> = None;
+        for k in 0..n {
+            if assigned[k] {
+                continue;
+            }
+            let mut unlock = 0;
+            let mut occ = 0;
+            for i in 0..b.eqs.len() {
+                if used[i] || !b.cols[i].contains(&k) {
+                    continue;
+                }
+                occ += 1;
+                if unassigned_in(i, &assigned).len() == 2 {
+                    unlock += 1;
+                }
+            }
+            let score = (meaningful_start(model, b.vars[k]), unlock, occ);
+            if best.as_ref().is_none_or(|(_, s)| score > *s) {
+                best = Some((k, score));
+            }
+        }
+        match best {
+            Some((k, _)) => {
+                let v = b.vars[k];
+                if !model.guesses.contains_key(&v) {
+                    let sd = state_dim(model, v);
+                    if attempt == 0 || sd.is_none() {
+                        let is_set = |u: VarId| known[u as usize] || b.vars.iter().position(|w| *w == u).is_some_and(|p| assigned[p]);
+                        if let Some(val) = neighbour_seed(model, v, x, is_set) {
+                            x[v as usize] = val;
+                        }
+                    } else if let Some(d) = sd {
+                        // spread over the range of the states already known
+                        let (lo, hi) = span[if d == Dim::TEMP { 0 } else { 1 }];
+                        if lo < hi {
+                            let u = halton(attempt, PRIMES[torn % PRIMES.len()]);
+                            x[v as usize] = if d == Dim::PRESSURE && lo > 0.0 { lo * (hi / lo).powf(u) } else { lo + (hi - lo) * u };
+                        }
+                    }
+                    if sd.is_some() {
+                        torn += 1;
+                    }
+                }
+                assigned[k] = true;
+            }
+            None => break,
+        }
+    }
+    torn
+}
+
+/// Values already set near `v` in the equation graph for quantities of the
+/// same kind (see [`seed_dim`]): those found at the smallest distance, at
+/// most four equation hops away; e.g. the inlet and outlet temperatures of
+/// the streams an unknown outlet exchanges heat with, or the enthalpies of
+/// the neighbouring states of the same fluid. Empty for quantities of
+/// unknown or ambiguous nature.
+fn neighbour_values(model: &Model, v: VarId, x: &[f64], is_set: impl Fn(VarId) -> bool) -> Vec<f64> {
+    let Some(dim) = seed_dim(model, v) else {
+        return Vec::new();
+    };
+    let nv = model.vars.len();
+    let mut seen_v = vec![false; nv];
+    let mut seen_e = vec![false; model.eqs.len()];
+    seen_v[v as usize] = true;
+    let mut frontier = vec![v];
+    for _depth in 0..4 {
+        let mut next = Vec::new();
+        for &u in &frontier {
+            for (e, eq) in model.eqs.iter().enumerate() {
+                if seen_e[e] || !eq.vars.contains(&u) {
+                    continue;
+                }
+                seen_e[e] = true;
+                for &w in &eq.vars {
+                    if !seen_v[w as usize] {
+                        seen_v[w as usize] = true;
+                        next.push(w);
+                    }
+                }
+            }
+        }
+        let vals: Vec<f64> = next.iter().filter(|&&w| is_set(w) && seed_dim(model, w) == Some(dim)).map(|&w| x[w as usize]).filter(|y| y.is_finite()).collect();
+        if !vals.is_empty() {
+            return vals;
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Vec::new()
+}
+
+/// Mean of [`neighbour_values`].
+fn neighbour_seed(model: &Model, v: VarId, x: &[f64], is_set: impl Fn(VarId) -> bool) -> Option<f64> {
+    let vals = neighbour_values(model, v, x, is_set);
+    (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
+}
+
+/// Kind of quantity whose values may seed one another: absolute
+/// temperatures and pressures ([`state_dim`]), and other dimensional
+/// quantities (enthalpies, entropies, flows...) by their dimension.
+/// Temperature differences and dimensionless or undimensioned variables are
+/// excluded.
+fn seed_dim(model: &Model, v: VarId) -> Option<Dim> {
+    if let Some(d) = state_dim(model, v) {
+        return Some(d);
+    }
+    let d = model.var_dim(v)?;
+    (!d.is_none() && d != Dim::TEMP && d != Dim::PRESSURE).then_some(d)
+}
+
+/// Dimension of a variable that is an absolute thermodynamic state
+/// (temperature or pressure): used as a property-function argument, or
+/// declared with an absolute unit. Temperature differences (`dK`) and
+/// variables of unknown nature are excluded, so that a pinch or approach
+/// value never seeds a stream temperature.
+fn state_dim(model: &Model, v: VarId) -> Option<Dim> {
+    match model.var_kinds.get(v as usize).copied().flatten() {
+        Some(ArgKind::AbsTemp) => return Some(Dim::TEMP),
+        Some(ArgKind::AbsPressure) => return Some(Dim::PRESSURE),
+        _ => {}
+    }
+    let hint = model.display_units.get(&v).or(model.vars[v as usize].unit_hint.as_ref())?;
+    if crate::units::is_delta_symbol(hint) {
+        return None;
+    }
+    let dim = model.parse_unit(hint).ok()?.dim;
+    (dim == Dim::TEMP || dim == Dim::PRESSURE).then_some(dim)
+}
+
+/// Solve one equation for one unknown, the others held at their values:
+/// direct evaluation when the equation defines it (`v = f(...)`), else a
+/// safeguarded scalar Newton iteration. The value is kept only if it is
+/// finite and lowers the residual.
+fn solve_scalar(ctx: &mut Ctx, e: u32, v: VarId, x: &mut [f64]) -> bool {
+    let eq = &ctx.model.eqs[e as usize];
+    let (lo, hi) = ctx.model.bounds.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+    for (side, other) in [(eq.lhs, eq.rhs), (eq.rhs, eq.lhs)] {
+        if matches!(eq.tape.ops[side as usize], Op::Var(u) if u == v) && !eq.tape.vars_of(other).contains(&v) {
+            if let Ok(val) = eq.tape.eval(other, x, &mut ctx.sc) {
+                if val.is_finite() {
+                    x[v as usize] = val.clamp(lo, hi);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    let Some(pos) = eq.vars.iter().position(|u| *u == v) else {
+        return false;
+    };
+    let x_start = x[v as usize];
+    let mut grad = vec![0.0; eq.vars.len()];
+    let resid = |ctx: &mut Ctx, x: &[f64], grad: &mut [f64]| -> Option<(f64, f64)> {
+        let eq = &ctx.model.eqs[e as usize];
+        let r = eq.tape.eval_grad(eq.nroot, x, &eq.vars, grad, &mut ctx.sc).ok()?;
+        (r.is_finite() && grad[pos].is_finite()).then_some((r, grad[pos]))
+    };
+    let Some((mut r, mut d)) = resid(ctx, x, &mut grad) else {
+        return false;
+    };
+    let r_start = r.abs();
+    for _ in 0..60 {
+        if r == 0.0 {
+            break;
+        }
+        if d == 0.0 {
+            break;
+        }
+        let x_old = x[v as usize];
+        let mut step = -r / d;
+        let mut ok = false;
+        for _ in 0..30 {
+            x[v as usize] = (x_old + step).clamp(lo, hi);
+            if let Some((r2, d2)) = resid(ctx, x, &mut grad) {
+                if r2.abs() < r.abs() {
+                    r = r2;
+                    d = d2;
+                    ok = true;
+                    break;
+                }
+            }
+            step *= 0.5;
+        }
+        if !ok {
+            x[v as usize] = x_old;
+            break;
+        }
+        if (x[v as usize] - x_old).abs() <= 1e-12 * x_old.abs().max(1e-12) {
+            break;
+        }
+    }
+    if r == 0.0 && r_start == 0.0 {
+        return true;
+    }
+    if !(r.abs() < r_start) || !x[v as usize].is_finite() {
+        x[v as usize] = x_start;
+        return false;
+    }
+    true
+}
+
+/// Newton homotopy `H(x, λ) = F(x) - (1 - λ) F(x₀)`, followed from the
+/// current point x₀ (λ = 0) to λ = 1 by pseudo-arclength continuation
+/// (tangent predictor, Newton corrector on the arclength-augmented system),
+/// which also passes turning points of the path in λ (Allgower & Georg,
+/// 2003, ch. 2; Keller, 1977). Unknowns are scaled by their start
+/// magnitudes (or their residual sensitivity) so that the arclength mixes
+/// quantities of any size.
+fn homotopy(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, fixed_point: bool) -> BlockReport {
+    let n = b.vars.len();
+    let m = n + 1;
+    let fail = |it, res: f64, msg: String| BlockReport { size: n, iterations: it, residual: res, converged: false, explicit: false, message: Some(msg) };
+    let mut scl = vec![0.0; n];
+    let mut f0 = vec![0.0; n];
+    let mut jac = vec![0.0; n * n];
+    if let Err(e) = block_eval(ctx, b, x, &mut f0, Some(&mut jac), &mut scl) {
+        return fail(0, f64::NAN, format!("cannot evaluate at the initial guess: {e}"));
+    }
+    // scale of each unknown: its start magnitude, or the change that moves
+    // the (scaled) residuals by one when that is larger
+    let s: Vec<f64> = (0..n)
+        .map(|c| {
+            let colmax = (0..n).fold(0.0f64, |q, i| q.max(jac[i * n + c].abs()));
+            let sens = if colmax > 0.0 && colmax.is_finite() { 1.0 / colmax } else { 1.0 };
+            x[b.vars[c] as usize].abs().max(sens).max(1e-12)
+        })
+        .collect();
+    // y = (x/s, λ); augmented Jacobian [[J·diag(s), F₀], [tᵀ]]
+    let bounds: Vec<(f64, f64)> = b.vars.iter().map(|v| ctx.model.bounds.get(v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY))).collect();
+    let mut y: Vec<f64> = b.vars.iter().enumerate().map(|(k, v)| x[*v as usize] / s[k]).chain([0.0]).collect();
+    let mut t_prev = vec![0.0; m];
+    t_prev[n] = 1.0;
+    let mut a = vec![0.0; m * m];
+    let mut rhs = vec![0.0; m];
+    let mut d = vec![0.0; m];
+    let mut r = vec![0.0; n];
+    let y0 = y.clone();
+    // augmented Jacobian [[∂H/∂y, ∂H/∂λ], [last]] at (y, λ) with residuals r = F(x)
+    let fill = |a: &mut [f64], jac: &[f64], r: &[f64], y: &[f64], last: &[f64]| {
+        let lam = y[n];
+        for i in 0..n {
+            for c in 0..n {
+                a[i * m + c] = if fixed_point { lam * jac[i * n + c] * s[c] + if i == c { 1.0 - lam } else { 0.0 } } else { jac[i * n + c] * s[c] };
+            }
+            a[i * m + n] = if fixed_point { r[i] - (y[i] - y0[i]) } else { f0[i] };
+        }
+        a[n * m..].copy_from_slice(last);
+    };
+    // H(y, λ): Newton homotopy F - (1-λ)F₀, or fixed-point homotopy
+    // λF + (1-λ)(y - y₀)
+    let hval = |r: &[f64], y: &[f64], i: usize| -> f64 {
+        let lam = y[n];
+        if fixed_point {
+            lam * r[i] + (1.0 - lam) * (y[i] - y0[i])
+        } else {
+            r[i] - (1.0 - lam) * f0[i]
+        }
+    };
+    let set_x = |x: &mut [f64], y: &[f64]| {
+        for k in 0..n {
+            x[b.vars[k] as usize] = y[k] * s[k];
+        }
+    };
+    let mut h = 0.1f64;
+    let mut it_total = 0usize;
+    for _step in 0..400 {
+        // tangent at y: [[Jₛ, F₀], [t_prevᵀ]] t = e_{n+1}
+        set_x(x, &y);
+        if block_eval(ctx, b, x, &mut r, Some(&mut jac), &mut scl).is_err() {
+            break;
+        }
+        fill(&mut a, &jac, &r, &y, &t_prev);
+        rhs.iter_mut().for_each(|v| *v = 0.0);
+        rhs[n] = -1.0; // lu_solve returns -A⁻¹·rhs
+        if !lu_solve(&a, &rhs, &mut d, m) {
+            break;
+        }
+        let nt = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !(nt > 0.0 && nt.is_finite()) {
+            break;
+        }
+        let t: Vec<f64> = d.iter().map(|v| v / nt).collect();
+        // predictor-corrector with step control
+        let mut accepted = None;
+        while h > 1e-7 {
+            let yp: Vec<f64> = (0..m).map(|k| y[k] + h * t[k]).collect();
+            let mut yc = yp.clone();
+            let mut ok = false;
+            let mut its = 0;
+            for _ in 0..12 {
+                its += 1;
+                it_total += 1;
+                set_x(x, &yc);
+                if (0..n).any(|k| !(bounds[k].0..=bounds[k].1).contains(&x[b.vars[k] as usize])) {
+                    break; // the path leaves the declared range: shorten the step
+                }
+                if block_eval(ctx, b, x, &mut r, Some(&mut jac), &mut scl).is_err() {
+                    break;
+                }
+                for i in 0..n {
+                    rhs[i] = hval(&r, &yc, i);
+                }
+                rhs[n] = (0..m).map(|k| t[k] * (yc[k] - yp[k])).sum();
+                let gn = rhs[..n].iter().fold(0.0f64, |q, v| q.max(v.abs()));
+                if !gn.is_finite() {
+                    break;
+                }
+                fill(&mut a, &jac, &r, &yc, &t);
+                if !lu_solve(&a, &rhs, &mut d, m) {
+                    break;
+                }
+                let dn = d.iter().fold(0.0f64, |q, v| q.max(v.abs()));
+                if !dn.is_finite() || dn > 0.5 * h.max(0.05) + 1.0 {
+                    break; // corrector diverging: shorten the step
+                }
+                for k in 0..m {
+                    yc[k] += d[k];
+                }
+                if gn <= 1e-7 && dn <= 1e-7 * (1.0 + yc.iter().fold(0.0f64, |q, v| q.max(v.abs()))) {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                accepted = Some((yc, its));
+                break;
+            }
+            h *= 0.5;
+        }
+        let Some((yn, its)) = accepted else {
+            break;
+        };
+        if yn[n] >= 1.0 {
+            // crossed λ = 1: start Newton on F from the interpolated point
+            let w = ((1.0 - y[n]) / (yn[n] - y[n])).clamp(0.0, 1.0);
+            let yi: Vec<f64> = (0..m).map(|k| y[k] + w * (yn[k] - y[k])).collect();
+            for cand in [&yi, &yn] {
+                set_x(x, cand);
+                let rep = newton(ctx, b, x, opts);
+                if rep.converged {
+                    return BlockReport { iterations: rep.iterations + it_total, ..rep };
+                }
+            }
+            break;
+        }
+        if yn[n] < -1.0 {
+            y = yn;
+            break; // the path turned away from λ = 1
+        }
+        t_prev = (0..m).map(|k| yn[k] - y[k]).collect();
+        let tn = t_prev.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+        t_prev.iter_mut().for_each(|v| *v /= tn);
+        y = yn;
+        if its <= 3 {
+            h = (h * 2.0).min(1e4);
+        }
+    }
+    // stalled: Newton on F itself from the furthest point of the path (the
+    // residual there is (1 - λ)·F₀, small when λ came close to 1)
+    set_x(x, &y);
+    if y[n] > 0.5 {
+        let rep = newton(ctx, b, x, opts);
+        if rep.converged {
+            return BlockReport { iterations: rep.iterations + it_total, ..rep };
+        }
+        set_x(x, &y);
+    }
+    let res = true_residual(ctx, b, x);
+    fail(it_total, res, format!("homotopy stalled at λ = {:.4} (residual {res:.3e}); give guess values", y[n]))
+}
+
 fn solve_explicit(ctx: &mut Ctx, b: &PBlock, ex: Explicit, x: &mut [f64]) -> BlockReport {
     let eq = &ctx.model.eqs[b.eqs[0] as usize];
     let v = b.vars[0] as usize;
@@ -441,7 +1102,37 @@ fn block_eval(ctx: &mut Ctx, b: &PBlock, x: &[f64], r: &mut [f64], jac: Option<&
             return Err(format!("non-finite residual in: {}", eq.label));
         }
     }
+    if !ctx.deflate.is_empty() {
+        deflate(&ctx.deflate, b, x, r, jac);
+    }
     Ok(())
+}
+
+/// Apply the deflation operator `M(x) = Π_j (1/‖d_j‖² + 1)`,
+/// `d_j = (x - r_j)/s_j`, to a block's residuals `F` and Jacobian `J`:
+/// `G = M F`, `∂G = M J + F ∇Mᵀ`. `G` vanishes where `F` does, except at
+/// the deflated roots, which repel Newton's iteration.
+fn deflate(roots: &[(Vec<f64>, Vec<f64>)], b: &PBlock, x: &[f64], r: &mut [f64], jac: Option<&mut [f64]>) {
+    let n = b.vars.len();
+    let mut m = 1.0;
+    let mut glog = vec![0.0; n]; // ∇ ln M
+    for (root, s) in roots {
+        let d: Vec<f64> = (0..n).map(|k| (x[b.vars[k] as usize] - root[k]) / s[k]).collect();
+        let q = d.iter().map(|v| v * v).sum::<f64>().max(1e-300);
+        let mj = 1.0 / q + 1.0;
+        m *= mj;
+        for k in 0..n {
+            glog[k] += (-2.0 * d[k] / (q * q * s[k])) / mj;
+        }
+    }
+    if let Some(j) = jac {
+        for i in 0..n {
+            for c in 0..n {
+                j[i * n + c] = m * (j[i * n + c] + r[i] * glog[c]);
+            }
+        }
+    }
+    r.iter_mut().for_each(|v| *v *= m);
 }
 
 /// Max relative residual of the original equations of a block.
