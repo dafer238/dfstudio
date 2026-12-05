@@ -302,11 +302,20 @@ a **robust start-up** that needs no guesses (`solver::robust_solve`):
    step 1, the others with the torn temperatures and pressures spread over
    the range of the states already known (a Halton sequence; Halton, 1960).
 
-Blocks that Newton's method solves are not affected. The robust start-up
-costs seconds for a block of 30 to 60 equations with property calls, so
-guesses or the warm start remain the faster route once a model has been
-solved. A block for which it finds only a singular root is reported as not
-converged.
+Blocks that Newton's method solves are not affected. With the robust
+start-up on, the first Newton runs of a block are limited to 60 iterations,
+so that a block that cannot be solved from its start values reaches it
+quickly; full-length Newton runs are tried last. The start points are first
+tried with short Newton runs, and continuation follows from each of them.
+The whole fallback has a time budget (`SolveOptions::robust_seconds`,
+10 s, counted from the start of the solve; a block reached later gets at
+least 3 s): a model that cannot be solved fails in about that time. The
+solve can also be stopped at any moment (*Stop*, next to the spinner while
+solving): the block being solved and those after it are reported as not
+converged and the values reached so far are kept. Guesses or the warm start
+remain the faster route once a model has been solved (a cold start of a
+30–60 equation block with property calls takes a few seconds). A block for
+which only a singular root is found is reported as not converged.
 
 Unknowns of a block that did not converge keep their last iterate, and the
 following blocks are still solved with those values, so that as much of the

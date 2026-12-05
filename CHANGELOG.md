@@ -14,8 +14,11 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   Newton or fixed-point homotopies followed by pseudo-arclength
   continuation, from up to eight start points. Converged points that are
   singular (such as the zero-flow solution of a cycle) are rejected and
-  deflated. Blocks Newton already solves are unaffected. See
-  docs/HOW_IT_WORKS.md §5.2.
+  deflated. Blocks Newton already solves are unaffected. The fallback has
+  a 10 s budget per solve, so a model that cannot be solved fails in about
+  that time. See docs/HOW_IT_WORKS.md §5.2.
+- **Stop** button next to the spinner while a model is solving: stops the
+  solve, keeps the values reached so far and marks the blocks not solved.
 
 ## [1.6.1] - 2026-12-03
 

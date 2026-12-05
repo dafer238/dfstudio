@@ -2620,6 +2620,12 @@ impl eframe::App for DfApp {
                 }
                 if self.worker.busy {
                     ui.spinner();
+                    if self.worker.solving
+                        && ui.small_button("Stop").on_hover_text("Stop solving: the values reached so far are kept, and the blocks not solved are marked").clicked()
+                    {
+                        self.worker.stop();
+                        self.status = "Stopping…".into();
+                    }
                 }
             });
         });

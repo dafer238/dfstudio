@@ -17,7 +17,9 @@ use crate::structure::{analyze_active, EqStatus, Structure, VarStatus};
 use crate::tape::{Op, Scratch, VarId};
 use crate::units::{Dim, UnitSystem};
 use serde::Serialize;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct SolveOptions {
@@ -28,11 +30,32 @@ pub struct SolveOptions {
     /// Guess for variables without a guess whose kind and dimension give no
     /// better choice (1). See [`auto_start`].
     pub default_guess: f64,
+    /// Time allowed, in seconds, for the robust start-up of blocks that
+    /// Newton's method cannot solve from their start values (see
+    /// [`robust_solve`]), shared by all such blocks of one solve and counted
+    /// from the start of the solve (a block reached later gets at least 3 s).
+    /// 0 turns it off.
+    #[serde(default = "default_robust_seconds")]
+    pub robust_seconds: f64,
+    /// Set from another thread to stop the solve: the block being solved
+    /// and those after it are reported as not converged.
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+fn default_robust_seconds() -> f64 {
+    10.0
 }
 
 impl Default for SolveOptions {
     fn default() -> Self {
-        SolveOptions { max_iter: 250, rtol: 1e-10, default_guess: 1.0 }
+        SolveOptions { max_iter: 250, rtol: 1e-10, default_guess: 1.0, robust_seconds: default_robust_seconds(), cancel: None }
+    }
+}
+
+impl SolveOptions {
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 }
 
@@ -220,9 +243,21 @@ struct Ctx<'a> {
     /// residuals are multiplied by Π (1/‖(x - r)/s‖² + 1) (Farrell,
     /// Birkisson & Funke, SIAM J. Sci. Comput. 37 (2015) A2026-A2045).
     deflate: Vec<(Vec<f64>, Vec<f64>)>,
+    /// End of the time allowed for the robust start-up, set when it is
+    /// first needed in this solve ([`SolveOptions::robust_seconds`]).
+    deadline: Option<Instant>,
+    /// Start of the solve.
+    t0: Instant,
+    /// Inside [`robust_solve`]: the deadline applies.
+    robust: bool,
 }
 
 impl Ctx<'_> {
+    /// Whether the current iteration must stop: the user cancelled, or the
+    /// robust start-up ran out of time.
+    fn stop(&self, opts: &SolveOptions) -> bool {
+        opts.cancelled() || (self.robust && self.deadline.is_some_and(|d| Instant::now() >= d))
+    }
     /// scaled residual of equation e
     fn resid(&mut self, e: u32, x: &[f64]) -> Option<f64> {
         let eq = &self.model.eqs[e as usize];
@@ -242,59 +277,32 @@ fn Scratch_val(s: &Scratch, n: u32) -> f64 {
 /// on entry and the solution on exit.
 pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOptions) -> Solution {
     let t0 = Instant::now();
-    let mut ctx = Ctx { model, sc: Scratch::default(), grad: Vec::new(), natural: false, deflate: Vec::new() };
+    let mut ctx = Ctx { model, sc: Scratch::default(), grad: Vec::new(), natural: false, deflate: Vec::new(), deadline: None, robust: false, t0 };
     let mut reports = Vec::with_capacity(plan.blocks.len());
     let mut known = plan.fixed.clone();
     let mut converged = true;
     let mut first_fail: Option<String> = None;
     for (bi, b) in plan.blocks.iter().enumerate() {
+        if opts.cancelled() {
+            converged = false;
+            first_fail.get_or_insert_with(|| "stopped by the user".into());
+            reports.push(BlockReport {
+                size: b.vars.len(),
+                iterations: 0,
+                residual: f64::NAN,
+                converged: false,
+                explicit: b.explicit.is_some(),
+                message: Some("stopped by the user".into()),
+            });
+            continue;
+        }
         // bounds clamp of the initial guess
         for &v in &b.vars {
             if let Some((lo, hi)) = model.bounds.get(&v) {
                 x[v as usize] = x[v as usize].clamp(*lo, *hi);
             }
         }
-        let rep = if let Some(ex) = b.explicit {
-            solve_explicit(&mut ctx, b, ex, x)
-        } else {
-            let start: Vec<f64> = b.vars.iter().map(|v| x[*v as usize]).collect();
-            ctx.natural = false;
-            let rep = newton(&mut ctx, b, x, opts);
-            if rep.converged {
-                rep
-            } else {
-                // clearing denominators adds roots where a denominator is
-                // zero (e.g. ln(dT1/dT2) = 0 in an LMTD); retry the block on
-                // the equations as written from the same start
-                let first: Vec<f64> = b.vars.iter().map(|v| x[*v as usize]).collect();
-                for (k, v) in b.vars.iter().enumerate() {
-                    x[*v as usize] = start[k];
-                }
-                presweep(&mut ctx, b, x);
-                ctx.natural = true;
-                let rep2 = newton(&mut ctx, b, x, opts);
-                ctx.natural = false;
-                if rep2.converged {
-                    rep2
-                } else {
-                    // robust start: rebuild a consistent start point from the
-                    // block's own equations (tearing sweep), then Newton, then a
-                    // Newton homotopy from that point
-                    for (k, v) in b.vars.iter().enumerate() {
-                        x[*v as usize] = start[k];
-                    }
-                    let rep3 = robust_solve(&mut ctx, b, x, opts, &known);
-                    if rep3.converged {
-                        rep3
-                    } else {
-                        for (k, v) in b.vars.iter().enumerate() {
-                            x[*v as usize] = first[k];
-                        }
-                        rep
-                    }
-                }
-            }
-        };
+        let rep = if let Some(ex) = b.explicit { solve_explicit(&mut ctx, b, ex, x) } else { solve_block(&mut ctx, b, x, opts, &known) };
         if rep.converged {
             for &v in &b.vars {
                 known[v as usize] = true;
@@ -403,11 +411,106 @@ fn presweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64]) {
     }
 }
 
+/// Solve a Newton block (§5.2 of docs/HOW_IT_WORKS.md): Newton on the
+/// Newton form, then on the equations as written; if both fail, the robust
+/// start-up ([`robust_solve`]) and, last, full-length Newton runs, within the
+/// time allowed by [`SolveOptions::robust_seconds`]. With the robust
+/// start-up on, the first two Newton runs are kept short (a block that
+/// Newton solves from its start values converges in a few iterations), so
+/// that a block that cannot be solved from there reaches the robust start-up
+/// quickly.
+fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, known: &[bool]) -> BlockReport {
+    let get = |x: &[f64]| -> Vec<f64> { b.vars.iter().map(|v| x[*v as usize]).collect() };
+    let put = |x: &mut [f64], vals: &[f64]| {
+        for (k, v) in b.vars.iter().enumerate() {
+            x[*v as usize] = vals[k];
+        }
+    };
+    let robust_on = opts.robust_seconds > 0.0;
+    let short = if robust_on { SolveOptions { max_iter: opts.max_iter.min(SHORT_NEWTON), ..opts.clone() } } else { opts.clone() };
+    let start = get(x);
+    ctx.natural = false;
+    let rep = newton(ctx, b, x, &short);
+    if rep.converged {
+        return rep;
+    }
+    // clearing denominators adds roots where a denominator is zero (e.g.
+    // ln(dT1/dT2) = 0 in an LMTD); retry the block on the equations as
+    // written from the same start
+    let first = get(x);
+    let natural = |ctx: &mut Ctx, x: &mut [f64], o: &SolveOptions| -> BlockReport {
+        put(x, &start);
+        presweep(ctx, b, x);
+        ctx.natural = true;
+        let rep = newton(ctx, b, x, o);
+        ctx.natural = false;
+        rep
+    };
+    let rep2 = natural(ctx, x, &short);
+    if rep2.converged {
+        return rep2;
+    }
+    let out_of_time = |ctx: &Ctx| opts.cancelled() || ctx.deadline.is_some_and(|d| Instant::now() >= d);
+    if robust_on && !out_of_time(ctx) {
+        // the time allowed counts from the start of the solve, so that a
+        // model that cannot be solved fails within about that time; a block
+        // reached late still gets a short allowance
+        let (t0, budget) = (ctx.t0, Duration::from_secs_f64(opts.robust_seconds));
+        ctx.deadline.get_or_insert_with(|| (t0 + budget).max(Instant::now() + budget.min(Duration::from_secs(3))));
+        ctx.robust = true;
+        // robust start: a consistent start point from the block's own
+        // equations (tearing sweep), Newton, then continuation
+        put(x, &start);
+        let rep3 = robust_solve(ctx, b, x, opts, known);
+        if rep3.converged {
+            ctx.robust = false;
+            return rep3;
+        }
+        // last resort: the full-length Newton runs, in the time left
+        if short.max_iter < opts.max_iter {
+            for form in 0..2 {
+                if out_of_time(ctx) {
+                    break;
+                }
+                let rep4 = if form == 0 {
+                    put(x, &start);
+                    ctx.natural = false;
+                    newton(ctx, b, x, opts)
+                } else {
+                    natural(ctx, x, opts)
+                };
+                if rep4.converged {
+                    ctx.robust = false;
+                    return rep4;
+                }
+            }
+        }
+        ctx.robust = false;
+        put(x, &first);
+        let why = if opts.cancelled() {
+            "stopped by the user".to_string()
+        } else if out_of_time(ctx) {
+            format!("the robust start-up used its {} s", opts.robust_seconds)
+        } else {
+            format!("robust start-up: {}", rep3.message.clone().unwrap_or_default())
+        };
+        return BlockReport { message: Some(format!("{}; {why}; give guess values", rep.message.clone().unwrap_or_default())), ..rep };
+    }
+    put(x, &first);
+    rep
+}
+
+/// Newton iterations allowed before a block goes to the robust start-up.
+const SHORT_NEWTON: usize = 60;
+
 /// Robust solution of a block whose Newton iteration failed from the given
 /// start (typically automatic start values: 25 °C, 1 bar and 1 for every
 /// other quantity, which leave e.g. enthalpies outside the range of the fluid).
 ///
-/// For each of up to [`ROBUST_STARTS`] start points:
+/// Up to [`ROBUST_STARTS`] start points are built (step 1) and tried with
+/// Newton (step 2, short runs); continuation (step 3) is then tried from
+/// each of them in turn. It stops when the time allowed by
+/// [`SolveOptions::robust_seconds`] is over or the solve is cancelled.
 ///
 /// 1. *Consistent start by tearing* ([`tearing_sweep`]): the block's
 ///    equations are solved one at a time for their single unassigned
@@ -439,60 +542,87 @@ fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, k
             x[*v as usize] = vals[k];
         }
     };
+    // Newton from a sweep start rarely needs many iterations: a short run
+    // leaves time for the other starts
+    let quick = SolveOptions { max_iter: opts.max_iter.min(60), ..opts.clone() };
     let mut last = None;
-    // singular roots found so far: kept aside (returned only if no start
-    // leads to a regular root) and deflated in the following solves
-    let mut singular: Vec<(BlockReport, Vec<f64>)> = Vec::new();
-    let mut result = None;
+    // singular roots found so far: kept aside and deflated in the following
+    // solves
+    let mut singular: Vec<BlockReport> = Vec::new();
+    // a converged point: Some(true) if regular, Some(false) if singular (it
+    // is then deflated and the same start is tried again), None otherwise
+    let mut check = |ctx: &mut Ctx, x: &mut [f64], rep: BlockReport, last: &mut Option<BlockReport>| -> Option<bool> {
+        if !rep.converged {
+            *last = Some(rep);
+            return None;
+        }
+        if pivot_ratio(ctx, b, x) > SINGULAR_RATIO {
+            *last = Some(rep);
+            return Some(true);
+        }
+        let root = get(x);
+        let scale: Vec<f64> = root.iter().map(|v| v.abs().max(1.0)).collect();
+        ctx.deflate.push((root, scale));
+        singular.push(rep);
+        Some(false)
+    };
+    // 1. consistent starts by tearing, each followed by a short Newton run
+    let mut starts: Vec<Vec<f64>> = Vec::new();
+    let mut done = false;
     'starts: for attempt in 0..ROBUST_STARTS {
+        if ctx.stop(opts) {
+            break;
+        }
         put(x, &start);
         let torn = tearing_sweep(ctx, b, x, known, attempt, &span);
         if attempt > 0 && torn == 0 {
             break; // nothing to vary: further starts would repeat the first
         }
         let x0 = get(x);
-        // a second pass from the same start when the first ends on a
-        // singular root, now deflated
+        starts.push(x0.clone());
         for _pass in 0..2 {
-            let found = singular.len();
-            for method in 0..3 {
-                put(x, &x0);
-                ctx.natural = false;
-                let rep = match method {
-                    0 => newton(ctx, b, x, opts),
-                    1 => homotopy(ctx, b, x, opts, false),
-                    _ => homotopy(ctx, b, x, opts, true),
-                };
-                if !rep.converged {
-                    last = Some(rep);
-                    continue;
-                }
-                let ratio = pivot_ratio(ctx, b, x);
-                if ratio > SINGULAR_RATIO {
-                    result = Some(rep);
+            put(x, &x0);
+            ctx.natural = false;
+            let rep = newton(ctx, b, x, &quick);
+            match check(ctx, x, rep, &mut last) {
+                Some(true) => {
+                    done = true;
                     break 'starts;
                 }
-                let root = get(x);
-                let scale: Vec<f64> = root.iter().map(|v| v.abs().max(1.0)).collect();
-                ctx.deflate.push((root.clone(), scale));
-                singular.push((rep, root));
-                break;
+                Some(false) => continue, // deflated: once more from the same start
+                None => break,
             }
-            if singular.len() == found {
-                break;
+        }
+    }
+    // 2. continuation from the same starts
+    if !done {
+        'paths: for x0 in &starts {
+            for fixed_point in [false, true] {
+                for _pass in 0..2 {
+                    if ctx.stop(opts) {
+                        break 'paths;
+                    }
+                    put(x, x0);
+                    ctx.natural = false;
+                    let rep = homotopy(ctx, b, x, opts, fixed_point);
+                    match check(ctx, x, rep, &mut last) {
+                        Some(true) => {
+                            done = true;
+                            break 'paths;
+                        }
+                        Some(false) => continue,
+                        None => break,
+                    }
+                }
             }
         }
     }
     ctx.deflate.clear();
-    if let Some(rep) = result {
-        return rep;
+    if done {
+        return last.expect("converged report");
     }
-    if let Some((rep, _)) = singular.into_iter().next() {
-        return BlockReport {
-            converged: false,
-            message: Some("found only a singular solution (e.g. zero flow, where the stream states drop out of the balances); give guess values".into()),
-            ..rep
-        };
+    if let Some(rep) = singular.into_iter().next() {
+        return BlockReport { converged: false, message: Some("found only a singular solution (e.g. zero flow, where the stream states drop out of the balances)".into()), ..rep };
     }
     last.unwrap_or_else(|| BlockReport { size: n, iterations: 0, residual: f64::NAN, converged: false, explicit: false, message: Some("no start point".into()) })
 }
@@ -944,6 +1074,9 @@ fn homotopy(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, fixed
     let mut h = 0.1f64;
     let mut it_total = 0usize;
     for _step in 0..400 {
+        if ctx.stop(opts) {
+            break;
+        }
         // tangent at y: [[Jₛ, F₀], [t_prevᵀ]] t = e_{n+1}
         set_x(x, &y);
         if block_eval(ctx, b, x, &mut r, Some(&mut jac), &mut scl).is_err() {
@@ -1038,7 +1171,7 @@ fn homotopy(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, fixed
     // stalled: Newton on F itself from the furthest point of the path (the
     // residual there is (1 - λ)·F₀, small when λ came close to 1)
     set_x(x, &y);
-    if y[n] > 0.5 {
+    if y[n] > 0.5 && !ctx.stop(opts) {
         let rep = newton(ctx, b, x, opts);
         if rep.converged {
             return BlockReport { iterations: rep.iterations + it_total, ..rep };
@@ -1046,7 +1179,7 @@ fn homotopy(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, fixed
         set_x(x, &y);
     }
     let res = true_residual(ctx, b, x);
-    fail(it_total, res, format!("homotopy stalled at λ = {:.4} (residual {res:.3e}); give guess values", y[n]))
+    fail(it_total, res, format!("homotopy stalled at λ = {:.4} (residual {res:.3e})", y[n]))
 }
 
 fn solve_explicit(ctx: &mut Ctx, b: &PBlock, ex: Explicit, x: &mut [f64]) -> BlockReport {
@@ -1177,6 +1310,9 @@ fn newton(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions) -> Bloc
         }
         if it >= opts.max_iter {
             return fail(it, maxr, format!("no convergence after {it} iterations (residual {maxr:.3e})"));
+        }
+        if ctx.stop(opts) {
+            return fail(it, maxr, format!("stopped after {it} iterations (residual {maxr:.3e})"));
         }
         it += 1;
         // Newton step  J dx = -r  (LM if singular)

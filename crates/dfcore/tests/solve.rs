@@ -329,3 +329,18 @@ fn cold_start_past_a_newton_trap() {
     assert!(s.converged, "{}", s.message);
     assert!((val(&m, &s, "x") + 1.769292354238631).abs() < 1e-9);
 }
+
+/// With the robust start-up turned off the same block fails, and a
+/// cancelled solve stops before solving anything.
+#[test]
+fn robust_start_up_off_and_cancel() {
+    let m = compile("x^3 - 2*x + 2 = 0", &CompileOptions::default());
+    let off = SolveOptions { robust_seconds: 0.0, ..SolveOptions::default() };
+    let (_, s) = solve(&m, &off);
+    assert!(!s.converged);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stop = SolveOptions { cancel: Some(flag), ..SolveOptions::default() };
+    let (_, s) = solve(&m, &stop);
+    assert!(!s.converged);
+    assert!(s.message.contains("stopped by the user"), "{}", s.message);
+}
