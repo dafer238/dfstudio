@@ -881,7 +881,7 @@ pub struct UnitSystem {
 
 impl Default for UnitSystem {
     fn default() -> Self {
-        UnitSystem::engineering()
+        UnitSystem::si()
     }
 }
 

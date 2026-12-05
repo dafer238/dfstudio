@@ -1,7 +1,7 @@
 use dfcore::{compile, solve, CompileOptions, SolveOptions, VarStatus};
 
 fn run(src: &str) -> (dfcore::Model, dfcore::Solution) {
-    let m = compile(src, &CompileOptions::default());
+    let m = compile(src, &eng());
     assert!(!m.has_errors(), "{:?}", m.diagnostics);
     let (_, s) = solve(&m, &SolveOptions::default());
     (m, s)
@@ -53,7 +53,7 @@ Call split(10, 0.3 : a, b)
 
 #[test]
 fn structural_feedback() {
-    let m = compile("a = 1\nb + c = a\nd = 2\nd = 3", &CompileOptions::default());
+    let m = compile("a = 1\nb + c = a\nd = 2\nd = 3", &eng());
     let plan = dfcore::Plan::new(&m, &[]);
     let st = &plan.structure;
     assert_eq!(st.var_status[m.var("a").unwrap() as usize], VarStatus::Determined);
@@ -101,7 +101,7 @@ fn convert_and_converttemp() {
     assert!((val(&m, &s, "f") - 1000.0).abs() < 1e-9);
     assert!((val(&m, &s, "T_K") - 298.15).abs() < 1e-9);
     assert!((val(&m, &s, "T_F") - 212.0).abs() < 1e-9);
-    let bad = compile("x = convert(kJ, kg)", &CompileOptions::default());
+    let bad = compile("x = convert(kJ, kg)", &eng());
     assert!(bad.has_errors());
 }
 
@@ -237,7 +237,7 @@ fn quality_bounds_and_start() {
 #[test]
 fn start_value_precedence() {
     use dfcore::solver::{start_values, StartSource};
-    let m = compile("x^2 = 4\ny^2 = 9\nz^2 = 16\n$Guess x = -1", &CompileOptions::default());
+    let m = compile("x^2 = 4\ny^2 = 9\nz^2 = 16\n$Guess x = -1", &eng());
     let n = m.vars.len();
     let mut warm = vec![f64::NAN; n];
     warm[m.var("x").unwrap() as usize] = 5.0;
@@ -334,7 +334,7 @@ fn cold_start_past_a_newton_trap() {
 /// cancelled solve stops before solving anything.
 #[test]
 fn robust_start_up_off_and_cancel() {
-    let m = compile("x^3 - 2*x + 2 = 0", &CompileOptions::default());
+    let m = compile("x^3 - 2*x + 2 = 0", &eng());
     let off = SolveOptions { robust_seconds: 0.0, ..SolveOptions::default() };
     let (_, s) = solve(&m, &off);
     assert!(!s.converged);
@@ -417,4 +417,22 @@ fn incoherent_products_are_warned() {
     assert!(!warned(&format!("$UnitSystem SI C kPa kJ\n{pre}w = v*dP\n")));
     let (m, s) = run(&format!("{pre}w = from_unit(in_unit(v, m^3/kg)*in_unit(dP, Pa), J/kg)\n"));
     assert!((val(&m, &s, "w") - 1.0).abs() < 1e-12); // 1 kJ/kg
+}
+
+/// These tests are written in the Engineering system (°C, bar, kJ), which
+/// was the default model unit system before 1.7.1.
+fn eng() -> CompileOptions {
+    CompileOptions { unit_system: Some(dfcore::UnitSystem::engineering()), ..Default::default() }
+}
+
+/// Without `$UnitSystem` or an explicit choice, a model is in SI: bare
+/// numbers are K, Pa and J, and literals with a unit are converted to them.
+#[test]
+fn default_model_units_are_si() {
+    let m = compile("T = 25 [C]\nP = 2 [bar]\nx = 300\n", &CompileOptions::default());
+    let (_, s) = solve(&m, &SolveOptions::default());
+    assert!(s.converged, "{}", s.message);
+    assert_eq!(m.unit_system, dfcore::UnitSystem::si());
+    assert!((val(&m, &s, "T") - 298.15).abs() < 1e-9);
+    assert!((val(&m, &s, "P") - 2e5).abs() < 1e-6);
 }

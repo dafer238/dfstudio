@@ -25,8 +25,9 @@ Contents
 ## 1. The rule behind everything: model units
 
 **Every number in every equation is in the model unit of its quantity.**
-The model unit system (section 2) fixes one unit per quantity: °C for
-temperature, bar for pressure, kJ/kg for specific enthalpy, and so on.
+The model unit system (section 2) fixes one unit per quantity: K for
+temperature, Pa for pressure, J/kg for specific enthalpy in SI (the
+default), or °C, bar and kJ/kg in Engineering, and so on.
 Equations are evaluated on those numbers as they stand.
 
 Everything else follows from this rule:
@@ -60,6 +61,22 @@ $UnitSystem SI C bar kJ mass
 | SI | K | Pa | J (J/kg, W, J/kg-K) | kg, m, s |
 | SI kPa | K | kPa | kJ | kg, m, s |
 | Imperial | °F | psia | Btu (Btu/lbm, Btu/s) | lbm, ft, s |
+
+**The default is SI model units with Engineering display units.** A new
+model, and a script without `$UnitSystem` run from the command line, is
+evaluated in SI (K, Pa, J, kg, m, s), while values the script gives no unit
+are shown in °C, bar, kJ/kg and kW (*Units > Engineering units where the
+script gives none*, section 7). SI is coherent
+and absolute: every product of model units is the model unit of the
+result, with a factor of 1, and temperatures are absolute. A formula that
+is dimensionally right on paper is therefore also numerically right: no
+unit factor (section 8) and no `abstemp` (section 4) is ever needed. What
+remains to the user is to give every number its unit (`T_amb = 25 [C]`,
+not `T_amb = 25`, which is 25 K), to write differences in a delta unit
+(`dT_pinch = 5 [dK]`), and to convert empirical fits with fixed units
+(section 9). A project saved with another model unit system, or a script
+with a `$UnitSystem` line, keeps its own. Before version 1.7.1 the default
+was Engineering.
 
 `$UnitSystem` takes a preset and then words that change single units:
 temperature `K C F R`; pressure `Pa kPa bar MPa atm psia`; energy
@@ -250,8 +267,11 @@ Ways to set them, from the most specific:
 2. **Per quantity:** *Units > Units per quantity* (every mass flow in t/h).
 3. **Preset:** *Units > Display units preset* (Engineering, SI, Imperial).
 4. **From the script:** `$Units T[*] = C, W_net = MW`, a trailing
-   `{unit}`, or a `[unit]` after the equation. Otherwise the variable is
-   shown in the model unit.
+   `{unit}`, or a `[unit]` after the equation (`T_1 = 300 [K]` is shown in
+   K).
+5. **Engineering units** (°C, bar, kJ/kg, kW, and dC for a difference):
+   *Units > Engineering units where the script gives none*, on for a new
+   model. Otherwise the variable is shown in the model unit.
 
 Temperature differences are offered only difference units (dK, dC, dF,
 dR), so a 20 K difference is never shown as 293.15 K. See the

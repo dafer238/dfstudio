@@ -245,6 +245,15 @@ impl Settings {
     }
 }
 
+/// Display units of a new model: the Engineering preset (°C, bar, kJ/kg,
+/// kW) over SI model units, so that equations are coherent and absolute
+/// while results read in familiar units.
+/// Variables with a unit of their own (from the script, a preset or a
+/// choice in the Variables panel) keep it.
+pub fn default_unit_prefs() -> UnitPrefs {
+    UnitPrefs { fallback: Some(DisplayPreset::Engineering), ..Default::default() }
+}
+
 fn default_time_limit() -> f64 {
     SolveOptions::default().robust_seconds
 }
@@ -265,9 +274,9 @@ impl Default for Settings {
         Settings {
             text: EXAMPLE.to_string(),
             path: None,
-            unit_system: UnitSystem::engineering(),
+            unit_system: UnitSystem::si(),
             display_units: HashMap::new(),
-            unit_prefs: UnitPrefs::default(),
+            unit_prefs: default_unit_prefs(),
             live_solve: true,
             solve_time_limit: default_time_limit(),
             font_size: 14.0,
@@ -641,6 +650,11 @@ impl DfApp {
         self.reset_warm(None);
         self.s.init.clear();
         self.s.text.clear();
+        // a new model starts from the default units: SI model units,
+        // Engineering display units
+        self.s.unit_system = UnitSystem::si();
+        self.s.unit_prefs = default_unit_prefs();
+        self.s.display_units.clear();
         self.cycle.clear_history();
         self.s.path = None;
         self.files.clear();
@@ -1528,7 +1542,7 @@ impl DfApp {
 
     fn reset_display_units(&mut self) {
         self.s.display_units.clear();
-        self.s.unit_prefs = UnitPrefs::default();
+        self.s.unit_prefs = default_unit_prefs();
     }
 
     /// *Units > Units per quantity*: one submenu per quantity.
@@ -2600,6 +2614,17 @@ impl eframe::App for DfApp {
                         }
                     }
                     ui.menu_button("Units per quantity", |ui| self.quantity_units_menu(ui));
+                    let mut eng = self.s.unit_prefs.fallback == Some(DisplayPreset::Engineering);
+                    if ui
+                        .checkbox(&mut eng, "Engineering units where the script gives none")
+                        .on_hover_text(
+                            "Variables without a unit from the script, a preset or a choice of their own are shown in °C, bar, kJ/kg and kW \
+                             instead of the model units (on by default for a new model)",
+                        )
+                        .changed()
+                    {
+                        self.s.unit_prefs.fallback = eng.then_some(DisplayPreset::Engineering);
+                    }
                     if crate::icons::menu_item(ui, "reset", "Reset display units", "").clicked() {
                         self.reset_display_units();
                     }

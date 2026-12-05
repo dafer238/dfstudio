@@ -4,7 +4,7 @@ use dfcore::props::{backend, coolprop_fluid, fluid_aliases, FLUID_ALIASES};
 use dfcore::{compile, solve, CompileOptions, SolveOptions};
 
 fn values(src: &str, names: &[&str]) -> Vec<f64> {
-    let m = compile(src, &CompileOptions::default());
+    let m = compile(src, &eng());
     assert!(!m.has_errors(), "{:?}", m.diagnostics);
     let (_, s) = solve(&m, &SolveOptions::default());
     assert!(s.converged, "{}\n{src}", s.message);
@@ -67,7 +67,7 @@ fn aliases_give_the_same_properties() {
 }
 
 fn errors(src: &str) -> Vec<String> {
-    let m = compile(src, &CompileOptions::default());
+    let m = compile(src, &eng());
     m.diagnostics.iter().filter(|d| d.severity == dfcore::Severity::Error).map(|d| d.msg.clone()).collect()
 }
 
@@ -160,4 +160,10 @@ fn model_suffix_errors() {
     has("h = enthalpy('Nitrogen[0.9]&SulfurDioxide[0.1]', T=500, P=100)", "::Ideal");
     assert!(errors("h = enthalpy('CO2[0.5]&Argon[0.5]::Ideal', T=200)").is_empty());
     assert!(errors("T = t_sat(CO2::Real, P=10)").is_empty());
+}
+
+/// These tests are written in the Engineering system (°C, bar, kJ), which
+/// was the default model unit system before 1.7.1.
+fn eng() -> CompileOptions {
+    CompileOptions { unit_system: Some(dfcore::UnitSystem::engineering()), ..Default::default() }
 }

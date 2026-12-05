@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn apply_keeps_units_and_layout() {
         let src = "P[1] = 0.1 [bar];  x[1] = 0\nP[2] = 150 [bar]\nT[3] = 550 [C]\neta = 0.85\ny = 2*eta + P[2] + T[3]\n";
-        let m = dfcore::compile(src, &dfcore::CompileOptions::default());
+        let m = dfcore::compile(src, &dfcore::CompileOptions { unit_system: Some(dfcore::UnitSystem::engineering()), ..Default::default() });
         let mut t = src.to_string();
         let p2 = m.var("P[2]").unwrap();
         let t3 = m.var("T[3]").unwrap();
