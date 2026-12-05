@@ -4,7 +4,7 @@
 use dfcore::{compile, solve, CompileOptions, SolveOptions};
 
 fn solution(src: &str) -> std::collections::HashMap<String, f64> {
-    let m = compile(src, &CompileOptions::default());
+    let m = compile(src, &eng());
     assert!(!m.has_errors(), "{:?}\n{src}", m.diagnostics);
     let (_, s) = solve(&m, &SolveOptions::default());
     assert!(s.converged, "{}\n{src}", s.message);
@@ -12,7 +12,7 @@ fn solution(src: &str) -> std::collections::HashMap<String, f64> {
 }
 
 fn same_solution(src: &str) {
-    let ex = dfcore::ees_export::export(src, &Default::default());
+    let ex = dfcore::ees_export::export(src, &dfcore::UnitSystem::engineering());
     let a = solution(src);
     // in the exported script a formula name is the ideal gas whatever the
     // number of inputs (EES convention); say so for DeltaF Studio
@@ -49,4 +49,10 @@ fn models_and_units_survive_the_export() {
          s_ig = entropy(CO2::Ideal, T=T[1], P=P[1]); s_ig0 = entropy(CO2, T=500 [K])\nrho = density(Steam, T=200, P=10)\nv = volume(Water, T=200, d=rho)\n\
          dT = 5 [dK]; y = ifelse(T[1] >= 32, 1, 2) + pow(2, 3) + 2**2\nh_a = enthalpy(Air, T=T[1], P=1)\n",
     );
+}
+
+/// These tests are written in the Engineering system (°C, bar, kJ), which
+/// was the default model unit system before 1.7.1.
+fn eng() -> CompileOptions {
+    CompileOptions { unit_system: Some(dfcore::UnitSystem::engineering()), ..Default::default() }
 }

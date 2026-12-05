@@ -79,8 +79,9 @@ over ([MIGRATING_FROM_EES.md](MIGRATING_FROM_EES.md)). Reference:
 
 ### D5 — Model unit system and per-variable display units
 
-Equations are evaluated in one *model unit system* (default engineering:
-°C, bar, kJ/kg, kW). Literals carrying a unit (`10 [bar]`) are converted
+Equations are evaluated in one *model unit system* (default SI, which is
+coherent and absolute, shown in Engineering display units: °C, bar, kJ/kg,
+kW). Literals carrying a unit (`10 [bar]`) are converted
 into it, property functions convert at the call boundary, and every variable
 may be shown in its own *display unit*. Conversions are affine and only
 happen at boundaries, so they cost nothing inside the Newton iterations.

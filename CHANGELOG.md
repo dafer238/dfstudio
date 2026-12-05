@@ -6,6 +6,20 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-05
+
+### Changed
+- **New models use SI model units, shown in Engineering units.** A new
+  model, and a script without `$UnitSystem` run with `dfs`, is evaluated in
+  SI (K, Pa, J, kg, m, s), which is coherent and absolute: no unit factors
+  and no `abstemp` are needed. Values the script gives no unit are shown in
+  °C, bar, kJ/kg and kW (*Units > Engineering units where the script gives
+  none*, a new last step in the order of display units). Units from the
+  script, presets and per-variable choices still take precedence. Projects
+  keep the model unit system they were saved with, and scripts with a
+  `$UnitSystem` line keep theirs; a script without one that relied on the
+  former Engineering default needs `$UnitSystem Eng`.
+
 ## [1.7.0] - 2026-12-05
 
 ### Added
@@ -642,7 +656,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/dafer238/dfstudio/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/dafer238/dfstudio/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/dafer238/dfstudio/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/dafer238/dfstudio/compare/v1.5.1...v1.6.0

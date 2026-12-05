@@ -154,6 +154,22 @@ mod tests {
         assert!(s.unit_prefs.is_empty());
     }
 
+    /// A new model is in SI model units with Engineering display units; a
+    /// project saved with another model unit system keeps it.
+    #[test]
+    fn default_units_and_saved_units() {
+        let s = Settings::default();
+        assert_eq!(s.unit_system, UnitSystem::si());
+        assert_eq!(s.unit_prefs.fallback, Some(crate::units_ui::DisplayPreset::Engineering));
+        let mut old = Settings { unit_system: UnitSystem::engineering(), unit_prefs: Default::default(), ..Settings::default() };
+        old.text = "x = 1".into();
+        let f = to_df(&old, None, &[], &Meta::default());
+        let mut s = Settings::default();
+        apply_df(f, &mut s);
+        assert_eq!(s.unit_system, UnitSystem::engineering());
+        assert!(s.unit_prefs.is_empty());
+    }
+
     /// Files written before multiple parametric tables (a single `table`)
     /// open with that table as the only one, results included.
     #[test]
