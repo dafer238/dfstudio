@@ -232,3 +232,79 @@ fn has_conflict(t: Tape, eq: &crate::compile::Equation, dims: &[Option<Dim>]) ->
     }
     bad
 }
+
+/// A sum term, or a side of an equation, whose value is not in the model
+/// unit of its quantity: (equation, factor). Every value is held in the
+/// model unit of its quantity, but the model units of a unit system need not
+/// be coherent: in Engineering (bar, kJ, m) `v*dP` with v in m³/kg and dP in
+/// bar is a specific energy whose number is in bar·m³/kg, 100 kJ/kg, while
+/// the model unit of a specific energy is kJ/kg. `factor` is the size of the
+/// unit the number is in, divided by the model unit: the number must be
+/// multiplied by it to be in model units (100 here).
+///
+/// Terms that contain a plain number other than a simple one (½, 2, π, ...)
+/// are skipped: the number may be the conversion factor already.
+pub fn incoherent(m: &Model) -> Vec<(u32, f64)> {
+    let us = &m.unit_system;
+    let fac = |d: Dim| us.unit_for(d).factor;
+    let simple = |v: f64| (v * 2.0).fract() == 0.0 && v.abs() <= 10.0 || [std::f64::consts::PI, std::f64::consts::E].contains(&v.abs());
+    let mut out = Vec::new();
+    for (ei, eq) in m.eqs.iter().enumerate() {
+        let t = &eq.tape;
+        // (dimension, unit factor of the number) of each node; None: unknown
+        // or containing a plain number that may be a conversion factor
+        let mut nd: Vec<Option<(Dim, f64)>> = vec![None; t.ops.len()];
+        let mut bad: Option<f64> = None;
+        let check = |x: Option<(Dim, f64)>, bad: &mut Option<f64>| {
+            if let Some((d, f)) = x {
+                let r = f / fac(d);
+                if r.is_finite() && (r - 1.0).abs() > 1e-9 && bad.is_none() {
+                    *bad = Some(r);
+                }
+            }
+        };
+        for i in 0..t.ops.len() {
+            nd[i] = match &t.ops[i] {
+                Op::Const(v) => match eq.const_dims.iter().find(|(k, _)| *k as usize == i) {
+                    Some((_, d)) => Some((*d, fac(*d))),
+                    None if simple(*v) => Some((Dim::NONE, 1.0)),
+                    None => None,
+                },
+                Op::Var(v) => m.var_dims[*v as usize].map(|d| (d, fac(d))),
+                Op::F1(F1::Neg | F1::Abs | F1::Floor | F1::Ceil | F1::Round | F1::Trunc, a) => nd[*a as usize],
+                Op::F1(F1::Sqrt, a) => nd[*a as usize].and_then(|(d, f)| d.half().map(|h| (h, f.sqrt()))),
+                Op::F1(..) => None,
+                Op::F2(F2::Add | F2::Sub | F2::Min | F2::Max, a, b) => {
+                    let (x, y) = (nd[*a as usize], nd[*b as usize]);
+                    check(x, &mut bad);
+                    check(y, &mut bad);
+                    match (x, y) {
+                        (Some((d, _)), _) | (_, Some((d, _))) => Some((d, fac(d))),
+                        _ => None,
+                    }
+                }
+                Op::F2(F2::Mul, a, b) => match (nd[*a as usize], nd[*b as usize]) {
+                    (Some((p, f)), Some((q, g))) => Some((p.mul(q), f * g)),
+                    _ => None,
+                },
+                Op::F2(F2::Div, a, b) => match (nd[*a as usize], nd[*b as usize]) {
+                    (Some((p, f)), Some((q, g))) => Some((p.div(q), f / g)),
+                    _ => None,
+                },
+                Op::F2(F2::Pow, a, b) => match (nd[*a as usize], &t.ops[*b as usize]) {
+                    (Some((p, f)), Op::Const(e)) if e.fract() == 0.0 => Some((p.powi(*e as i32), f.powi(*e as i32))),
+                    _ => None,
+                },
+                Op::F2(..) => None,
+                Op::Select(_, a, b) => nd[*a as usize].or(nd[*b as usize]),
+                Op::Ext(f, _, _) => f.dims().map(|(d, _)| (d, fac(d))),
+            };
+        }
+        check(nd[eq.lhs as usize], &mut bad);
+        check(nd[eq.rhs as usize], &mut bad);
+        if let Some(r) = bad {
+            out.push((ei as u32, r));
+        }
+    }
+    out
+}

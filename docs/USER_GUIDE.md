@@ -331,7 +331,10 @@ the search text; a selection over several lines becomes the search range.
 
 ## 5. Units
 
-DeltaF Studio separates three things:
+The [units guide](UNITS.md) (also *Help > Units guide*) explains in depth
+how model units, unit literals, inferred dimensions, display units,
+conversions and custom units work, with the traps to avoid and worked
+examples. In short, DeltaF Studio separates three things:
 
 1. **Model unit system**: the units in which every equation is evaluated
    (*Units* menu, or `$UnitSystem` in the script, which takes precedence).

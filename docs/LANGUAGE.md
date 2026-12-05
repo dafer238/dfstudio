@@ -91,6 +91,12 @@ where an equation needs an absolute temperature: radiation
 `eta = 1 - abstemp(T_c)/abstemp(T_h)`. Property functions take temperatures
 in the model unit and need no conversion.
 
+Values in a named unit, for correlations fitted in fixed units:
+`in_unit(x, unit)` is x expressed in that unit (a plain number), and
+`from_unit(y, unit)` reads a plain number in that unit and converts it to
+model units: `P_sat = from_unit(10^(8.07131 - 1730.63/(233.426 +
+in_unit(T, C))), mmHg)`. See [UNITS.md](UNITS.md).
+
 ## Thermophysical properties (CoolProp)
 
 Named-input functions, in model units:

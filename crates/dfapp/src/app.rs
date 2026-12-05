@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const EXAMPLE: &str = include_str!("../../../examples/rankine.dfs");
 const LANGUAGE_DOC: &str = include_str!("../../../docs/LANGUAGE.md");
+const UNITS_DOC: &str = include_str!("../../../docs/UNITS.md");
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
@@ -307,6 +308,8 @@ pub struct DfApp {
     sol_filter: String,
     show_diag: bool,
     show_help: bool,
+    /// Help > Units guide window open.
+    show_units_help: bool,
     show_support: bool,
     library: crate::library::Library,
     status: String,
@@ -398,6 +401,7 @@ impl DfApp {
             sol_filter: String::new(),
             show_diag: true,
             show_help: false,
+            show_units_help: false,
             show_support: false,
             library: Default::default(),
             status,
@@ -2659,6 +2663,9 @@ impl eframe::App for DfApp {
                     if crate::icons::menu_item(ui, "book", "Language reference", "").clicked() {
                         self.show_help = true;
                     }
+                    if crate::icons::menu_item(ui, "units", "Units guide", "").clicked() {
+                        self.show_units_help = true;
+                    }
                     if crate::icons::menu_item(ui, "function", "Library (functions, fluids, units)", "").clicked() {
                         self.library.open_at(crate::library::Section::Properties);
                     }
@@ -2909,6 +2916,13 @@ impl eframe::App for DfApp {
             crate::support::window(&ctx, &mut self.show_support);
         }
         self.solve_help_window(&ctx);
+        if self.show_units_help {
+            egui::Window::new("Units guide").open(&mut self.show_units_help).default_size([700.0, 600.0]).show(&ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    crate::markdown::show(ui, UNITS_DOC);
+                });
+            });
+        }
         if self.show_help {
             egui::Window::new("Language reference").open(&mut self.show_help).default_size([640.0, 560.0]).show(&ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
