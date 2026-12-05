@@ -6,6 +6,7 @@ use dfcore::solver::{solve_with_plan, start_values, Plan, StartSource};
 use dfcore::units::parse_unit;
 use dfcore::{compile, CompileOptions, EqStatus, Model, Solution, SolveOptions, VarStatus};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
@@ -115,6 +116,10 @@ pub struct Worker {
     tx: Sender<Request>,
     rx: Receiver<Analysis>,
     pub busy: bool,
+    /// A solve is running (or queued): the Stop button is offered.
+    pub solving: bool,
+    /// Cancel flag of the last solve submitted.
+    cancel: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -129,9 +134,13 @@ impl Worker {
                     // coalesce: keep only the newest request, but never drop an explicit solve
                     while let Ok(r) = rx_req.try_recv() {
                         let solve = req.solve && !r.solve;
+                        let cancel = req.solve_opts.cancel.clone();
                         req = r;
                         if solve {
                             req.solve = true;
+                            if req.solve_opts.cancel.is_none() {
+                                req.solve_opts.cancel = cancel;
+                            }
                         }
                     }
                     let res = run(req);
@@ -142,12 +151,24 @@ impl Worker {
                 }
             })
             .expect("spawn analysis thread");
-        Worker { tx, rx, busy: false }
+        Worker { tx, rx, busy: false, solving: false, cancel: Arc::new(AtomicBool::new(false)) }
     }
 
-    pub fn submit(&mut self, r: Request) {
+    pub fn submit(&mut self, mut r: Request) {
         self.busy = true;
+        if r.solve {
+            // a fresh flag per solve: stopping one never stops the next
+            self.cancel = Arc::new(AtomicBool::new(false));
+            r.solve_opts.cancel = Some(self.cancel.clone());
+            self.solving = true;
+        }
         let _ = self.tx.send(r);
+    }
+
+    /// Stop the running solve: the blocks not yet solved are reported as
+    /// not converged, and the values reached so far are kept.
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 
     pub fn poll(&mut self) -> Option<Analysis> {
@@ -157,6 +178,7 @@ impl Worker {
         }
         if last.is_some() {
             self.busy = false;
+            self.solving = false;
         }
         last
     }

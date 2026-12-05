@@ -158,3 +158,11 @@ fn prefixed_builtin_units() {
     assert!(close(parse_unit("m3").unwrap().factor, 1.0));
     assert_eq!(parse_unit("C").unwrap().offset, 273.15);
 }
+
+/// in_unit / from_unit with custom units and their SI prefixes.
+#[test]
+fn in_unit_with_custom_units() {
+    let (m, s) = run("C_inv = 12 [MEUR]\nx = in_unit(C_inv, kEUR)\nc = from_unit(300, kEUR/yr)\nd = in_unit(c, EUR/yr)\n");
+    assert!(close(s.x[m.var("x").unwrap() as usize], 12_000.0));
+    assert!(close(s.x[m.var("d").unwrap() as usize], 300_000.0));
+}

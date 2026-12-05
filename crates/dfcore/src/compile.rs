@@ -200,6 +200,9 @@ struct Builder<'s> {
     user_consts: HashMap<String, (f64, Option<Dim>)>,
     /// `a = b - c/d [bar]`: (equation index, unit, span)
     eq_units: Vec<(usize, String, Span)>,
+    /// `in_unit(P, MPa)` on a bare variable: (variable, unit, call), checked
+    /// against the variable's inferred dimension after unit inference
+    unit_args: Vec<(VarId, crate::units::Unit, String, Span)>,
 }
 
 fn err(msg: impl Into<String>, span: Span) -> Diagnostic {
@@ -325,6 +328,10 @@ fn custom_units(src: &str, prog: &Program) -> (UnitCtx, Vec<(String, Span)>) {
             add(u, t.span, &mut ctx);
         }
     }
+    // the unit argument of in_unit(x, unit) and from_unit(y, unit)
+    for (start, text) in unit_call_args(src) {
+        add(&text, Span { start, end: start + text.len(), line: src[..start].matches('\n').count() as u32 + 1 }, &mut ctx);
+    }
     for s in &prog.stmts {
         if let Stmt::Directive { name, args, span } = s {
             if name == "units" {
@@ -337,6 +344,53 @@ fn custom_units(src: &str, prog: &Program) -> (UnitCtx, Vec<(String, Span)>) {
         }
     }
     (ctx, found)
+}
+
+/// Unit text of the last argument of every `in_unit(...)` / `from_unit(...)`
+/// call of a script, with its byte offset.
+fn unit_call_args(src: &str) -> Vec<(usize, String)> {
+    let lower = src.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for f in ["in_unit", "from_unit"] {
+        let mut from = 0;
+        while let Some(k) = lower[from..].find(f) {
+            let at = from + k;
+            from = at + f.len();
+            if at > 0 && matches!(lower.as_bytes()[at - 1], b'a'..=b'z' | b'0'..=b'9' | b'_') {
+                continue; // part of a longer name
+            }
+            let rest = &src[from..];
+            let Some(open) = rest.find(|c: char| !c.is_whitespace()) else { continue };
+            if !rest[open..].starts_with('(') {
+                continue;
+            }
+            let (mut depth, mut comma, mut end) = (0i32, None, None);
+            for (i, c) in rest[open..].char_indices() {
+                match c {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(open + i);
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => comma = Some(open + i),
+                    '\n' => break,
+                    _ => {}
+                }
+            }
+            if let (Some(c), Some(e)) = (comma, end) {
+                let raw = &rest[c + 1..e];
+                let t = raw.trim().trim_matches(['\'', '"']);
+                if !t.is_empty() {
+                    let off = from + c + 1 + raw.find(t).unwrap_or(0);
+                    out.push((off, t.to_string()));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn compile_program_in(src: &str, prog: &Program, diags: Vec<Diagnostic>, opts: &CompileOptions) -> Model {
@@ -353,6 +407,7 @@ fn compile_program_in(src: &str, prog: &Program, diags: Vec<Diagnostic>, opts: &
         module_uses: HashMap::new(),
         module_depth: 0,
         eq_units: Vec::new(),
+        unit_args: Vec::new(),
     };
     b.m.diagnostics = diags;
     b.m.unit_system = opts.unit_system.clone().unwrap_or_default();
@@ -462,6 +517,58 @@ fn compile_program_in(src: &str, prog: &Program, diags: Vec<Diagnostic>, opts: &
     let (dims, conflicts) = crate::dims::infer(&b.m);
     b.m.var_dims = dims;
     b.m.unit_conflicts = conflicts;
+    // products of model units that are not the model unit of their result
+    // (bar·m³/kg is 100 kJ/kg): the number is silently off by a factor
+    for (e, r) in crate::dims::incoherent(&b.m) {
+        let eq = &b.m.eqs[e as usize];
+        let (how, k) = if r > 1.0 { ("small", r) } else { ("large", 1.0 / r) };
+        b.m.diagnostics.push(Diagnostic {
+            msg: format!(
+                "unit factor: a term of this equation is built from model units whose product is not the model unit of its quantity \
+                 (e.g. m^3/kg × bar is 100 kJ/kg, m²/s² is 0.001 kJ/kg), so its number is {k:.6} times too {how}. \
+                 Multiply it by {r:.6} (convert(from, to) gives such factors) or compute it with in_unit/from_unit"
+            ),
+            span: eq.span,
+            severity: Severity::Warning,
+        });
+    }
+    // T^3, T^4 of a temperature in a °C or °F model: radiation needs the
+    // absolute temperature, abstemp(T)
+    if b.m.unit_system.unit_for(Dim::TEMP).offset != 0.0 {
+        let tu = b.m.unit_system.unit_for(Dim::TEMP).symbol;
+        let mut warned = std::collections::HashSet::new();
+        for eq in &b.m.eqs {
+            for op in &eq.tape.ops {
+                let Op::F2(F2::Pow, a, e) = op else { continue };
+                let (Op::Var(v), Op::Const(k)) = (&eq.tape.ops[*a as usize], &eq.tape.ops[*e as usize]) else { continue };
+                let delta = b.m.display_units.get(v).or(b.m.vars[*v as usize].unit_hint.as_ref()).is_some_and(|u| crate::units::is_delta_symbol(u));
+                if *k >= 3.0 && !delta && b.m.var_dims.get(*v as usize).copied().flatten() == Some(Dim::TEMP) && warned.insert((*v, eq.span.start)) {
+                    let name = &b.m.vars[*v as usize].display;
+                    b.m.diagnostics.push(Diagnostic {
+                        msg: format!("{name}^{k}: {name} is in {tu} (model units), not an absolute temperature; for radiation and other laws in absolute temperature write abstemp({name})^{k}"),
+                        span: eq.span,
+                        severity: Severity::Warning,
+                    });
+                }
+            }
+        }
+    }
+    // a variable passed to in_unit/from_unit with a unit of another quantity
+    for (v, u, f, span) in std::mem::take(&mut b.unit_args) {
+        if let Some(d) = b.m.var_dims.get(v as usize).copied().flatten() {
+            if d != u.dim {
+                let mu = b.m.unit_system.unit_for(d);
+                b.m.diagnostics.push(Diagnostic {
+                    msg: format!(
+                        "{f}({}, {}): {} is in {} (model units), which cannot be converted to {}; the result is not meaningful",
+                        b.m.vars[v as usize].display, u.symbol, b.m.vars[v as usize].display, mu.symbol, u.symbol
+                    ),
+                    span,
+                    severity: Severity::Warning,
+                });
+            }
+        }
+    }
     // 7. physical ranges from property arguments, and safe bounds from them
     b.m.var_kinds = var_kinds(&b.m);
     for (v, k) in b.m.var_kinds.iter().enumerate() {
@@ -1062,9 +1169,14 @@ pub fn builtin_const(name: &str, us: &UnitSystem) -> Option<f64> {
     Some(match name {
         "pi" | "pi#" => std::f64::consts::PI,
         "e#" => std::f64::consts::E,
-        "g#" => 9.80665,
+        "g#" => conv(9.80665, Dim::LENGTH.div(Dim::TIME.powi(2))),
         "r#" => conv(8.314462618, Dim::SPEC_ENTROPY.mul(Dim::MOLAR_MASS)),
-        "sigma#" => 5.670374419e-8,
+        // W/(m²·K⁴), in the model units of power per area and per (absolute
+        // degree)⁴: use it with absolute temperatures, abstemp(T)
+        "sigma#" => {
+            let f = |d: Dim| us.unit_for(d).factor;
+            5.670374419e-8 * f(Dim::LENGTH.powi(2)) * f(Dim::TEMP).powi(4) / f(Dim::POWER)
+        }
         "k#" => 1.380649e-23,
         "n_a#" | "na#" => 6.02214076e23,
         "h#" => 6.62607015e-34,
@@ -1080,6 +1192,7 @@ pub fn builtin_const(name: &str, us: &UnitSystem) -> Option<f64> {
 pub fn builtin_const_dim(name: &str) -> Option<Dim> {
     match name {
         "r#" => Some(Dim::MOLAR_ENTROPY),
+        "g#" => Some(Dim::LENGTH.div(Dim::TIME.powi(2))),
         _ => None,
     }
 }
@@ -1088,7 +1201,7 @@ pub const BUILTIN_CONSTS: &[(&str, &str)] = &[
     ("pi", "π = 3.14159…"),
     ("g#", "Standard gravity 9.80665 m/s²"),
     ("R#", "Universal gas constant 8.314462618 J/mol-K, in model units (8.314 kJ/kmol-K in Engineering)"),
-    ("sigma#", "Stefan–Boltzmann constant 5.670374419e-8 W/m²-K⁴"),
+    ("sigma#", "Stefan–Boltzmann constant 5.670374419e-8 W/m²-K⁴, in model units (5.67e-11 kW/m²-K⁴ in Engineering); use it with abstemp(T)"),
     ("k#", "Boltzmann constant 1.380649e-23 J/K"),
     ("N_A#", "Avogadro constant 6.02214076e23 1/mol"),
     ("h#", "Planck constant 6.62607015e-34 J-s"),
@@ -1160,7 +1273,7 @@ impl Rename<'_, '_> {
                     .enumerate()
                     .map(|(i, a)| {
                         let bare = a.name.is_none() && matches!(&a.value, Expr::Var { idx, name, .. } if idx.is_empty() && !self.map.contains_key(name));
-                        if i < fixed && bare {
+                        if (i < fixed || (i == 1 && matches!(name.as_str(), "in_unit" | "from_unit"))) && bare {
                             return a.clone();
                         }
                         // the index of sum / product
@@ -1284,6 +1397,12 @@ pub const MATH_FUNCTIONS: &[(&str, &str)] = &[
     ("pow", "pow(a, b)"),
     ("convert", "convert(from, to): factor between two units, e.g. convert(bar, kPa) = 100"),
     ("converttemp", "converttemp(from, to, T): temperature in another scale, e.g. converttemp(C, K, 25)"),
+    (
+        "in_unit",
+        "in_unit(x, unit): x expressed in a named unit, as a plain number, whatever the model units (for correlations fitted in fixed units), e.g. in_unit(P, MPa), in_unit(T, K)",
+    ),
+    ("from_unit", "from_unit(y, unit): a plain number read in a named unit, converted to model units, e.g. h = from_unit(2.5*in_unit(T, K), kJ/kg)"),
+    ("abstemp", "abstemp(T): absolute temperature of T in the model's degree size (K for a °C or K model, R for °F or R), for radiation (T⁴), ideal gases and temperature ratios"),
     ("ifelse", "ifelse(condition, a, b)"),
     ("if", "if(a, b, x, y, z): x if a<b, y if a=b, z if a>b"),
     ("sum", "sum(expr, i=1, N)"),
@@ -1530,6 +1649,57 @@ impl Lower<'_, '_> {
     }
 
     fn call(&mut self, name: &str, display: &str, args: &[Arg], span: Span, t: &mut Tape) -> Result<u32, Diagnostic> {
+        // ---- a value in a named unit and back: in_unit(x, MPa), from_unit(y, kJ/kg)
+        if name == "in_unit" || name == "from_unit" {
+            if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                return Err(err(format!("{display}(x, unit) takes a value and a unit, e.g. {display}(P, MPa)"), span));
+            }
+            let sp = args[1].value.span();
+            let txt = self.b.src.get(sp.start..sp.end).unwrap_or("").trim().trim_matches(['\'', '"']).to_string();
+            let u = parse_unit(&txt).map_err(|e| err(format!("{display}: {e}"), sp))?;
+            let mu = self.b.m.unit_system.unit_for(u.dim);
+            // a temperature difference (dK, dC, ...) converts by the degree
+            // size alone, an absolute temperature with the scale offsets
+            let mu = if u.is_delta() { Unit { offset: 0.0, ..mu } } else { mu };
+            let (from, to) = if name == "in_unit" { (&mu, &u) } else { (&u, &mu) };
+            // affine: y = a·x + c
+            let c = from.convert(0.0, to);
+            let a = from.convert(1.0, to) - c;
+            let x = self.expr(&args[0].value, t)?;
+            if let Op::Var(v) = t.ops[x as usize] {
+                self.b.unit_args.push((v, u.clone(), display.to_string(), span));
+            }
+            if name == "in_unit" {
+                // a plain number in the named unit: no dimension, so that no
+                // display unit or unit check converts it again
+                let x = t.push(Op::F1(F1::Opaque, x));
+                let k = t.constant(a);
+                let y = t.push(Op::F2(F2::Mul, x, k));
+                let c = t.constant(c);
+                return Ok(t.push(Op::F2(F2::Add, y, c)));
+            }
+            // back in model units, with the dimension of the named unit
+            let x = t.push(Op::F1(F1::Opaque, x));
+            let k = t.constant(a);
+            let y = t.push(Op::F2(F2::Mul, x, k));
+            let c = t.constant(c);
+            self.const_dims.push((c, u.dim));
+            return Ok(t.push(Op::F2(F2::Add, y, c)));
+        }
+        // ---- absolute temperature in the model's degree size
+        if name == "abstemp" {
+            if args.len() != 1 || args[0].name.is_some() {
+                return Err(err(format!("{display}(T) takes one temperature, e.g. abstemp(T[1])"), span));
+            }
+            let u = self.b.m.unit_system.unit_for(Dim::TEMP);
+            // (T·f + o) / f: K from °C, R from °F; unchanged in K and R
+            let x = self.expr(&args[0].value, t)?;
+            let c = t.constant(u.offset / u.factor);
+            let z = t.push(Op::F2(F2::Add, x, c));
+            // an absolute temperature, not a model temperature: no dimension,
+            // or a display unit would add the offset again
+            return Ok(t.push(Op::F1(F1::Opaque, z)));
+        }
         // ---- EES unit conversions: convert(from, to), converttemp(from, to, T)
         if name == "convert" || name == "converttemp" {
             let n = if name == "convert" { 2 } else { 3 };

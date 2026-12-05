@@ -18,6 +18,8 @@ struct ProjectState {
     /// Display preset and per-quantity units (absent in files before 0.2.2).
     unit_prefs: crate::units_ui::UnitPrefs,
     live_solve: Option<bool>,
+    /// Solve > Time limit (absent in files before 1.7).
+    solve_time_limit: Option<f64>,
     /// First parametric table, as written before multiple tables (kept so
     /// older versions still open the file).
     table: ParamTable,
@@ -50,6 +52,7 @@ pub fn to_df(s: &Settings, analysis: Option<&Analysis>, files: &[Artifact], meta
         display_units: s.display_units.clone(),
         unit_prefs: s.unit_prefs.clone(),
         live_solve: Some(s.live_solve),
+        solve_time_limit: Some(s.solve_time_limit),
         table: s.tables.first().cloned().unwrap_or_default(),
         tables: s.tables.clone(),
         table_sel: s.table_sel,
@@ -103,6 +106,9 @@ pub fn apply_df(f: DfFile, s: &mut Settings) -> Vec<Artifact> {
     s.unit_prefs = st.unit_prefs;
     if let Some(l) = st.live_solve {
         s.live_solve = l;
+    }
+    if let Some(t) = st.solve_time_limit {
+        s.solve_time_limit = t;
     }
     s.tables = if st.tables.is_empty() { vec![st.table] } else { st.tables };
     s.table_sel = st.table_sel.min(s.tables.len() - 1);

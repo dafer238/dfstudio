@@ -319,3 +319,102 @@ fn more_thermophysical_functions() {
     assert!((v("big") - 1.0 / 300.0).abs() < 1e-12 && (v("kapig") - 0.01).abs() < 1e-12);
     assert!(v("nu_oil") > 0.0 && v("b_oil") > 1e-4 && v("b_oil") < 2e-3);
 }
+
+/// Newton's method from the automatic start (x = 1) ends at the local
+/// minimum of |f| near x = 0.82 (f' = 0) without converging; the robust
+/// fallback (pseudo-arclength continuation) reaches the real root.
+#[test]
+fn cold_start_past_a_newton_trap() {
+    let (m, s) = run("x^3 - 2*x + 2 = 0");
+    assert!(s.converged, "{}", s.message);
+    assert!((val(&m, &s, "x") + 1.769292354238631).abs() < 1e-9);
+}
+
+/// With the robust start-up turned off the same block fails, and a
+/// cancelled solve stops before solving anything.
+#[test]
+fn robust_start_up_off_and_cancel() {
+    let m = compile("x^3 - 2*x + 2 = 0", &CompileOptions::default());
+    let off = SolveOptions { robust_seconds: 0.0, ..SolveOptions::default() };
+    let (_, s) = solve(&m, &off);
+    assert!(!s.converged);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stop = SolveOptions { cancel: Some(flag), ..SolveOptions::default() };
+    let (_, s) = solve(&m, &stop);
+    assert!(!s.converged);
+    assert!(s.message.contains("stopped by the user"), "{}", s.message);
+}
+
+/// abstemp gives the absolute temperature in the model's degree size and
+/// sigma# is in model units: a radiation loss written once is right in any
+/// unit system (5583.08 kW for 0.87·σ·251 m²·(823⁴ − 298⁴) K⁴).
+#[test]
+fn radiation_with_abstemp_in_any_unit_system() {
+    let body = "A = 251 [m^2]\nT_s = 823 [K]\nT_amb = 298 [K]\nQ = 0.87*sigma#*A*(abstemp(T_s)^4 - abstemp(T_amb)^4)\n";
+    let q_w = 5_583_079.294_613;
+    for (us, to_w) in [("Engineering", 1e3), ("SI", 1.0), ("SI C Pa J", 1.0), ("Imperial", 1055.05585262)] {
+        let (m, s) = run(&format!("$UnitSystem {us}\n{body}"));
+        assert!(s.converged, "{us}: {}", s.message);
+        let q = val(&m, &s, "Q") * to_w;
+        assert!((q - q_w).abs() < 1e-6 * q_w, "{us}: {q}");
+    }
+}
+
+/// in_unit gives a variable in a named unit whatever the model units, and
+/// from_unit brings a number in a named unit back: a correlation fitted
+/// with T in K and P in MPa, giving kJ/kg, is right in every unit system.
+#[test]
+fn in_unit_and_from_unit_in_any_unit_system() {
+    let body = "P = 50 [bar]\nT = 400 [C]\ndT = 10 [dK]\np_MPa = in_unit(P, MPa)\nT_K = in_unit(T, K)\nT_F = in_unit(T, F)\ndT_R = in_unit(dT, dR)\n\
+                h = from_unit(2000 + 1.5*in_unit(T, K) - 3*in_unit(P, MPa), kJ/kg)\nh_kJ = in_unit(h, kJ/kg)\n\
+                Module m1(Pin : y)\n  y = in_unit(Pin, MPa)\nEnd\nCall m1(P : y1)\n";
+    for us in ["Engineering", "SI", "SI C Pa J", "Imperial"] {
+        let (m, s) = run(&format!("$UnitSystem {us}\n{body}"));
+        assert!(s.converged, "{us}: {}", s.message);
+        assert!(m.diagnostics.is_empty(), "{us}: {:?}", m.diagnostics);
+        for (n, want) in [("p_MPa", 5.0), ("T_K", 673.15), ("T_F", 752.0), ("dT_R", 18.0), ("h_kJ", 2994.725), ("y1", 5.0)] {
+            let x = val(&m, &s, n);
+            assert!((x - want).abs() < 1e-9 * want.max(1.0), "{us}: {n} = {x}");
+        }
+        // h carries the dimension of kJ/kg: shown as a specific energy
+        assert_eq!(m.var_dim(m.var("h").unwrap()), Some(dfcore::units::Dim::SPEC_ENERGY), "{us}");
+    }
+}
+
+/// The two silent unit traps are reported: T^4 of a °C temperature, and
+/// in_unit with a unit of another quantity.
+#[test]
+fn unit_traps_are_warned() {
+    let (m, _) = run("T_s = 823 [K]\nQ = 5.67e-8*T_s^4\nP = 2 [bar]\nx = in_unit(P, K)\n");
+    let msgs: Vec<&str> = m.diagnostics.iter().map(|d| d.msg.as_str()).collect();
+    assert!(msgs.iter().any(|d| d.contains("abstemp(T_s)^4")), "{msgs:?}");
+    assert!(msgs.iter().any(|d| d.contains("in_unit(P, K)")), "{msgs:?}");
+    // no warning with abstemp, or in a kelvin model
+    let (m, _) = run("T_s = 823 [K]\nQ = 5.67e-8*abstemp(T_s)^4\n");
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+    let (m, _) = run("$UnitSystem SI\nT_s = 823 [K]\nQ = 5.67e-8*T_s^4\n");
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}
+
+/// Products of model units that are not the model unit of their quantity
+/// are reported (Engineering: bar·m³/kg is 100 kJ/kg, m²/s² is 1 J/kg), and
+/// the corrected forms are not.
+#[test]
+fn incoherent_products_are_warned() {
+    let warned = |src: &str| {
+        let (m, _) = run(src);
+        m.diagnostics.iter().any(|d| d.msg.starts_with("unit factor"))
+    };
+    let pre = "v = 0.001 [m^3/kg]\ndP = 10 [bar]\nc = 30 [m/s]\nz = 100 [m]\n";
+    assert!(warned(&format!("{pre}w = v*dP\n")));
+    assert!(warned(&format!("{pre}ke = c^2/2\n")));
+    assert!(warned(&format!("{pre}ep = g#*z\n")));
+    assert!(!warned(&format!("{pre}w = v*dP*convert(bar*m^3, kJ)\n")));
+    assert!(!warned(&format!("{pre}w = from_unit(in_unit(v, m^3/kg)*in_unit(dP, Pa), J/kg)\n")));
+    assert!(!warned(&format!("{pre}ke = c^2/2*convert(J, kJ)\n")));
+    // coherent in SI and in a kPa-kJ system
+    assert!(!warned(&format!("$UnitSystem SI\n{pre}w = v*dP\nke = c^2/2\nep = g#*z\n")));
+    assert!(!warned(&format!("$UnitSystem SI C kPa kJ\n{pre}w = v*dP\n")));
+    let (m, s) = run(&format!("{pre}w = from_unit(in_unit(v, m^3/kg)*in_unit(dP, Pa), J/kg)\n"));
+    assert!((val(&m, &s, "w") - 1.0).abs() < 1e-12); // 1 kJ/kg
+}

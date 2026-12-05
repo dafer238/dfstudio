@@ -81,7 +81,21 @@ approximations of Abramowitz & Stegun (1972, §9.8), with a relative error
 below 2·10⁻⁷, as EES does. All have derivatives, so they can be solved for
 their argument (`erf(x) = 0.5`).
 
-Constants: `pi`, `g#`, `R#`, `sigma#`, `k#`, `N_A#`, `h#`, `c#`.
+Constants: `pi`, `g#`, `R#`, `sigma#`, `k#`, `N_A#`, `h#`, `c#`. `R#` and
+`sigma#` are in model units (`sigma#` = 5.67e-11 kW/m²-K⁴ in Engineering).
+
+Absolute temperature: `abstemp(T)` is T in the absolute scale of the model's
+degree (T + 273.15 in a °C model, T + 459.67 in °F, T in K or R). Use it
+where an equation needs an absolute temperature: radiation
+`Q = eps*sigma#*A*(abstemp(T_s)^4 - abstemp(T_0)^4)`, ideal gases, Carnot
+`eta = 1 - abstemp(T_c)/abstemp(T_h)`. Property functions take temperatures
+in the model unit and need no conversion.
+
+Values in a named unit, for correlations fitted in fixed units:
+`in_unit(x, unit)` is x expressed in that unit (a plain number), and
+`from_unit(y, unit)` reads a plain number in that unit and converts it to
+model units: `P_sat = from_unit(10^(8.07131 - 1730.63/(233.426 +
+in_unit(T, C))), mmHg)`. See [UNITS.md](UNITS.md).
 
 ## Thermophysical properties (CoolProp)
 

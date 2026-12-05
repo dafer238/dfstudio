@@ -162,6 +162,7 @@ continues from here.
 |---|---|
 | [User guide](docs/USER_GUIDE.md) | Installing, writing models, units, studies, plots, cycle diagrams, files, shortcuts |
 | [Language reference](docs/LANGUAGE.md) | Equations, arrays, functions and procedures, property functions, directives |
+| [Units guide](docs/UNITS.md) | Model and display units, unit literals, temperatures, inferred dimensions, conversions (`abstemp`, `in_unit`, `from_unit`), custom units, traps |
 | [How it works](docs/HOW_IT_WORKS.md) | Structural analysis, Newton method, tolerances, derivatives, properties, studies, verification, references |
 | [Architecture](docs/ARCHITECTURE.md) | Code organisation, design decisions, `.df` file format, packaging |
 | [Migrating from EES](docs/MIGRATING_FROM_EES.md) | Running existing EES models, differences and checklist |

@@ -331,7 +331,10 @@ the search text; a selection over several lines becomes the search range.
 
 ## 5. Units
 
-DeltaF Studio separates three things:
+The [units guide](UNITS.md) (also *Help > Units guide*) explains in depth
+how model units, unit literals, inferred dimensions, display units,
+conversions and custom units work, with the traps to avoid and worked
+examples. In short, DeltaF Studio separates three things:
 
 1. **Model unit system**: the units in which every equation is evaluated
    (*Units* menu, or `$UnitSystem` in the script, which takes precedence).
@@ -344,6 +347,17 @@ DeltaF Studio separates three things:
    1.8 dF = 1.8 dR), without an offset; `dT = 5 [K]` is read
    as an absolute temperature (−268.15 °C in a °C model). Write differences
    without a unit or with `[dK]`.
+   **Absolute temperatures in equations.** Every equation is evaluated in
+   the model units, so in a °C model `T` is in °C, also in `T^4` or `T1/T2`.
+   Property calls need nothing: they take temperatures in the model unit and
+   convert them themselves. Where an equation needs the *absolute*
+   temperature (radiation, ideal-gas laws, Carnot efficiency, temperature
+   ratios), write `abstemp(T)`: T + 273.15 in a °C model, T + 459.67 in a °F
+   model, T itself in a K or R model. The Stefan–Boltzmann constant `sigma#`
+   is in model units, so `Q = eps*sigma#*A*(abstemp(T_s)^4 - abstemp(T_0)^4)`
+   gives Q in the model power unit (kW in Engineering) in any unit system.
+   Alternatively, choose K as the model temperature unit and show °C with
+   display units.
    A unit at the end of an equation, after a space, applies to the
    variable the equation computes: in `a = b - c/d + e [bar]`, where `d` is
    the unknown, `d` is given the unit bar (shown in bar, and checked
@@ -474,8 +488,23 @@ table: `Mt`, `kt`, `hPa`, `kbar`, `nm`, `mA`.
 2. Blocks are solved in order. A block with one equation in one unknown,
    written explicitly, is a direct assignment; any other block is solved by
    Newton's method with line search, starting from the guesses.
-3. The status bar reports blocks, iterations and the largest scaled
-   residual; a failed block is named in the Problems panel.
+3. If Newton's method cannot solve a block from its start values, a robust
+   start-up tries again without guesses (a consistent start built from the
+   block's own equations, continuation, several start points; see
+   [HOW_IT_WORKS.md](HOW_IT_WORKS.md) §5.2), within the **time limit** set in
+   *Solve > Time limit* (10 s by default, saved with the project; 0 turns it
+   off). While a model is solving, **Stop** next to the spinner ends the
+   solve and keeps the values reached so far.
+4. The status bar reports blocks, iterations and the largest scaled
+   residual; a failed block is named in the Problems panel. After an
+   explicit solve that fails, the *Model not solved* window says whether the
+   time limit was reached (with *Solve again* with a longer limit) and which
+   variables of the failing block would help most with an initial value:
+   those the rest of the block follows from. An initial value for any other
+   unknown of that block helps too; values for variables outside it do not.
+   *Open Initial values* takes you to the table to enter them, and *Show the
+   block in Dependencies* shows every unknown of the block with its equations
+   and residuals.
 
 ### 6.2 Degrees of freedom and roles
 

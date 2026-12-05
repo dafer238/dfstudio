@@ -6,6 +6,45 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **Robust start-up of Newton blocks**: a block that Newton's method cannot
+  solve from its start values (e.g. a recuperated cycle started from the
+  automatic 25 °C / 1 bar / 1 values) is solved again from a consistent
+  start built by a tearing sweep of its own equations, then by Newton and
+  Newton or fixed-point homotopies followed by pseudo-arclength
+  continuation, from up to eight start points. Converged points that are
+  singular (such as the zero-flow solution of a cycle) are rejected and
+  deflated. Blocks Newton already solves are unaffected. The fallback has
+  a 10 s budget per solve, so a model that cannot be solved fails in about
+  that time. See docs/HOW_IT_WORKS.md §5.2.
+- **Stop** button next to the spinner while a model is solving: stops the
+  solve, keeps the values reached so far and marks the blocks not solved.
+- *Solve > Time limit* for the robust start-up (saved with the project),
+  and a *Model not solved* window after a failed solve: whether the time
+  limit was reached (*Solve again* with a longer limit) and which variables
+  of the failing block would help most with an initial value.
+- `abstemp(T)`: absolute temperature in the model's degree size (K from °C,
+  R from °F), for radiation, ideal gases and temperature ratios.
+- `in_unit(x, unit)` and `from_unit(y, unit)`: a value in a named unit and
+  back, whatever the model unit system, for correlations fitted in fixed
+  units (temperature offsets, difference units and custom units included).
+- Unit warnings for silent traps: a **unit factor** warning when a term's
+  number is not in the model unit of its quantity (in Engineering, `v*dP`
+  with bar is 100× too small, `c^2/2` and `g#*z` are in J/kg, `U*A*dT` in W);
+  `T^3`/`T^4` of a °C or °F temperature (suggests `abstemp`); `in_unit` or
+  `from_unit` with a unit of another quantity.
+- **Units guide** (docs/UNITS.md, *Help > Units guide*): model units,
+  literals, temperatures, property functions and constants, inferred
+  dimensions, display units, unit factors, conversions, custom units and a
+  checklist of traps.
+
+### Changed
+- `sigma#` (Stefan–Boltzmann) is now in model units like `R#`: 5.67e-11
+  kW/m²-K⁴ in Engineering instead of the SI value, which gave radiation
+  powers 1000 times too large in kW models.
+- `g#` carries the dimension of an acceleration (m/s²), so `g#*z` is
+  recognised as a specific energy and checked.
+
 ## [1.6.1] - 2026-12-03
 
 ### Added
