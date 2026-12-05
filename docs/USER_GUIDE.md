@@ -497,8 +497,11 @@ table: `Mt`, `kt`, `hPa`, `kbar`, `nm`, `mA`.
    explicit solve that fails, the *Model not solved* window says whether the
    time limit was reached (with *Solve again* with a longer limit) and which
    variables of the failing block would help most with an initial value:
-   those the rest of the block follows from. *Open Initial values* takes you
-   to the table to enter them.
+   those the rest of the block follows from. An initial value for any other
+   unknown of that block helps too; values for variables outside it do not.
+   *Open Initial values* takes you to the table to enter them, and *Show the
+   block in Dependencies* shows every unknown of the block with its equations
+   and residuals.
 
 ### 6.2 Degrees of freedom and roles
 

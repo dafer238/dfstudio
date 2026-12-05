@@ -254,6 +254,9 @@ struct SolveHelp {
     block: String,
     out_of_time: bool,
     hint: Vec<String>,
+    /// Canonical name of a variable of the failing block, to show the block
+    /// in the Dependencies view.
+    focus: Option<String>,
 }
 
 impl Default for Settings {
@@ -450,7 +453,7 @@ impl DfApp {
         let Some(h) = &self.solve_help else {
             return;
         };
-        let (mut open, mut again, mut to_init) = (true, false, false);
+        let (mut open, mut again, mut to_init, mut to_deps) = (true, false, false, false);
         let longer = (self.s.solve_time_limit * 3.0).max(30.0).round();
         egui::Window::new("Model not solved").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.set_max_width(460.0);
@@ -464,11 +467,19 @@ impl DfApp {
             }
             if !h.hint.is_empty() {
                 ui.add_space(4.0);
-                ui.label("Initial values (guesses) for these variables may help: the rest of the block follows from them.");
+                ui.label(
+                    "Initial values (guesses) for any unknown of this block help; values for variables outside it do not. \
+                     The most effective are those the rest of the block follows from:",
+                );
                 ui.label(RichText::new(h.hint.join(", ")).monospace());
-                if ui.button("Open Initial values").clicked() {
-                    to_init = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Open Initial values").clicked() {
+                        to_init = true;
+                    }
+                    if h.focus.is_some() && ui.button("Show the block in Dependencies").on_hover_text("Every unknown of the block, its equations and their residuals").clicked() {
+                        to_deps = true;
+                    }
+                });
             }
         });
         if again {
@@ -479,7 +490,12 @@ impl DfApp {
             self.tab = Tab::Equations;
             self.eq_view = EqView::InitialValues;
         }
-        if !open || again || to_init {
+        if to_deps {
+            self.tab = Tab::Equations;
+            self.eq_view = EqView::Dependencies;
+            self.focus = self.solve_help.as_ref().and_then(|h| h.focus.clone());
+        }
+        if !open || again || to_init || to_deps {
             self.solve_help = None;
         }
     }
@@ -2390,6 +2406,7 @@ impl eframe::App for DfApp {
                             block: sol.message.split(" did not converge").next().unwrap_or_default().to_string(),
                             out_of_time: sol.out_of_time,
                             hint: sol.guess_hint.iter().map(|v| a.model.vars[*v as usize].display.clone()).collect(),
+                            focus: sol.guess_hint.first().copied().map(|v| a.model.vars[v as usize].name.clone()),
                         });
                     }
                 }

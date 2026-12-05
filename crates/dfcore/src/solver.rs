@@ -341,10 +341,13 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
                     // from one at a time: the guesses that help most
                     guess_hint = ctx.tears.iter().copied().filter(|v| !model.guesses.contains_key(v)).collect();
                     if guess_hint.is_empty() {
-                        f.push_str(". Give guess values (Initial values) for its unknowns");
+                        f.push_str(". Initial values for the unknowns of this block may help");
                     } else {
                         let hint: Vec<&str> = guess_hint.iter().map(|v| model.vars[*v as usize].display.as_str()).collect();
-                        f.push_str(&format!(". Guess values (Initial values) for {} may help: the rest of the block follows from them", hint.join(", ")));
+                        f.push_str(&format!(
+                            ". Initial values for any unknown of this block help; the most effective are {}: the rest of the block follows from them",
+                            hint.join(", ")
+                        ));
                     }
                     if ctx.timed_out {
                         out_of_time = true;
