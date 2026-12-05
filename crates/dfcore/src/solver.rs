@@ -81,6 +81,13 @@ pub struct Solution {
     pub max_residual: f64,
     pub elapsed_ms: f64,
     pub message: String,
+    /// The robust start-up of a block that failed used all the time allowed
+    /// ([`SolveOptions::robust_seconds`]): a longer limit may solve it.
+    pub out_of_time: bool,
+    /// Variables of the first block that failed for which a guess would
+    /// help most: those its tearing sweep started from (the rest of the
+    /// block follows from them).
+    pub guess_hint: Vec<VarId>,
 }
 
 /// Precomputed solution plan for a given set of fixed variables. Reusable
@@ -248,6 +255,11 @@ struct Ctx<'a> {
     deadline: Option<Instant>,
     /// Start of the solve.
     t0: Instant,
+    /// Variables torn by the first tearing sweep of the last robust
+    /// start-up: given start values, the rest of the block follows from them.
+    tears: Vec<VarId>,
+    /// The last block's robust start-up ended on the time limit.
+    timed_out: bool,
     /// Inside [`robust_solve`]: the deadline applies.
     robust: bool,
 }
@@ -277,11 +289,14 @@ fn Scratch_val(s: &Scratch, n: u32) -> f64 {
 /// on entry and the solution on exit.
 pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOptions) -> Solution {
     let t0 = Instant::now();
-    let mut ctx = Ctx { model, sc: Scratch::default(), grad: Vec::new(), natural: false, deflate: Vec::new(), deadline: None, robust: false, t0 };
+    let mut ctx =
+        Ctx { model, sc: Scratch::default(), grad: Vec::new(), natural: false, deflate: Vec::new(), deadline: None, robust: false, t0, tears: Vec::new(), timed_out: false };
     let mut reports = Vec::with_capacity(plan.blocks.len());
     let mut known = plan.fixed.clone();
     let mut converged = true;
     let mut first_fail: Option<String> = None;
+    let mut guess_hint: Vec<VarId> = Vec::new();
+    let mut out_of_time = false;
     for (bi, b) in plan.blocks.iter().enumerate() {
         if opts.cancelled() {
             converged = false;
@@ -302,6 +317,8 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
                 x[v as usize] = x[v as usize].clamp(*lo, *hi);
             }
         }
+        ctx.tears.clear();
+        ctx.timed_out = false;
         let rep = if let Some(ex) = b.explicit { solve_explicit(&mut ctx, b, ex, x) } else { solve_block(&mut ctx, b, x, opts, &known) };
         if rep.converged {
             for &v in &b.vars {
@@ -311,14 +328,30 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
             converged = false;
             if first_fail.is_none() {
                 let names: Vec<&str> = b.vars.iter().take(6).map(|v| model.vars[*v as usize].display.as_str()).collect();
-                first_fail = Some(format!(
+                let mut f = format!(
                     "block {} ({} eq.) did not converge for {}{}: {}",
                     bi + 1,
                     b.vars.len(),
                     names.join(", "),
                     if b.vars.len() > 6 { ", ..." } else { "" },
                     rep.message.clone().unwrap_or_default()
-                ));
+                );
+                if b.explicit.is_none() && !opts.cancelled() {
+                    // the variables the block's equations can be solved
+                    // from one at a time: the guesses that help most
+                    guess_hint = ctx.tears.iter().copied().filter(|v| !model.guesses.contains_key(v)).collect();
+                    if guess_hint.is_empty() {
+                        f.push_str(". Give guess values (Initial values) for its unknowns");
+                    } else {
+                        let hint: Vec<&str> = guess_hint.iter().map(|v| model.vars[*v as usize].display.as_str()).collect();
+                        f.push_str(&format!(". Guess values (Initial values) for {} may help: the rest of the block follows from them", hint.join(", ")));
+                    }
+                    if ctx.timed_out {
+                        out_of_time = true;
+                        f.push_str(&format!(". The robust start-up stopped at the time limit ({} s): a longer limit (Solve menu) may find the solution", opts.robust_seconds));
+                    }
+                }
+                first_fail = Some(f);
             }
         }
         reports.push(rep);
@@ -376,6 +409,8 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
         max_residual: max_res,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         message: msg,
+        out_of_time,
+        guess_hint,
     }
 }
 
@@ -487,14 +522,16 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
         }
         ctx.robust = false;
         put(x, &first);
-        let why = if opts.cancelled() {
-            "stopped by the user".to_string()
-        } else if out_of_time(ctx) {
-            format!("the robust start-up used its {} s", opts.robust_seconds)
+        ctx.timed_out = !opts.cancelled() && out_of_time(ctx);
+        let base = rep.message.clone().unwrap_or_default();
+        let msg = if opts.cancelled() {
+            format!("{base}; stopped by the user")
+        } else if ctx.timed_out {
+            base // the time limit is reported with the solve's message
         } else {
-            format!("robust start-up: {}", rep3.message.clone().unwrap_or_default())
+            format!("{base}; robust start-up: {}", rep3.message.clone().unwrap_or_default())
         };
-        return BlockReport { message: Some(format!("{}; {why}; give guess values", rep.message.clone().unwrap_or_default())), ..rep };
+        return BlockReport { message: Some(msg), ..rep };
     }
     put(x, &first);
     rep
@@ -534,6 +571,7 @@ const SHORT_NEWTON: usize = 60;
 /// found, the block is reported as not converged.
 fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, known: &[bool]) -> BlockReport {
     let n = b.vars.len();
+    ctx.tears.clear();
     let start: Vec<f64> = b.vars.iter().map(|v| x[*v as usize]).collect();
     let span = state_span(ctx.model, x, known);
     let get = |x: &[f64]| -> Vec<f64> { b.vars.iter().map(|v| x[*v as usize]).collect() };
@@ -846,6 +884,9 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
                     }
                     if sd.is_some() {
                         torn += 1;
+                    }
+                    if attempt == 0 {
+                        ctx.tears.push(v);
                     }
                 }
                 assigned[k] = true;

@@ -344,3 +344,18 @@ fn robust_start_up_off_and_cancel() {
     assert!(!s.converged);
     assert!(s.message.contains("stopped by the user"), "{}", s.message);
 }
+
+/// abstemp gives the absolute temperature in the model's degree size and
+/// sigma# is in model units: a radiation loss written once is right in any
+/// unit system (5583.08 kW for 0.87·σ·251 m²·(823⁴ − 298⁴) K⁴).
+#[test]
+fn radiation_with_abstemp_in_any_unit_system() {
+    let body = "A = 251 [m^2]\nT_s = 823 [K]\nT_amb = 298 [K]\nQ = 0.87*sigma#*A*(abstemp(T_s)^4 - abstemp(T_amb)^4)\n";
+    let q_w = 5_583_079.294_613;
+    for (us, to_w) in [("Engineering", 1e3), ("SI", 1.0), ("SI C Pa J", 1.0), ("Imperial", 1055.05585262)] {
+        let (m, s) = run(&format!("$UnitSystem {us}\n{body}"));
+        assert!(s.converged, "{us}: {}", s.message);
+        let q = val(&m, &s, "Q") * to_w;
+        assert!((q - q_w).abs() < 1e-6 * q_w, "{us}: {q}");
+    }
+}

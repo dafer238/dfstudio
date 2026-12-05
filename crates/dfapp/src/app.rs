@@ -133,6 +133,10 @@ pub struct Settings {
     #[serde(default)]
     pub unit_prefs: UnitPrefs,
     pub live_solve: bool,
+    /// Time limit, in seconds, of the robust start-up of blocks that do not
+    /// converge from their start values (Solve menu).
+    #[serde(default = "default_time_limit")]
+    pub solve_time_limit: f64,
     pub font_size: f32,
     /// Parametric tables (at least one).
     #[serde(default = "one_table")]
@@ -240,6 +244,18 @@ impl Settings {
     }
 }
 
+fn default_time_limit() -> f64 {
+    SolveOptions::default().robust_seconds
+}
+
+/// What a failed solve suggests: a longer time limit, guesses for some
+/// variables (shown in a window after an explicit solve).
+struct SolveHelp {
+    block: String,
+    out_of_time: bool,
+    hint: Vec<String>,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -249,6 +265,7 @@ impl Default for Settings {
             display_units: HashMap::new(),
             unit_prefs: UnitPrefs::default(),
             live_solve: true,
+            solve_time_limit: default_time_limit(),
             font_size: 14.0,
             tables: one_table(),
             table_sel: 0,
@@ -331,6 +348,8 @@ pub struct DfApp {
     warm: HashMap<String, (f64, String)>,
     /// Initial values table: filter, "iterative only", cell being edited.
     init_filter: String,
+    /// Window shown after a solve that did not converge.
+    solve_help: Option<SolveHelp>,
     init_all: bool,
     init_edit: Option<(String, u8, String)>,
     /// Display unit of every variable (per variable over per quantity), and
@@ -406,6 +425,7 @@ impl DfApp {
             ctx: cc.egui_ctx.clone(),
             warm: HashMap::new(),
             init_filter: String::new(),
+            solve_help: None,
             init_all: false,
             init_edit: None,
             recent: cc.storage.and_then(|st| eframe::get_value(st, crate::recent::KEY)).unwrap_or_default(),
@@ -424,6 +444,46 @@ impl DfApp {
         app
     }
 
+    /// After a solve that did not converge: what may help (a longer time
+    /// limit, guesses for the variables the failing block follows from).
+    fn solve_help_window(&mut self, ctx: &egui::Context) {
+        let Some(h) = &self.solve_help else {
+            return;
+        };
+        let (mut open, mut again, mut to_init) = (true, false, false);
+        let longer = (self.s.solve_time_limit * 3.0).max(30.0).round();
+        egui::Window::new("Model not solved").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(RichText::new(format!("{} did not converge.", capitalize(&h.block))).strong());
+            if h.out_of_time {
+                ui.add_space(4.0);
+                ui.label(format!("The robust start-up stopped at the time limit ({} s) before finding a solution. A longer limit may find one.", self.s.solve_time_limit));
+                if ui.button(format!("Solve again with {longer} s")).clicked() {
+                    again = true;
+                }
+            }
+            if !h.hint.is_empty() {
+                ui.add_space(4.0);
+                ui.label("Initial values (guesses) for these variables may help: the rest of the block follows from them.");
+                ui.label(RichText::new(h.hint.join(", ")).monospace());
+                if ui.button("Open Initial values").clicked() {
+                    to_init = true;
+                }
+            }
+        });
+        if again {
+            self.s.solve_time_limit = longer;
+            self.submit(true);
+        }
+        if to_init {
+            self.tab = Tab::Equations;
+            self.eq_view = EqView::InitialValues;
+        }
+        if !open || again || to_init {
+            self.solve_help = None;
+        }
+    }
+
     fn submit(&mut self, solve: bool) {
         self.gen += 1;
         let warm = (!self.warm.is_empty()).then(|| Arc::new(self.warm.clone()));
@@ -432,7 +492,7 @@ impl DfApp {
             text: self.s.text.clone(),
             opts: CompileOptions { unit_system: Some(self.s.unit_system.clone()), check_fluids: true, files: self.script_files() },
             solve,
-            solve_opts: SolveOptions::default(),
+            solve_opts: SolveOptions { robust_seconds: self.s.solve_time_limit, ..SolveOptions::default() },
             warm,
             init: Arc::new(self.s.init.clone()),
         });
@@ -2326,6 +2386,11 @@ impl eframe::App for DfApp {
                 if a.explicit_solve {
                     if let Some(sol) = &a.solution {
                         self.status = sol.message.clone();
+                        self.solve_help = (!sol.converged && (sol.out_of_time || !sol.guess_hint.is_empty())).then(|| SolveHelp {
+                            block: sol.message.split(" did not converge").next().unwrap_or_default().to_string(),
+                            out_of_time: sol.out_of_time,
+                            hint: sol.guess_hint.iter().map(|v| a.model.vars[*v as usize].display.clone()).collect(),
+                        });
                     }
                 }
                 self.remember_solution(&a);
@@ -2484,6 +2549,17 @@ impl eframe::App for DfApp {
                         self.submit(true);
                     }
                     ui.checkbox(&mut self.s.live_solve, "Live solve while typing");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Time limit");
+                        ui.add(egui::DragValue::new(&mut self.s.solve_time_limit).range(0.0..=3600.0).speed(1.0).suffix(" s"));
+                    })
+                    .response
+                    .on_hover_text(
+                        "Time allowed for the robust start-up of blocks that Newton's method cannot solve from their start values \
+                         (consistent start, continuation, several start points). A model that cannot be solved fails after about this time; \
+                         a longer limit may find a solution. 0 turns the robust start-up off.",
+                    );
                 });
                 ui.menu_button("Units", |ui| {
                     ui.label(RichText::new("Model unit system").strong());
@@ -2815,6 +2891,7 @@ impl eframe::App for DfApp {
         if self.show_support {
             crate::support::window(&ctx, &mut self.show_support);
         }
+        self.solve_help_window(&ctx);
         if self.show_help {
             egui::Window::new("Language reference").open(&mut self.show_help).default_size([640.0, 560.0]).show(&ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2903,4 +2980,10 @@ pub fn natord(a: &str, b: &str) -> std::cmp::Ordering {
         out
     };
     key(a).cmp(&key(b))
+}
+
+/// First letter in upper case ("block 60 ..." -> "Block 60 ...").
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }

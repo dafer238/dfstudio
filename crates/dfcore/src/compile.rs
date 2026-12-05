@@ -1064,7 +1064,12 @@ pub fn builtin_const(name: &str, us: &UnitSystem) -> Option<f64> {
         "e#" => std::f64::consts::E,
         "g#" => 9.80665,
         "r#" => conv(8.314462618, Dim::SPEC_ENTROPY.mul(Dim::MOLAR_MASS)),
-        "sigma#" => 5.670374419e-8,
+        // W/(m²·K⁴), in the model units of power per area and per (absolute
+        // degree)⁴: use it with absolute temperatures, abstemp(T)
+        "sigma#" => {
+            let f = |d: Dim| us.unit_for(d).factor;
+            5.670374419e-8 * f(Dim::LENGTH.powi(2)) * f(Dim::TEMP).powi(4) / f(Dim::POWER)
+        }
         "k#" => 1.380649e-23,
         "n_a#" | "na#" => 6.02214076e23,
         "h#" => 6.62607015e-34,
@@ -1088,7 +1093,7 @@ pub const BUILTIN_CONSTS: &[(&str, &str)] = &[
     ("pi", "π = 3.14159…"),
     ("g#", "Standard gravity 9.80665 m/s²"),
     ("R#", "Universal gas constant 8.314462618 J/mol-K, in model units (8.314 kJ/kmol-K in Engineering)"),
-    ("sigma#", "Stefan–Boltzmann constant 5.670374419e-8 W/m²-K⁴"),
+    ("sigma#", "Stefan–Boltzmann constant 5.670374419e-8 W/m²-K⁴, in model units (5.67e-11 kW/m²-K⁴ in Engineering); use it with abstemp(T)"),
     ("k#", "Boltzmann constant 1.380649e-23 J/K"),
     ("N_A#", "Avogadro constant 6.02214076e23 1/mol"),
     ("h#", "Planck constant 6.62607015e-34 J-s"),
@@ -1284,6 +1289,7 @@ pub const MATH_FUNCTIONS: &[(&str, &str)] = &[
     ("pow", "pow(a, b)"),
     ("convert", "convert(from, to): factor between two units, e.g. convert(bar, kPa) = 100"),
     ("converttemp", "converttemp(from, to, T): temperature in another scale, e.g. converttemp(C, K, 25)"),
+    ("abstemp", "abstemp(T): absolute temperature of T in the model's degree size (K for a °C or K model, R for °F or R), for radiation (T⁴), ideal gases and temperature ratios"),
     ("ifelse", "ifelse(condition, a, b)"),
     ("if", "if(a, b, x, y, z): x if a<b, y if a=b, z if a>b"),
     ("sum", "sum(expr, i=1, N)"),
@@ -1530,6 +1536,20 @@ impl Lower<'_, '_> {
     }
 
     fn call(&mut self, name: &str, display: &str, args: &[Arg], span: Span, t: &mut Tape) -> Result<u32, Diagnostic> {
+        // ---- absolute temperature in the model's degree size
+        if name == "abstemp" {
+            if args.len() != 1 || args[0].name.is_some() {
+                return Err(err(format!("{display}(T) takes one temperature, e.g. abstemp(T[1])"), span));
+            }
+            let u = self.b.m.unit_system.unit_for(Dim::TEMP);
+            // (T·f + o) / f: K from °C, R from °F; unchanged in K and R
+            let x = self.expr(&args[0].value, t)?;
+            let c = t.constant(u.offset / u.factor);
+            let z = t.push(Op::F2(F2::Add, x, c));
+            // an absolute temperature, not a model temperature: no dimension,
+            // or a display unit would add the offset again
+            return Ok(t.push(Op::F1(F1::Opaque, z)));
+        }
         // ---- EES unit conversions: convert(from, to), converttemp(from, to, T)
         if name == "convert" || name == "converttemp" {
             let n = if name == "convert" { 2 } else { 3 };

@@ -19,6 +19,17 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   that time. See docs/HOW_IT_WORKS.md §5.2.
 - **Stop** button next to the spinner while a model is solving: stops the
   solve, keeps the values reached so far and marks the blocks not solved.
+- *Solve > Time limit* for the robust start-up (saved with the project),
+  and a *Model not solved* window after a failed solve: whether the time
+  limit was reached (*Solve again* with a longer limit) and which variables
+  of the failing block would help most with an initial value.
+- `abstemp(T)`: absolute temperature in the model's degree size (K from °C,
+  R from °F), for radiation, ideal gases and temperature ratios.
+
+### Changed
+- `sigma#` (Stefan–Boltzmann) is now in model units like `R#`: 5.67e-11
+  kW/m²-K⁴ in Engineering instead of the SI value, which gave radiation
+  powers 1000 times too large in kW models.
 
 ## [1.6.1] - 2026-12-03
 
