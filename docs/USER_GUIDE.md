@@ -339,8 +339,9 @@ examples. In short, DeltaF Studio separates three things:
 1. **Model unit system**: the units in which every equation is evaluated
    (*Units* menu, or `$UnitSystem` in the script, which takes precedence).
    A new model is in SI, and values the script gives no unit are shown in
-   Engineering units (°C, bar, kJ/kg, kW): SI needs no unit factors and no
-   `abstemp`.
+   the display unit system, Engineering by default (°C, bar, kJ/kg, kW): SI
+   needs no unit factors and no `abstemp`. *Units > Show those variables
+   in* switches them between the display unit system and the model units.
    Presets: Engineering (°C, bar, kJ), SI (K, Pa, J), SI kPa (K, kPa, kJ),
    Imperial (°F, psia, Btu), or a custom one: `$UnitSystem SI C bar kJ`.
 2. **Unit literals**: a number followed by `[unit]` is *converted* to the
@@ -405,7 +406,7 @@ A value is shown in the first unit found in this order:
 | 2. the unit of its quantity | *Units per quantity* | a preset |
 | 3. the unit of the last preset | *Display units preset* | another preset; *Reset display units* |
 | 4. the script's unit | `$Units`, `{unit}`, `[unit]` after the equation | |
-| 5. Engineering units (°C, bar, kJ/kg, kW), else the model unit system | *Units > Engineering units where the script gives none* (on for a new model) | unticking it |
+| 5. the display unit system (Engineering for a new model), or the model unit system | *Units > Display unit system* and *Show those variables in* | choosing *Model units* |
 
 Dimensionless values (`-`, `%`) are only changed per variable. The preset
 and the per-quantity units are saved in the `.df` file (`unit_prefs` in the

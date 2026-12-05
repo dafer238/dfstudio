@@ -160,7 +160,7 @@ mod tests {
     fn default_units_and_saved_units() {
         let s = Settings::default();
         assert_eq!(s.unit_system, UnitSystem::si());
-        assert_eq!(s.unit_prefs.fallback, Some(crate::units_ui::DisplayPreset::Engineering));
+        assert_eq!(s.unit_prefs.display_system, Some(crate::units_ui::DisplayPreset::Engineering));
         let mut old = Settings { unit_system: UnitSystem::engineering(), unit_prefs: Default::default(), ..Settings::default() };
         old.text = "x = 1".into();
         let f = to_df(&old, None, &[], &Meta::default());

@@ -65,8 +65,8 @@ $UnitSystem SI C bar kJ mass
 **The default is SI model units with Engineering display units.** A new
 model, and a script without `$UnitSystem` run from the command line, is
 evaluated in SI (K, Pa, J, kg, m, s), while values the script gives no unit
-are shown in °C, bar, kJ/kg and kW (*Units > Engineering units where the
-script gives none*, section 7). SI is coherent
+are shown in the display unit system, Engineering by default: °C, bar,
+kJ/kg and kW (section 7). SI is coherent
 and absolute: every product of model units is the model unit of the
 result, with a factor of 1, and temperatures are absolute. A formula that
 is dimensionally right on paper is therefore also numerically right: no
@@ -269,9 +269,14 @@ Ways to set them, from the most specific:
 4. **From the script:** `$Units T[*] = C, W_net = MW`, a trailing
    `{unit}`, or a `[unit]` after the equation (`T_1 = 300 [K]` is shown in
    K).
-5. **Engineering units** (°C, bar, kJ/kg, kW, and dC for a difference):
-   *Units > Engineering units where the script gives none*, on for a new
-   model. Otherwise the variable is shown in the model unit.
+5. **The display unit system or the model units**, as chosen in the
+   *Units* menu. *Display unit system* (SI, Engineering or Imperial;
+   Engineering for a new model, with dC for a difference) and *Show those
+   variables in: Display unit system / Model units*. With the defaults, an
+   SI model is shown in °C, bar, kJ/kg and kW; switching to *Model units*
+   shows K, Pa and J/kg, and an Engineering model shown in *SI* reads in
+   K, Pa and J/kg. Unlike a preset (3), this step never overrides a unit
+   the script gives.
 
 Temperature differences are offered only difference units (dK, dC, dF,
 dR), so a 20 K difference is never shown as 293.15 K. See the
