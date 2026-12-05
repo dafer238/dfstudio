@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-05
+
 ### Added
 - **Robust start-up of Newton blocks**: a block that Newton's method cannot
   solve from its start values (e.g. a recuperated cycle started from the
@@ -640,7 +642,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/dafer238/dfstudio/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/dafer238/dfstudio/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/dafer238/dfstudio/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/dafer238/dfstudio/compare/v1.5.0...v1.5.1
