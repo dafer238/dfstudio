@@ -251,7 +251,7 @@ impl Settings {
 /// Variables with a unit of their own (from the script, a preset or a
 /// choice in the Variables panel) keep it.
 pub fn default_unit_prefs() -> UnitPrefs {
-    UnitPrefs { fallback: Some(DisplayPreset::Engineering), ..Default::default() }
+    UnitPrefs { display_system: Some(DisplayPreset::Engineering), ..Default::default() }
 }
 
 fn default_time_limit() -> f64 {
@@ -2607,24 +2607,34 @@ impl eframe::App for DfApp {
                         }
                     }
                     ui.separator();
-                    ui.label(RichText::new("Display units preset").strong());
+                    ui.label(RichText::new("Display unit system").strong());
+                    ui.label(RichText::new("(variables without a unit from the script or of their own)").small().weak());
+                    for p in [DisplayPreset::SI, DisplayPreset::Engineering, DisplayPreset::Imperial] {
+                        if ui.radio(self.s.unit_prefs.display_system == Some(p), p.label()).clicked() {
+                            self.s.unit_prefs.display_system = Some(p);
+                            self.s.unit_prefs.open_in_model = false;
+                        }
+                    }
+                    ui.label(RichText::new("Show those variables in").strong());
+                    let open = self.s.unit_prefs.open_system();
+                    if ui.radio(open.is_some(), "Display unit system").on_hover_text("The display unit system chosen above").clicked() {
+                        self.s.unit_prefs.open_in_model = false;
+                        if open.is_none() && self.s.unit_prefs.display_system.is_none_or(|p| p == DisplayPreset::ModelUnits) {
+                            self.s.unit_prefs.display_system = Some(DisplayPreset::Engineering);
+                        }
+                    }
+                    if ui.radio(open.is_none(), "Model units").on_hover_text("The units the equations are evaluated in").clicked() {
+                        self.s.unit_prefs.open_in_model = true;
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Apply a preset to every variable").strong());
+                    ui.label(RichText::new("(over the script's units; per-quantity choices are cleared)").small().weak());
                     for p in DisplayPreset::ALL {
                         if crate::icons::menu_item(ui, "units", p.label(), "").clicked() {
                             self.apply_preset(p);
                         }
                     }
                     ui.menu_button("Units per quantity", |ui| self.quantity_units_menu(ui));
-                    let mut eng = self.s.unit_prefs.fallback == Some(DisplayPreset::Engineering);
-                    if ui
-                        .checkbox(&mut eng, "Engineering units where the script gives none")
-                        .on_hover_text(
-                            "Variables without a unit from the script, a preset or a choice of their own are shown in °C, bar, kJ/kg and kW \
-                             instead of the model units (on by default for a new model)",
-                        )
-                        .changed()
-                    {
-                        self.s.unit_prefs.fallback = eng.then_some(DisplayPreset::Engineering);
-                    }
                     if crate::icons::menu_item(ui, "reset", "Reset display units", "").clicked() {
                         self.reset_display_units();
                     }

@@ -8,8 +8,9 @@
 //! 3. the unit of the last display preset applied (*Units > Display units preset*);
 //! 4. the unit from the script (`$Units`, `{unit}` comment, `[unit]` after
 //!    the equation);
-//! 5. the default display preset ([`UnitPrefs::fallback`], Engineering for
-//!    a new model) or, without one, the model unit system.
+//! 5. the display unit system ([`UnitPrefs::display_system`], Engineering
+//!    for a new model) or the model unit system, as chosen with
+//!    [`UnitPrefs::open_in_model`].
 
 use dfcore::units::{delta_of, is_delta_symbol, parse_unit, Dim, Unit, UnitSystem};
 use dfcore::Model;
@@ -307,15 +308,26 @@ pub struct UnitPrefs {
     pub preset: Option<DisplayPreset>,
     /// Unit symbol per quantity, by [`Quantity::key`].
     pub quantities: BTreeMap<String, String>,
-    /// Preset for the variables that nothing above, nor the script, gives a
-    /// unit: Engineering for a new model, so that SI model units read as °C,
-    /// bar, kJ/kg and kW. `None` (files before 1.7.1): the model unit.
-    pub fallback: Option<DisplayPreset>,
+    /// Display unit system: the units of the variables that nothing above,
+    /// nor the script, gives a unit (unless [`Self::open_in_model`]).
+    /// Engineering for a new model, so that SI model units read as °C, bar,
+    /// kJ/kg and kW. `None` (files before 1.7.1): the model units.
+    #[serde(alias = "fallback")]
+    pub display_system: Option<DisplayPreset>,
+    /// Show those variables in the model units instead of the display unit
+    /// system.
+    pub open_in_model: bool,
 }
 
 impl UnitPrefs {
     pub fn is_empty(&self) -> bool {
-        self.preset.is_none() && self.quantities.is_empty() && self.fallback.is_none()
+        self.preset.is_none() && self.quantities.is_empty() && self.open_system().is_none()
+    }
+
+    /// Units of the variables that get no unit otherwise: the display unit
+    /// system, or `None` for the model units.
+    pub fn open_system(&self) -> Option<DisplayPreset> {
+        self.display_system.filter(|p| !self.open_in_model && *p != DisplayPreset::ModelUnits)
     }
 
     /// Apply a preset: every quantity takes the preset's unit.
@@ -387,7 +399,7 @@ fn effective_units_in(model: &Model, per_var: &HashMap<String, String>, prefs: &
             out.insert(v.name.clone(), u);
         }
         if !out.contains_key(&v.name) && !model.display_units.contains_key(&(i as u32)) && v.unit_hint.is_none() {
-            if let Some(u) = prefs.fallback.and_then(|p| preset_unit(p, d, kind, &model.unit_system)) {
+            if let Some(u) = prefs.open_system().and_then(|p| preset_unit(p, d, kind, &model.unit_system)) {
                 out.insert(v.name.clone(), u);
             }
         }
@@ -573,7 +585,7 @@ mod tests {
                 continue; // presets leave dimensionless values alone
             }
             for p in DisplayPreset::ALL {
-                let u = UnitPrefs { preset: Some(p), quantities: Default::default(), fallback: None }.unit_for(q.dim, q.kind, &UnitSystem::engineering());
+                let u = UnitPrefs { preset: Some(p), quantities: Default::default(), ..Default::default() }.unit_for(q.dim, q.kind, &UnitSystem::engineering());
                 assert!(u.is_some(), "{} has no unit in preset {p:?}", q.key);
             }
         }
@@ -607,26 +619,27 @@ mod tests {
     #[test]
     fn quantity_without_preset_keeps_script_units_elsewhere() {
         let a = analyse(SCRIPT);
-        let prefs = UnitPrefs { preset: None, quantities: BTreeMap::from([("specific_energy".to_string(), "J/kg".to_string())]), fallback: None };
+        let prefs = UnitPrefs { preset: None, quantities: BTreeMap::from([("specific_energy".to_string(), "J/kg".to_string())]), ..Default::default() };
         let du = effective_units(&a.model, &HashMap::new(), &prefs);
         let (x, u) = shown(&a, &du, "h");
         assert_eq!(u, "J/kg");
         assert!((x - 2.5e6).abs() < 1e-6);
         assert_eq!(shown(&a, &du, "P").1, "kPa");
         // an unparsable or mismatched stored unit is ignored
-        let bad = UnitPrefs { preset: None, quantities: BTreeMap::from([("specific_energy".to_string(), "bar".to_string())]), fallback: None };
+        let bad = UnitPrefs { preset: None, quantities: BTreeMap::from([("specific_energy".to_string(), "bar".to_string())]), ..Default::default() };
         assert_eq!(shown(&a, &effective_units(&a.model, &HashMap::new(), &bad), "h").1, "kJ/kg");
     }
 
-    /// In an SI model, the Engineering fallback shows the variables the
-    /// script gives no unit in °C, bar and kJ/kg; a unit from the script,
-    /// and a temperature difference, keep theirs.
+    /// In an SI model, the Engineering display unit system shows the
+    /// variables the script gives no unit in °C, bar and kJ/kg; a unit from
+    /// the script, and a temperature difference, keep theirs. The toggle
+    /// shows them in the model units instead.
     #[test]
-    fn engineering_fallback_in_si_model() {
+    fn display_system_in_si_model() {
         let src = "$Units W = MW\nT_1 = 300 [K]\nT_2 = T_1 + dT\ndT = 20 [dK]\nP = 2e5 [Pa]\nh = enthalpy(Water, T=T_1, P=P)\nW = 3e6 [W]\nP_2 = 2*P\n";
         let a = run(Request { gen: 1, text: src.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
         assert!(a.solution.as_ref().unwrap().converged);
-        let prefs = UnitPrefs { fallback: Some(DisplayPreset::Engineering), ..Default::default() };
+        let mut prefs = UnitPrefs { display_system: Some(DisplayPreset::Engineering), ..Default::default() };
         let du = effective_units(&a.model, &HashMap::new(), &prefs);
         assert_eq!(shown(&a, &du, "T_2").1, "C");
         assert!((shown(&a, &du, "T_2").0 - 46.85).abs() < 1e-9);
@@ -637,8 +650,20 @@ mod tests {
         assert_eq!(shown(&a, &du, "T_1").1, "K");
         assert_eq!(shown(&a, &du, "W").1, "MW");
         assert_eq!(shown(&a, &du, "dT").1, "dK");
-        // without the fallback: the model units
+        // without a display unit system, or toggled to the model units
         assert_eq!(shown(&a, &HashMap::new(), "P_2").1, "Pa");
+        prefs.open_in_model = true;
+        let du = effective_units(&a.model, &HashMap::new(), &prefs);
+        assert_eq!(shown(&a, &du, "P_2").1, "Pa");
+        assert_eq!(shown(&a, &du, "W").1, "MW");
+        // another display unit system
+        prefs.open_in_model = false;
+        prefs.display_system = Some(DisplayPreset::Imperial);
+        let du = effective_units(&a.model, &HashMap::new(), &prefs);
+        assert_eq!(shown(&a, &du, "P_2").1, "psia");
+        // files of 1.7.1 previews stored it as `fallback`
+        let old: UnitPrefs = serde_json::from_str(r#"{"fallback":"Engineering"}"#).unwrap();
+        assert_eq!(old.display_system, Some(DisplayPreset::Engineering));
     }
 
     /// kJ/kmol applies to molar variables, with the molar mass in kg/kmol.
@@ -655,7 +680,7 @@ mod tests {
         let (x, u) = shown(&a, &HashMap::new(), "h_m");
         assert_eq!(u, "kJ/kmol");
         assert!((x - 2500.0 * m).abs() < 1e-6, "{x}");
-        let prefs = UnitPrefs { preset: Some(DisplayPreset::Engineering), quantities: BTreeMap::from([("molar_energy".to_string(), "J/mol".to_string())]), fallback: None };
+        let prefs = UnitPrefs { preset: Some(DisplayPreset::Engineering), quantities: BTreeMap::from([("molar_energy".to_string(), "J/mol".to_string())]), ..Default::default() };
         let (x, u) = shown(&a, &effective_units(&a.model, &HashMap::new(), &prefs), "h_m");
         assert_eq!(u, "J/mol");
         assert!((x - 2500.0 * m).abs() < 1e-6, "{x}");

@@ -13,8 +13,10 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   model, and a script without `$UnitSystem` run with `dfs`, is evaluated in
   SI (K, Pa, J, kg, m, s), which is coherent and absolute: no unit factors
   and no `abstemp` are needed. Values the script gives no unit are shown in
-  °C, bar, kJ/kg and kW (*Units > Engineering units where the script gives
-  none*, a new last step in the order of display units). Units from the
+  the new *display unit system* (SI, Engineering or Imperial; Engineering
+  by default: °C, bar, kJ/kg, kW), a new last step in the order of display
+  units; *Units > Show those variables in* toggles them between the display
+  unit system and the model units. Units from the
   script, presets and per-variable choices still take precedence. Projects
   keep the model unit system they were saved with, and scripts with a
   `$UnitSystem` line keep theirs; a script without one that relied on the
