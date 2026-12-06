@@ -6,6 +6,25 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-06
+
+### Added
+- **Report units**: the *Export report (PDF)* window has a *Units* choice,
+  *display units* (default) or *model units*. With model units every value
+  of the report is in the model's unit system (`$UnitSystem`), whatever the
+  Units menu sets.
+
+### Fixed
+- The report, the exported tables and the component panels now give every
+  quantity in the display units, also those that are no variable: component
+  results (specific work, isentropic outlet enthalpy, pressure drops,
+  temperature differences), the component streams tables (which were always
+  in bar, C, kJ/kg) and the CoolProp columns of the States table (s,
+  dT_sat). The axes and isobar labels of T-s and P-h plots are in the
+  display units too; they were in the model units.
+- The optimisation note of the report no longer repeats the optimum in
+  model units (the Optimum table gives it in the report's units).
+
 ## [1.7.2] - 2026-12-06
 
 ### Added
@@ -687,7 +706,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.7.2...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.7.3...HEAD
+[1.7.3]: https://github.com/dafer238/dfstudio/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/dafer238/dfstudio/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/dafer238/dfstudio/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/dafer238/dfstudio/compare/v1.6.1...v1.7.0

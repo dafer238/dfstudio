@@ -356,12 +356,26 @@ pub fn collect(src: &Source, inc: Include) -> Book {
                 }
                 if !r.streams.is_empty() {
                     use dfcore::props::Key;
+                    use dfcore::units::Dim;
+                    // in the units of the report (display or model), like the other tables
+                    let [um, up, ut, uh, us, ud] = [Dim::MASS_FLOW, Dim::PRESSURE, Dim::TEMP, Dim::SPEC_ENERGY, Dim::SPEC_ENTROPY, Dim::DENSITY].map(|d| inp.unit_of(d));
+                    let col = |n: &str, u: &dfcore::units::Unit| head(n, &u.symbol);
                     let mut s = Table::new(
                         format!("{}: streams", r.title),
-                        ["port", "state", "fluid", "m [kg/s]", "P [bar]", "T [C]", "h [kJ/kg]", "s [kJ/kg-K]", "x", "subcooling / superheat", "rho [kg/m3]", "cp [kJ/kg-K]"]
-                            .iter()
-                            .map(|x| x.to_string())
-                            .collect(),
+                        vec![
+                            "port".into(),
+                            "state".into(),
+                            "fluid".into(),
+                            col("m", &um),
+                            col("P", &up),
+                            col("T", &ut),
+                            col("h", &uh),
+                            col("s", &us),
+                            "x".into(),
+                            "subcooling / superheat".into(),
+                            col("rho", &ud),
+                            col("cp", &us),
+                        ],
                     );
                     for sr in &r.streams {
                         let st = &sr.st;
@@ -371,10 +385,10 @@ pub fn collect(src: &Source, inc: Include) -> Book {
                             Cell::Num { v: st.k as f64, text: st.k.to_string() },
                             Cell::text(st.fluid.clone().unwrap_or_else(|| "—".into())),
                         ];
-                        row.extend([st.m, st.p / 1e5, st.t - 273.15, st.h / 1e3, st.s / 1e3].map(Cell::num));
+                        row.extend([um.from_si(st.m), up.from_si(st.p), ut.from_si(st.t), uh.from_si(st.h), us.from_si(st.s)].map(Cell::num));
                         row.push(Cell::shown(&xq));
                         row.push(Cell::text(dt));
-                        row.extend([st.derived(Key::D), st.derived(Key::Cp) / 1e3].map(Cell::num));
+                        row.extend([ud.from_si(st.derived(Key::D)), us.from_si(st.derived(Key::Cp))].map(Cell::num));
                         s.rows.push(row);
                     }
                     sh.tables.push(s);

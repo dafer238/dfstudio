@@ -636,13 +636,23 @@ solved:
 8. **Components**: for each component, its streams, its results by
    section and its charts (T-s, T-Q, energy chain).
 
-The window sets the paper (A4, A3, A5, Letter, Legal), the orientation and
-the sections (all by default); the choices are kept with the project.
+The window sets the paper (A4, A3, A5, Letter, Legal), the orientation,
+the units and the sections (all by default); the choices are kept with the
+project. **Units** is either *display units* (default) or *model units*:
+- *display units*: every value as the app shows it (the Units menu: a unit
+  chosen for a variable, then for its quantity, the preset, the script's
+  unit, the display unit system). Quantities that are no variable
+  (component results such as specific work or pressure drops, the CoolProp
+  columns of the state tables, the axes of T-s and P-h plots) follow the
+  quantity choices, the preset and the display unit system.
+- *model units*: every value in the unit system of the model
+  (`$UnitSystem`), whatever the Units menu sets. Initial values stay in the
+  unit they were entered in.
 Sections follow one another without page breaks, so short ones share a
 page; long narrow tables (the variables) are set in two or three columns,
 and tables wider than the page are split into groups of columns that
-repeat the first one. Values are in the display units and decimals of the
-tables in the app, and variable names are typeset as on screen. Pages
+repeat the first one. Values have the decimals of the tables in the app
+(*View > Numbers*), and variable names are typeset as on screen. Pages
 carry the project name and *page / pages* at the foot. The cycle's
 *Export PDF report…* button (Diagram settings) still writes the one-page
 flowsheet report.
