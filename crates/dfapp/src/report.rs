@@ -445,7 +445,7 @@ impl Doc {
         for (i, p) in self.pdf.pages_mut().iter_mut().enumerate() {
             let y = h - m * 0.55;
             p.line([m, y - 9.0], [w - m, y - 9.0], 0.3, RULE);
-            p.text(m, y, 7.0, &format!("DeltaF Studio · {title}"), false, Align::Left, GREY);
+            p.text(m, y, 7.0, &format!("DeltaF Studio {} · {title}", env!("CARGO_PKG_VERSION")), false, Align::Left, GREY);
             p.text(w - m, y, 7.0, &format!("{} / {n}", i + 1), false, Align::Right, GREY);
         }
         self.pdf.finish()

@@ -1186,6 +1186,20 @@ pub fn state_table_with(d: &CycleDiagram, inp: &CycleInputs, num: fn(f64) -> Str
         }
         cols.push(("fluid".into(), String::new(), sts.iter().map(|s| s.fluid.clone().unwrap_or_else(|| "—".into())).collect()));
     }
+    // m, P, T, h, s, x first, in this order; the rest as they come
+    let lead: Vec<String> = [&b.m, &b.p, &b.t, &b.h, &b.s].iter().map(|x| x.as_deref().map(|x| inp.base_display(x)).unwrap_or_default()).collect();
+    let rank = |name: &str| -> usize {
+        if let Some(k) = lead.iter().position(|l| !l.is_empty() && l == name) {
+            return k;
+        }
+        match name {
+            "s" => 4,
+            "x" => 5,
+            _ if name == inp.base_display("x") => 5,
+            _ => 6,
+        }
+    };
+    cols.sort_by_key(|c| rank(&c.0));
     StateTable {
         heads: cols.iter().map(|c| (c.0.clone(), c.1.clone())).collect(),
         rows: states.iter().enumerate().map(|(i, k)| (*k, cols.iter().map(|c| c.2[i].clone()).collect())).collect(),
@@ -1332,11 +1346,6 @@ fn paint_comp(painter: &egui::Painter, c: &Comp, view: &View, line: Color32, sel
 }
 
 impl CycleUi {
-    /// Forget the undo history (another project was opened).
-    pub fn clear_history(&mut self) {
-        self.hist = History::default();
-    }
-
     /// Commit the current diagram to the history when it changed and no
     /// edit is in progress.
     fn track(&mut self, ctx: &egui::Context, d: &CycleDiagram) {
@@ -3225,20 +3234,20 @@ mod tests {
         let inp = CycleInputs { analysis: &a, display_units: &du, script: "" };
         let l3 = inp.state_lines(&d, 3);
         assert_eq!(l3, vec!["T = 550 C", "P = 150 bar", "h = 3450 kJ/kg", "m = 50 kg/s"]);
-        // state table: the chosen variables, then s, x, dT_sat, rho, cp from CoolProp
+        // state table: m, P, T, h, s, x first, then dT_sat, rho, cp from CoolProp
         let tab = state_table(&d, &inp);
         eprintln!("{}", tab.tsv());
         let col = |n: &str| tab.heads.iter().position(|h| h.0 == n).unwrap_or_else(|| panic!("{n}"));
         let row = |k: i64| &tab.rows.iter().find(|r| r.0 == k).unwrap().1;
         assert_eq!(tab.rows.len(), 4);
-        assert_eq!(&tab.heads[..3].iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), &["T", "P", "h"]);
+        assert_eq!(&tab.heads[..6].iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), &["m", "P", "T", "h", "s", "x"]);
         assert_eq!(row(3)[col("x")], "vapour");
         assert!(row(3)[col("dT_sat")].starts_with('+'));
         assert!(row(2)[col("dT_sat")].starts_with('-'));
         assert_eq!(row(3)[col("fluid")], "Water");
         let rho1: f64 = row(1)[col("rho")].parse().unwrap();
         assert!((900.0..1000.0).contains(&rho1), "{rho1}");
-        assert!(tab.tsv().starts_with("State\tT [C]\tP [bar]"));
+        assert!(tab.tsv().starts_with("State\tm [kg/s]\tP [bar]\tT [C]"), "{}", tab.tsv());
         let pdf = report_pdf(&d, &inp);
         assert!(pdf.starts_with(b"%PDF-1.4"));
         // the PDF follows the label settings: no state numbers, box style

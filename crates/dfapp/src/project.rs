@@ -3,7 +3,7 @@
 use crate::analysis::Analysis;
 use crate::app::Settings;
 use crate::plots::PlotsState;
-use crate::studies_ui::{GoalForm, OptForm, ParamTable};
+use crate::studies_ui::{GoalForm, OptForm, ParamTable, StudyResults};
 use dfcore::dffile::{Artifact, DfFile, Meta, Results, Table};
 use dfcore::UnitSystem;
 use std::collections::HashMap;
@@ -31,6 +31,8 @@ struct ProjectState {
     plots: PlotsState,
     cycle: crate::cycle::CycleDiagram,
     init: std::collections::BTreeMap<String, crate::analysis::InitEntry>,
+    /// Goal seek and optimisation results (absent in files before 1.7.2).
+    studies: StudyResults,
 }
 
 const PARAM_TABLE: &str = "Parametric";
@@ -45,9 +47,8 @@ fn param_table_name(k: usize) -> String {
     }
 }
 
-/// Build a project file from the current state.
-pub fn to_df(s: &Settings, analysis: Option<&Analysis>, files: &[Artifact], meta: &Meta) -> DfFile {
-    let st = ProjectState {
+fn project_state(s: &Settings, studies: &StudyResults) -> ProjectState {
+    ProjectState {
         unit_system: Some(s.unit_system.clone()),
         display_units: s.display_units.clone(),
         unit_prefs: s.unit_prefs.clone(),
@@ -61,7 +62,13 @@ pub fn to_df(s: &Settings, analysis: Option<&Analysis>, files: &[Artifact], meta
         plots: s.plots.clone(),
         cycle: s.cycle.clone(),
         init: s.init.clone(),
-    };
+        studies: studies.clone(),
+    }
+}
+
+/// Build a project file from the current state.
+pub fn to_df(s: &Settings, studies: &StudyResults, analysis: Option<&Analysis>, files: &[Artifact], meta: &Meta) -> DfFile {
+    let st = project_state(s, studies);
     let mut f = DfFile::new(s.text.clone());
     f.meta = meta.clone();
     f.project = serde_json::to_string_pretty(&st).ok();
@@ -95,8 +102,56 @@ pub fn to_df(s: &Settings, analysis: Option<&Analysis>, files: &[Artifact], meta
     f
 }
 
-/// Apply a project file to the application state. Returns the attached files.
-pub fn apply_df(f: DfFile, s: &mut Settings) -> Vec<Artifact> {
+/// Put the state that belongs to a project file back to that of a new
+/// project, so that nothing of the previous project remains when another
+/// one is started or opened. Preferences (live solve, time limit, plot
+/// style) are kept.
+pub fn reset(s: &mut Settings) {
+    s.text.clear();
+    s.unit_system = UnitSystem::si();
+    s.display_units.clear();
+    s.unit_prefs = crate::app::default_unit_prefs();
+    s.tables = vec![ParamTable::default()];
+    s.table_sel = 0;
+    s.goal = GoalForm::default();
+    s.opt = OptForm::default();
+    s.plots = PlotsState { style: std::mem::take(&mut s.plots.style), ..PlotsState::default() };
+    s.cycle = crate::cycle::CycleDiagram::default();
+    s.init.clear();
+}
+
+/// Fingerprint of what a save writes for the project at `path`: the script
+/// alone for a script file, otherwise the script, the project state, the
+/// parametric and study results and the attached files. The pan and zoom
+/// of the cycle diagram are left out (a view, not a change of the model).
+pub fn fingerprint(s: &Settings, studies: &StudyResults, files: &[Artifact]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.text.hash(&mut h);
+    if s.path.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e == "dfs" || e == "txt")) {
+        return h.finish();
+    }
+    let mut st = project_state(s, studies);
+    st.cycle.offset = [0.0; 2];
+    st.cycle.zoom = 1.0;
+    serde_json::to_string(&st).unwrap_or_default().hash(&mut h);
+    for t in &s.tables {
+        for r in &t.results {
+            r.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>()).hash(&mut h);
+        }
+        t.converged.hash(&mut h);
+    }
+    for f in files {
+        f.name.hash(&mut h);
+        f.data.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Apply a project file to the application state, after [`reset`]. Returns
+/// the attached files and the saved study results.
+pub fn apply_df(f: DfFile, s: &mut Settings) -> (Vec<Artifact>, StudyResults) {
+    reset(s);
     s.text = f.script;
     let st: ProjectState = f.project.as_deref().and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
     if let Some(u) = st.unit_system {
@@ -118,6 +173,7 @@ pub fn apply_df(f: DfFile, s: &mut Settings) -> Vec<Artifact> {
     s.cycle = st.cycle;
     s.cycle.migrate();
     s.init = st.init;
+    let studies = st.studies;
     // restore parametric results so plots show without re-running the tables
     for (k, t) in s.tables.iter_mut().enumerate() {
         let name = param_table_name(k);
@@ -133,7 +189,7 @@ pub fn apply_df(f: DfFile, s: &mut Settings) -> Vec<Artifact> {
             t.converged = (0..tab.rows).map(|r| conv_idx.map(|j| tab.data[r * ncol + j] != 0.0).unwrap_or(true)).collect();
         }
     }
-    f.files
+    (f.files, studies)
 }
 
 #[cfg(test)]
@@ -163,7 +219,7 @@ mod tests {
         assert_eq!(s.unit_prefs.display_system, Some(crate::units_ui::DisplayPreset::Engineering));
         let mut old = Settings { unit_system: UnitSystem::engineering(), unit_prefs: Default::default(), ..Settings::default() };
         old.text = "x = 1".into();
-        let f = to_df(&old, None, &[], &Meta::default());
+        let f = to_df(&old, &Default::default(), None, &[], &Meta::default());
         let mut s = Settings::default();
         apply_df(f, &mut s);
         assert_eq!(s.unit_system, UnitSystem::engineering());
@@ -227,7 +283,7 @@ mod tests {
         s.table_sel = 1;
         let a = run(Request { gen: 1, text: s.text.clone(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
         let files = vec![Artifact { name: "notes.txt".into(), data: b"hello".to_vec() }];
-        let mut f = to_df(&s, Some(&a), &files, &Meta::default());
+        let mut f = to_df(&s, &Default::default(), Some(&a), &files, &Meta::default());
         let dir = std::env::temp_dir().join("dfstudio-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rankine.df");
@@ -237,7 +293,7 @@ mod tests {
         assert!((r.get("eta_th").unwrap() - 0.3706).abs() < 1e-3);
         assert_eq!(r.units[r.names.iter().position(|n| n == "h[3]").unwrap()], "kJ/kg");
         let mut s2 = Settings { text: String::new(), ..Settings::default() };
-        let files2 = apply_df(g, &mut s2);
+        let (files2, _) = apply_df(g, &mut s2);
         assert_eq!(s2.text, s.text);
         assert_eq!(s2.display_units.get("t[3]").map(String::as_str), Some("K"));
         assert_eq!(s2.unit_prefs, s.unit_prefs);
@@ -251,5 +307,81 @@ mod tests {
         if let Ok(out) = std::env::var("DF_FILE_OUT") {
             std::fs::copy(&path, out).unwrap();
         }
+    }
+
+    /// Study results are saved with the project and come back with it; a
+    /// file without them opens with none, whatever was on screen before.
+    #[test]
+    fn study_results_bound_to_file() {
+        let s = Settings::default();
+        let r = StudyResults {
+            opt_msg: "Best point after 12 evaluations".into(),
+            opt: Some(crate::studies_ui::OptOutcome { best: vec![2.0], objective: 0.4, history: vec![0.3, 0.4], evaluations: 12, message: "ok".into() }),
+            opt_vars: vec!["x".into()],
+            goal: Some(vec![("y".into(), 1.5)]),
+            ..Default::default()
+        };
+        let f = to_df(&s, &r, None, &[], &Meta::default());
+        let g = DfFile::from_bytes(&f.to_bytes().unwrap()).unwrap();
+        let mut s2 = Settings::default();
+        let (_, r2) = apply_df(g, &mut s2);
+        assert_eq!(r2, r);
+        // an older file (no studies) opens with none
+        let mut old = DfFile::new("x = 1".to_string());
+        old.project = Some(r#"{"live_solve":true}"#.into());
+        let (_, r3) = apply_df(old, &mut s2);
+        assert_eq!(r3, StudyResults::default());
+    }
+
+    /// Opening a file leaves nothing of the previous project: a file
+    /// without a cycle diagram, plots or tables opens with none.
+    #[test]
+    fn open_resets_previous_project() {
+        let mut s = Settings::default();
+        s.cycle.title = "previous".into();
+        s.cycle.next_id = 7;
+        s.plots.sel = 2;
+        s.tables[0].inputs = vec!["x".into()];
+        s.opt.objective = "eta".into();
+        s.init.insert("x".into(), Default::default());
+        let f = DfFile::new("y = 2".to_string());
+        apply_df(f, &mut s);
+        assert_eq!(s.text, "y = 2");
+        assert!(s.cycle.title.is_empty() && s.cycle.comps.is_empty());
+        assert!(s.plots.plots.is_empty() && s.plots.sel == 0);
+        assert!(s.tables.len() == 1 && s.tables[0].inputs.is_empty());
+        assert!(s.opt.objective.is_empty());
+        assert!(s.init.is_empty());
+    }
+
+    /// The fingerprint follows every saved change, and not the pan and zoom
+    /// of the diagram.
+    #[test]
+    fn fingerprint_follows_saved_state() {
+        let mut s = Settings::default();
+        s.path = Some("a.df".into());
+        let r = StudyResults::default();
+        let h0 = fingerprint(&s, &r, &[]);
+        s.cycle.zoom = 2.5;
+        s.cycle.offset = [10.0, -4.0];
+        assert_eq!(fingerprint(&s, &r, &[]), h0);
+        s.cycle.title = "Rankine".into();
+        let h1 = fingerprint(&s, &r, &[]);
+        assert_ne!(h1, h0);
+        s.cycle.title.clear();
+        assert_eq!(fingerprint(&s, &r, &[]), h0, "undoing a change is no change");
+        let r2 = StudyResults { opt_msg: "done".into(), ..Default::default() };
+        assert_ne!(fingerprint(&s, &r2, &[]), h0);
+        s.tables[0].results = vec![Some(vec![1.0])];
+        assert_ne!(fingerprint(&s, &r, &[]), h0);
+        s.tables[0].results.clear();
+        assert_ne!(fingerprint(&s, &r, &[Artifact { name: "a.txt".into(), data: vec![1] }]), h0);
+        // a script file saves the script alone
+        s.path = Some("a.dfs".into());
+        let h2 = fingerprint(&s, &r, &[]);
+        s.cycle.title = "Rankine".into();
+        assert_eq!(fingerprint(&s, &r, &[]), h2);
+        s.text.push_str("\nz = 3");
+        assert_ne!(fingerprint(&s, &r, &[]), h2);
     }
 }
