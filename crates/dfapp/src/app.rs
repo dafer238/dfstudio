@@ -304,11 +304,30 @@ impl Default for Settings {
     }
 }
 
+/// An action that replaces or closes the project on screen, asked for while
+/// it has unsaved changes.
+#[derive(Clone)]
+enum Pending {
+    New,
+    Open,
+    /// A file dropped onto the window.
+    Path(PathBuf),
+    /// File > Open recent.
+    Recent(PathBuf),
+    Example,
+    Close,
+}
+
 pub struct DfApp {
     pub s: Settings,
     /// The project differs from its last save (or, for a new project, from
     /// an empty one): `*` in the title and a note in the status bar.
     modified: bool,
+    /// Action waiting for an answer to "save the changes?" (Save, Don't
+    /// save, Cancel).
+    pending: Option<Pending>,
+    /// The window may close (the changes were saved or discarded).
+    allow_close: bool,
     /// Generation of the first analysis request of the project on screen:
     /// results of older requests (of the previous project) are dropped.
     doc_gen: u64,
@@ -406,6 +425,8 @@ impl DfApp {
         let mut app = DfApp {
             s,
             modified: false,
+            pending: None,
+            allow_close: false,
             doc_gen: 0,
             worker: Worker::new(cc.egui_ctx.clone()),
             analysis: None,
@@ -586,6 +607,78 @@ impl DfApp {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
+    /// Do `act`, which replaces or closes the project, at once when the
+    /// project has no unsaved changes; otherwise ask first (see
+    /// [`Self::unsaved_window`]).
+    fn request(&mut self, act: Pending) {
+        self.modified = self.state_hash() != self.saved_hash;
+        if self.modified {
+            self.pending = Some(act);
+        } else {
+            self.perform(act);
+        }
+    }
+
+    fn perform(&mut self, act: Pending) {
+        match act {
+            Pending::New => self.new_project(),
+            Pending::Open => self.open(),
+            Pending::Path(p) => {
+                self.load_path(p);
+            }
+            Pending::Recent(p) => self.open_recent(p),
+            Pending::Example => self.load_example(),
+            Pending::Close => {
+                self.allow_close = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// "Save the changes?" before an action that would lose them: Save
+    /// (then the action, if the save succeeded), Don't save (the action)
+    /// or Cancel (nothing).
+    fn unsaved_window(&mut self, ctx: &egui::Context) {
+        let Some(act) = self.pending.clone() else { return };
+        let name = self.s.path.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "untitled".into());
+        let what = match &act {
+            Pending::New => "starting a new project",
+            Pending::Open | Pending::Path(_) | Pending::Recent(_) | Pending::Example => "opening another file",
+            Pending::Close => "closing",
+        };
+        let (mut save, mut discard, mut cancel) = (false, false, false);
+        egui::Modal::new(egui::Id::unique("unsaved_changes")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Unsaved changes");
+            ui.add_space(4.0);
+            ui.label(format!("Save the changes to {name} before {what}?"));
+            ui.label(RichText::new("Changes that are not saved are lost.").weak());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save = ui.button(RichText::new("Save").strong()).clicked();
+                discard = ui.button("Don't save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.pending = None;
+        } else if discard {
+            self.pending = None;
+            self.perform(act);
+        } else if save {
+            self.pending = None;
+            self.save(false);
+            // a save that failed or whose dialog was cancelled keeps the
+            // project and its changes
+            if self.state_hash() == self.saved_hash {
+                self.perform(act);
+            }
+        }
+    }
+
     /// Mark the project as saved as it is now (after a save or a load).
     fn mark_saved(&mut self) {
         self.saved_hash = self.state_hash();
@@ -727,7 +820,7 @@ impl DfApp {
             ui.close();
         }
         if let Some(p) = pick {
-            self.open_recent(p);
+            self.request(Pending::Recent(p));
         }
     }
 
@@ -2488,21 +2581,29 @@ impl eframe::App for DfApp {
             self.save(false);
         }
         if ctrl_o {
-            self.open();
+            self.request(Pending::Open);
         }
         if ctrl_n {
-            self.new_project();
+            self.request(Pending::New);
         }
+        // closing the window with unsaved changes asks first
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.request(Pending::Close);
+            if self.pending.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+        self.unsaved_window(&ctx);
         self.track_changes(&ctx, false);
 
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if crate::icons::menu_item(ui, "new", "New", "Ctrl+N").clicked() {
-                        self.new_project();
+                        self.request(Pending::New);
                     }
                     if crate::icons::menu_item(ui, "open", "Open…", "Ctrl+O").clicked() {
-                        self.open();
+                        self.request(Pending::Open);
                     }
                     ui.add_enabled_ui(!self.recent.files.is_empty(), |ui| {
                         ui.menu_image_text_button(crate::icons::image(ui, "open", 14.0), "Open recent", |ui| self.recent_menu(ui))
@@ -2528,7 +2629,7 @@ impl eframe::App for DfApp {
                     }
                     ui.separator();
                     if crate::icons::menu_item(ui, "example", "Load example…", "").on_hover_text("Open a model from the examples folder").clicked() {
-                        self.load_example();
+                        self.request(Pending::Example);
                     }
                 });
                 ui.menu_button("Edit", |ui| {
@@ -2958,7 +3059,7 @@ impl eframe::App for DfApp {
         self.report_window(&ctx);
         // drag and drop a project or script onto the window
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) {
-            self.load_path(p);
+            self.request(Pending::Path(p));
         }
 
         let us = self.analysis.as_ref().map(|a| a.model.unit_system.clone()).unwrap_or_else(|| self.s.unit_system.clone());

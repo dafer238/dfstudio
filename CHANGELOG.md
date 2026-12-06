@@ -15,6 +15,10 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   writes (script, settings, studies and results, plots, cycle diagram,
   attached files); panning and zooming the diagram do not count, and undoing
   back to the saved state clears the mark.
+- **Save before losing changes**: *File > New*, *Open*, *Open recent*,
+  *Load example*, dropping a file on the window and closing the window ask
+  first while there are unsaved changes: *Save* (then go on, if the save
+  succeeded), *Don't save* or *Cancel* (also Esc).
 - Goal seek and optimisation results (values, history, result lines) are
   saved in the `.df` file and restored when it is opened.
 - The PDF report footer shows the version of DeltaF Studio that wrote it.

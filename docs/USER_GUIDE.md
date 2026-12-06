@@ -1024,6 +1024,10 @@ script, settings, studies and their results, plots, the cycle diagram or
 the attached files; panning and zooming the diagram do not count), the
 title bar shows `*` after the file name and the status bar shows
 *Unsaved changes* in orange. Undoing back to the saved state clears them.
+*File > New*, *Open*, *Open recent*, *Load example*, dropping a file on
+the window and closing the window ask first while there are unsaved
+changes: *Save* (then go on, if the save succeeded), *Don't save*, or
+*Cancel* (Esc) to stay with the project.
 
 **One project at a time.** *File > New* and opening a file replace
 everything of the previous project: a file opens with its own goal seek and
