@@ -51,7 +51,7 @@ fn report(args: &[String]) -> std::process::ExitCode {
         }
     };
     let mut s = app::Settings::default();
-    project::apply_df(f, &mut s);
+    let _ = project::apply_df(f, &mut s);
     let a = analysis::run(analysis::Request {
         gen: 1,
         text: s.text.clone(),
@@ -120,7 +120,7 @@ fn write_examples(args: &[String]) -> i32 {
             }
         }
         let p = dir.join(format!("{}.df", t.name));
-        match project::to_df(&s, Some(&a), &[], &Default::default()).save(&p) {
+        match project::to_df(&s, &Default::default(), Some(&a), &[], &Default::default()).save(&p) {
             Ok(()) => println!("wrote {}", p.display()),
             Err(e) => {
                 eprintln!("{}: {e}", p.display());

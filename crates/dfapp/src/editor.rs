@@ -341,6 +341,14 @@ impl Editor {
         }
     }
 
+    /// Forget the undo history (another project was started or opened).
+    pub fn clear_history(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.te_id else { return };
+        let Some(mut st) = egui::TextEdit::load_state(ctx, id) else { return };
+        st.set_undoer(Default::default());
+        st.store(ctx, id);
+    }
+
     /// Record the current text as an undo point before a programmatic change
     /// (formatting), so that Undo restores it.
     pub fn checkpoint(&mut self, ctx: &egui::Context, text: &str) {

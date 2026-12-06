@@ -182,6 +182,41 @@ enum JobResult {
     Opt(Result<OptResult, String>, f64),
 }
 
+/// Result of an optimisation, as shown in the Optimization tab and saved in
+/// the project file (the full solution at the optimum is not kept).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OptOutcome {
+    pub best: Vec<f64>,
+    pub objective: f64,
+    /// Best objective after each evaluation.
+    pub history: Vec<f64>,
+    pub evaluations: usize,
+    pub message: String,
+}
+
+impl From<OptResult> for OptOutcome {
+    fn from(r: OptResult) -> Self {
+        OptOutcome { best: r.best, objective: r.objective, history: r.history, evaluations: r.evaluations, message: r.message }
+    }
+}
+
+/// Results of the goal seek and optimisation studies of a project, with
+/// their result lines: saved in the project file so that they belong to the
+/// file they were computed for (absent in files before 1.7.2).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StudyResults {
+    pub param_msg: String,
+    pub goal_msg: String,
+    /// Varied variables and their values (model units).
+    pub goal: Option<Vec<(String, f64)>>,
+    pub opt_msg: String,
+    pub opt: Option<OptOutcome>,
+    /// Decision variables of `opt`, in the order of its `best` values.
+    pub opt_vars: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct StudiesUi {
     rx: Option<Receiver<JobResult>>,
@@ -198,7 +233,7 @@ pub struct StudiesUi {
     pub goal_result: Option<Vec<(String, f64)>>,
     /// values the user asked to write into the script: (variable, model value)
     pub apply_request: Option<Vec<(String, f64)>>,
-    pub opt_result: Option<OptResult>,
+    pub opt_result: Option<OptOutcome>,
     pub opt_units: Vec<String>,
     new_rows: usize,
 }
@@ -230,6 +265,26 @@ fn var_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, mode
 }
 
 impl StudiesUi {
+    /// The results to save with the project.
+    pub fn results(&self) -> StudyResults {
+        StudyResults {
+            param_msg: self.param_msg.clone(),
+            goal_msg: self.goal_msg.clone(),
+            goal: self.goal_result.clone(),
+            opt_msg: self.opt_msg.clone(),
+            opt: self.opt_result.clone(),
+            opt_vars: self.opt_units.clone(),
+        }
+    }
+
+    /// Forget everything of the previous project (a study still running
+    /// is abandoned: its result is dropped) and show `r`, the results saved
+    /// with the project being opened.
+    pub fn restore(&mut self, r: StudyResults) {
+        *self =
+            StudiesUi { param_msg: r.param_msg, goal_msg: r.goal_msg, goal_result: r.goal, opt_msg: r.opt_msg, opt_result: r.opt, opt_units: r.opt_vars, ..StudiesUi::default() };
+    }
+
     /// Shows the result of writing values into the script below the study
     /// that asked for it.
     pub fn set_apply_msg(&mut self, msg: String) {
@@ -261,7 +316,7 @@ impl StudiesUi {
                 JobResult::Goal(Err(e), _, _) => self.goal_msg = format!("Goal seek: {e}"),
                 JobResult::Opt(Ok(o), ms) => {
                     self.opt_msg = format!("Best point after {} evaluations ({:.0} ms)", o.evaluations, ms);
-                    self.opt_result = Some(o);
+                    self.opt_result = Some(o.into());
                 }
                 JobResult::Opt(Err(e), _) => self.opt_msg = format!("Optimisation: {e}"),
             }

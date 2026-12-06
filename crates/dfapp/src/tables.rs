@@ -93,7 +93,7 @@ pub struct Source<'a> {
     pub init: &'a std::collections::BTreeMap<String, crate::analysis::InitEntry>,
     pub tables: &'a [crate::studies_ui::ParamTable],
     pub opt: &'a crate::studies_ui::OptForm,
-    pub opt_result: Option<&'a dfcore::studies::OptResult>,
+    pub opt_result: Option<&'a crate::studies_ui::OptOutcome>,
     /// Decision variables of the last optimisation run.
     pub opt_vars: &'a [String],
     /// Varied variables of the last goal seek and their values (model units).
@@ -360,7 +360,7 @@ pub fn collect(src: &Source, inc: Include) -> Book {
                     use dfcore::props::Key;
                     let mut s = Table::new(
                         format!("{}: streams", r.title),
-                        ["port", "state", "fluid", "m [kg/s]", "T [C]", "P [bar]", "h [kJ/kg]", "s [kJ/kg-K]", "x", "subcooling / superheat", "rho [kg/m3]", "cp [kJ/kg-K]"]
+                        ["port", "state", "fluid", "m [kg/s]", "P [bar]", "T [C]", "h [kJ/kg]", "s [kJ/kg-K]", "x", "subcooling / superheat", "rho [kg/m3]", "cp [kJ/kg-K]"]
                             .iter()
                             .map(|x| x.to_string())
                             .collect(),
@@ -373,7 +373,7 @@ pub fn collect(src: &Source, inc: Include) -> Book {
                             Cell::Num { v: st.k as f64, text: st.k.to_string() },
                             Cell::text(st.fluid.clone().unwrap_or_else(|| "—".into())),
                         ];
-                        row.extend([st.m, st.t - 273.15, st.p / 1e5, st.h / 1e3, st.s / 1e3].map(Cell::num));
+                        row.extend([st.m, st.p / 1e5, st.t - 273.15, st.h / 1e3, st.s / 1e3].map(Cell::num));
                         row.push(Cell::shown(&xq));
                         row.push(Cell::text(dt));
                         row.extend([st.derived(Key::D), st.derived(Key::Cp) / 1e3].map(Cell::num));
@@ -722,7 +722,7 @@ mod tests {
                 s.opt.method = spec.method;
                 s.opt.vars = vec![(name.clone(), crate::numfmt::fmt(mu.convert(0.8 * x0, &d)), crate::numfmt::fmt(mu.convert(1.2 * x0, &d)))];
                 opt_vars.push(name);
-                dfcore::studies::optimize(m, &spec, &Default::default(), Some(&sol.x)).ok()
+                dfcore::studies::optimize(m, &spec, &Default::default(), Some(&sol.x)).ok().map(crate::studies_ui::OptOutcome::from)
             });
             let role = |_: usize| "calc";
             let src = Source {

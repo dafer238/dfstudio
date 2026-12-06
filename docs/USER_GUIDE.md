@@ -1019,6 +1019,18 @@ last change. It is off for files you open (so opening a reference model never
 modifies it) and switched on for a new project after its first *Save as*.
 The status bar shows *auto save* when it is active.
 
+**Unsaved changes.** While the project differs from its last save (the
+script, settings, studies and their results, plots, the cycle diagram or
+the attached files; panning and zooming the diagram do not count), the
+title bar shows `*` after the file name and the status bar shows
+*Unsaved changes* in orange. Undoing back to the saved state clears them.
+
+**One project at a time.** *File > New* and opening a file replace
+everything of the previous project: a file opens with its own goal seek and
+optimisation results, plots, parametric results and cycle diagram, and with
+none of them if it has none. Goal seek and optimisation results are saved in
+the `.df` (from 1.7.2).
+
 **Project files** (*File > Project files…*): attach data, images or
 references to a `.df`; they travel with it.
 

@@ -306,7 +306,12 @@ impl Default for Settings {
 
 pub struct DfApp {
     pub s: Settings,
-    dirty: bool,
+    /// The project differs from its last save (or, for a new project, from
+    /// an empty one): `*` in the title and a note in the status bar.
+    modified: bool,
+    /// Generation of the first analysis request of the project on screen:
+    /// results of older requests (of the previous project) are dropped.
+    doc_gen: u64,
     worker: Worker,
     pub analysis: Option<Arc<Analysis>>,
     gen: u64,
@@ -351,10 +356,11 @@ pub struct DfApp {
     auto_save: bool,
     /// Project started from scratch and never saved.
     fresh: bool,
-    /// Hash of the project state at the last save or load.
+    /// Fingerprint of the project at the last save or load.
     saved_hash: u64,
     /// Last time the project state differed from the saved one.
     changed_at: Option<Instant>,
+    /// Last comparison of the project with the saved one.
     last_check: Option<Instant>,
     ctx: egui::Context,
     /// Last known value of every variable that has been solved (canonical
@@ -399,7 +405,8 @@ impl DfApp {
         };
         let mut app = DfApp {
             s,
-            dirty: false,
+            modified: false,
+            doc_gen: 0,
             worker: Worker::new(cc.egui_ctx.clone()),
             analysis: None,
             gen: 0,
@@ -451,9 +458,14 @@ impl DfApp {
                 app.load_path(PathBuf::from(f));
             }
             None => {
-                // a restored session without a file is work from scratch
+                // a restored session without a file is work from scratch:
+                // unsaved if it holds anything
                 app.fresh = app.s.path.is_none();
                 app.saved_hash = app.state_hash();
+                if app.fresh && (!app.s.text.trim().is_empty() || !app.s.cycle.comps.is_empty()) {
+                    app.saved_hash = app.saved_hash.wrapping_add(1);
+                }
+                app.track_changes(&cc.egui_ctx.clone(), true);
                 app.submit(app.s.live_solve)
             }
         }
@@ -541,42 +553,67 @@ impl DfApp {
         })
     }
 
-    /// Hash of everything a save writes (script, settings, studies, plots, diagram).
+    /// Fingerprint of everything a save writes (script, settings, studies
+    /// and their results, plots, diagram, attached files).
     fn state_hash(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_string(&self.s).unwrap_or_default().hash(&mut h);
-        self.files.len().hash(&mut h);
-        h.finish()
+        crate::project::fingerprint(&self.s, &self.studies.results(), &self.files)
     }
 
-    /// Auto save: once a second, compare the project state with the saved
-    /// one; save when it has been unchanged for 3 s after an edit.
-    fn auto_save_tick(&mut self, ctx: &egui::Context) {
-        if !self.auto_save || self.s.path.is_none() {
+    /// A few times a second (every frame with `now`), compare the project
+    /// with the saved one: sets `modified`, and with File > Auto save,
+    /// saves once the project has been unchanged for 3 s after an edit.
+    fn track_changes(&mut self, ctx: &egui::Context, now: bool) {
+        let t = Instant::now();
+        if !now && self.last_check.is_some_and(|c| t - c < Duration::from_millis(250)) {
+            ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
-        let now = Instant::now();
-        if self.last_check.is_some_and(|t| now - t < Duration::from_secs(1)) {
-            ctx.request_repaint_after(Duration::from_secs(1));
-            return;
-        }
-        self.last_check = Some(now);
-        let h = self.state_hash();
-        if h == self.saved_hash {
+        self.last_check = Some(t);
+        self.modified = self.state_hash() != self.saved_hash;
+        if !self.modified || !self.auto_save || self.s.path.is_none() {
             self.changed_at = None;
             return;
         }
         match self.changed_at {
-            None => self.changed_at = Some(now),
-            Some(t) if now - t >= Duration::from_secs(3) && self.last_edit.is_none() => {
+            None => self.changed_at = Some(t),
+            Some(c) if t - c >= Duration::from_secs(3) && self.last_edit.is_none() => {
                 self.save(false);
                 self.status = format!("Auto-saved {}", self.status.trim_start_matches("Saved "));
                 self.changed_at = None;
             }
             _ => {}
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Mark the project as saved as it is now (after a save or a load).
+    fn mark_saved(&mut self) {
+        self.saved_hash = self.state_hash();
+        self.modified = false;
+        self.changed_at = None;
+    }
+
+    /// Forget everything that belongs to the project on screen (script,
+    /// studies and their results, plots, diagram, attached files, undo
+    /// histories, warm start), before another one is started or opened.
+    fn reset_document(&mut self) {
+        self.reset_warm(None);
+        crate::project::reset(&mut self.s);
+        self.studies.restore(Default::default());
+        self.cycle = CycleUi::default();
+        self.plots = PlotsUi::default();
+        let ctx = self.ctx.clone();
+        self.editor.clear_history(&ctx);
+        self.files.clear();
+        self.meta = Meta::default();
+        self.analysis = None;
+        self.doc_gen = self.gen + 1;
+        self.focus = None;
+        self.deps = None;
+        self.solve_help = None;
+        self.init_edit = None;
+        self.export = None;
+        self.fig_export = None;
     }
 
     /// Format the script (an undo point is recorded first).
@@ -586,7 +623,6 @@ impl DfApp {
             let ctx = self.ctx.clone();
             self.editor.checkpoint(&ctx, &self.s.text);
             self.s.text = f;
-            self.dirty = true;
             self.last_edit = Some(Instant::now());
         }
     }
@@ -599,7 +635,6 @@ impl DfApp {
             let ctx = self.ctx.clone();
             self.editor.checkpoint(&ctx, &self.s.text);
             self.s.text = f;
-            self.dirty = true;
             self.last_edit = Some(Instant::now());
             self.status = match to {
                 Separators::Point => "Converted to decimal points and ',' separators".into(),
@@ -610,14 +645,11 @@ impl DfApp {
 
     fn undo_redo(&mut self, redo: bool) {
         if self.tab == Tab::Cycle {
-            if self.cycle.undo_redo(&mut self.s.cycle, redo) {
-                self.dirty = true;
-            }
+            self.cycle.undo_redo(&mut self.s.cycle, redo);
             return;
         }
         let ctx = self.ctx.clone();
         if self.editor.history(&ctx, &mut self.s.text, redo) {
-            self.dirty = true;
             self.last_edit = Some(Instant::now());
         }
     }
@@ -646,29 +678,22 @@ impl DfApp {
         }
     }
 
+    /// File > New: an empty project with the default units (SI model
+    /// units, Engineering display units); nothing of the previous project
+    /// remains.
     fn new_project(&mut self) {
-        self.reset_warm(None);
-        self.s.init.clear();
-        self.s.text.clear();
-        // a new model starts from the default units: SI model units,
-        // Engineering display units
-        self.s.unit_system = UnitSystem::si();
-        self.s.unit_prefs = default_unit_prefs();
-        self.s.display_units.clear();
-        self.cycle.clear_history();
+        self.reset_document();
         self.s.path = None;
-        self.files.clear();
-        self.meta = Meta::default();
-        self.dirty = false;
         self.fresh = true;
         self.auto_save = false;
-        self.saved_hash = self.state_hash();
+        self.mark_saved();
+        self.status = "New project".into();
         self.submit(false);
     }
 
     fn title(&self) -> String {
         let name = self.s.path.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "untitled".into());
-        format!("DeltaF Studio — {}{}", name, if self.dirty { " *" } else { "" })
+        format!("DeltaF Studio — {}{}", name, if self.modified { " *" } else { "" })
     }
 
     // ------------------------------------------------------------ files
@@ -742,8 +767,12 @@ impl DfApp {
                 }
             }
             None => {
-                self.s.text = EXAMPLE.into();
+                self.reset_document();
                 self.s.path = None;
+                self.fresh = true;
+                self.auto_save = false;
+                self.mark_saved();
+                self.s.text = EXAMPLE.into();
                 self.status = "No examples folder found: loaded the built-in Rankine example".into();
                 self.submit(self.s.live_solve);
             }
@@ -751,6 +780,8 @@ impl DfApp {
     }
 
     /// Open a `.df` project (recognised by its signature) or a text script.
+    /// Nothing of the project on screen remains: what the file does not
+    /// hold (studies, results, plots, diagram) starts empty.
     pub fn load_path(&mut self, p: PathBuf) -> bool {
         let bytes = match std::fs::read(&p) {
             Ok(b) => b,
@@ -762,10 +793,13 @@ impl DfApp {
         if dfcore::dffile::is_df(&bytes) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("df")) {
             match DfFile::from_bytes(&bytes) {
                 Ok(f) => {
+                    self.reset_document();
                     self.meta = f.meta.clone();
                     self.reset_warm(f.results.as_ref());
                     let n_unknown = f.unknown.len();
-                    self.files = crate::project::apply_df(f, &mut self.s);
+                    let (files, studies) = crate::project::apply_df(f, &mut self.s);
+                    self.files = files;
+                    self.studies.restore(studies);
                     self.status = format!(
                         "Opened project {} ({} attached file{}){}",
                         p.display(),
@@ -783,11 +817,8 @@ impl DfApp {
             // EES model: binary (equations + Variable Information) or text
             match dfcore::ees::read(&bytes) {
                 Ok(e) => {
-                    self.reset_warm(None);
-                    self.s.init.clear();
+                    self.reset_document();
                     self.s.text = e.to_script();
-                    self.files.clear();
-                    self.meta = Meta::default();
                     self.status = if e.version.is_empty() {
                         format!("Opened EES text file {}", p.display())
                     } else {
@@ -804,22 +835,16 @@ impl DfApp {
                 }
             }
         } else {
-            self.reset_warm(None);
-            self.s.init.clear();
+            self.reset_document();
             self.s.text = String::from_utf8_lossy(&bytes).to_string();
-            self.files.clear();
-            self.meta = Meta::default();
             self.status = format!("Opened {}", p.display());
         }
         self.recent.push(&p);
         self.s.path = Some(p);
-        self.dirty = false;
-        self.analysis = None;
-        self.cycle.clear_history();
         // opened files are not auto-saved unless asked (File > Auto save)
         self.auto_save = false;
         self.fresh = false;
-        self.saved_hash = self.state_hash();
+        self.mark_saved();
         self.submit(self.s.live_solve);
         true
     }
@@ -856,7 +881,7 @@ impl DfApp {
         let r = if is_script(&p) {
             std::fs::write(&p, &self.s.text).map_err(|e| e.to_string())
         } else {
-            let mut f = crate::project::to_df(&self.s, self.analysis.as_deref(), &self.files, &self.meta);
+            let mut f = crate::project::to_df(&self.s, &self.studies.results(), self.analysis.as_deref(), &self.files, &self.meta);
             let r = f.save(&p);
             self.meta = f.meta;
             r
@@ -866,13 +891,12 @@ impl DfApp {
                 self.status = format!("Saved {}", p.display());
                 self.recent.push(&p);
                 self.s.path = Some(p);
-                self.dirty = false;
                 if self.fresh {
                     // first save of a project started from scratch
                     self.fresh = false;
                     self.auto_save = true;
                 }
-                self.saved_hash = self.state_hash();
+                self.mark_saved();
             }
             Err(e) => self.status = format!("Cannot save: {e}"),
         }
@@ -1426,7 +1450,6 @@ impl DfApp {
                                     let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
                                     self.files.retain(|f| f.name != name);
                                     self.files.push(Artifact { name, data });
-                                    self.dirty = true;
                                 }
                                 Err(e) => self.status = format!("Cannot read {}: {e}", p.display()),
                             }
@@ -1459,7 +1482,6 @@ impl DfApp {
             });
             if let Some(i) = remove {
                 self.files.remove(i);
-                self.dirty = true;
             }
         });
         self.show_files = open;
@@ -2062,7 +2084,6 @@ impl DfApp {
         }
         if changed {
             self.s.init.retain(|_, e| !e.is_empty());
-            self.dirty = true;
             self.submit(self.s.live_solve);
         }
         if let Some(s) = status {
@@ -2383,7 +2404,6 @@ impl DfApp {
                         let ctx = self.ctx.clone();
                         self.editor.checkpoint(&ctx, &self.s.text);
                         self.s.text = t;
-                        self.dirty = true;
                         self.last_edit = Some(Instant::now());
                     }
                 });
@@ -2416,7 +2436,7 @@ impl eframe::App for DfApp {
         crate::varname::set_style(self.s.var_names, self.s.var_names_both, self.s.unit_style);
         crate::numfmt::set_decimals(self.s.decimals);
         if let Some(a) = self.worker.poll() {
-            if a.gen == self.gen || a.explicit_solve || self.analysis.is_none() {
+            if a.gen >= self.doc_gen && (a.gen == self.gen || a.explicit_solve || self.analysis.is_none()) {
                 if a.explicit_solve {
                     if let Some(sol) = &a.solution {
                         self.status = sol.message.clone();
@@ -2473,7 +2493,7 @@ impl eframe::App for DfApp {
         if ctrl_n {
             self.new_project();
         }
-        self.auto_save_tick(&ctx);
+        self.track_changes(&ctx, false);
 
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -2767,6 +2787,10 @@ impl eframe::App for DfApp {
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if self.modified {
+                    ui.label(RichText::new("Unsaved changes").strong().color(Color32::from_rgb(230, 140, 30)))
+                        .on_hover_text("The project differs from its last save (File > Save, Ctrl+S)");
+                }
                 if self.auto_save && self.s.path.is_some() {
                     ui.label(RichText::new("auto save").small().color(Color32::from_rgb(80, 170, 90))).on_hover_text("File > Auto save");
                 }
@@ -2823,7 +2847,6 @@ impl eframe::App for DfApp {
                         let fh = an.as_deref().and_then(|a| self.focus_hl(a));
                         let ectx = EditorContext { analysis: an.as_deref(), focus: fh.as_ref() };
                         if self.editor.show(ui, &mut self.s.text, &ectx) {
-                            self.dirty = true;
                             self.last_edit = Some(Instant::now());
                             ctx.request_repaint_after(Duration::from_millis(130));
                         }
@@ -2864,7 +2887,6 @@ impl eframe::App for DfApp {
                                         t => t,
                                     };
                                 }
-                                self.dirty = true;
                             }
                         }
                         AnaView::Optimization => {
@@ -2898,7 +2920,6 @@ impl eframe::App for DfApp {
                     let ctx = self.ctx.clone();
                     self.editor.checkpoint(&ctx, &self.s.text);
                     self.s.text = t;
-                    self.dirty = true;
                     self.last_edit = Some(Instant::now());
                 }
             }
@@ -2911,7 +2932,6 @@ impl eframe::App for DfApp {
                         self.status = format!("Script updated: {}", lines.join("; "));
                         let msg = self.status.clone();
                         self.studies.set_apply_msg(msg);
-                        self.dirty = true;
                         self.submit(true);
                     }
                     Err(e) => self.studies.set_apply_msg(format!("Apply: {e}")),

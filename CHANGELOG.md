@@ -6,6 +6,31 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-06
+
+### Added
+- **Unsaved changes indicator**: while the project differs from its last
+  save, the title bar shows `*` after the file name and the status bar shows
+  *Unsaved changes* in orange. The comparison covers everything a save
+  writes (script, settings, studies and results, plots, cycle diagram,
+  attached files); panning and zooming the diagram do not count, and undoing
+  back to the saved state clears the mark.
+- Goal seek and optimisation results (values, history, result lines) are
+  saved in the `.df` file and restored when it is opened.
+- The PDF report footer shows the version of DeltaF Studio that wrote it.
+
+### Changed
+- State tables (cycle States table, component streams, exported tables)
+  start with m, P, T, h, s, x, followed by the other columns as before.
+
+### Fixed
+- Opening a file or starting a new project no longer keeps anything of the
+  previous project: optimisation and goal seek results, the cycle diagram,
+  plots, parametric tables, initial values, editor and diagram undo
+  histories and the warm start are reset, then filled from the opened file
+  only. A study or solve still running for the previous project is
+  discarded.
+
 ## [1.7.1] - 2026-12-05
 
 ### Changed

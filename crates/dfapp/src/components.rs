@@ -1625,19 +1625,19 @@ pub fn show_report(ui: &mut egui::Ui, r: &Report, view: Option<usize>, diag: &mu
         ui.strong("Streams");
         egui::ScrollArea::horizontal().id_salt(("sh", salt)).show(ui, |ui| {
             egui::Grid::new(("streams", salt)).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                for h in ["port", "state", "fluid", "m", "T", "P", "h", "s", "x", "subcooling / superheat", "rho", "cp"] {
+                for h in ["port", "state", "fluid", "m", "P", "T", "h", "s", "x", "subcooling / superheat", "rho", "cp"] {
                     ui.strong(h);
                 }
                 ui.end_row();
-                // m, T, P, h, s, rho, cp of each stream, each column aligned
+                // m, P, T, h, s, rho, cp of each stream, each column aligned
                 // on the decimal point
-                const UNITS: [&str; 7] = ["kg/s", "C", "bar", "kJ/kg", "kJ/kg-K", "kg/m3", "kJ/kg-K"];
+                const UNITS: [&str; 7] = ["kg/s", "bar", "C", "kJ/kg", "kJ/kg-K", "kg/m3", "kJ/kg-K"];
                 let nums: Vec<[f64; 7]> = r
                     .streams
                     .iter()
                     .map(|s| {
                         let st = &s.st;
-                        [st.m, st.t - 273.15, st.p / 1e5, st.h / 1e3, st.s / 1e3, st.derived(Key::D), st.derived(Key::Cp) / 1e3]
+                        [st.m, st.p / 1e5, st.t - 273.15, st.h / 1e3, st.s / 1e3, st.derived(Key::D), st.derived(Key::Cp) / 1e3]
                     })
                     .collect();
                 let cols: Vec<Vec<String>> = (0..7).map(|j| crate::numfmt::align(&nums.iter().map(|n| crate::numfmt::fmt(n[j])).collect::<Vec<_>>())).collect();
