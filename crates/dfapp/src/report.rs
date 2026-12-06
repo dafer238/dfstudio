@@ -8,7 +8,8 @@
 //! sections share a page; long narrow tables are set in several columns and
 //! wide ones are split into column groups that repeat the first column.
 //! Tables are the ones of *Export > Tables* ([`crate::tables`]), so the
-//! values match the app: display units and the decimals of *View > Numbers*.
+//! values match the app: display units (or the model units, when
+//! [`ReportOpts::model_units`] is set) and the decimals of *View > Numbers*.
 
 use crate::figure::Figure;
 use crate::pdf::{self, Align, Pdf, Rgb};
@@ -69,6 +70,8 @@ pub struct ReportOpts {
     pub components: bool,
     /// Charts of the components (T-s, T-Q, energy chain).
     pub component_charts: bool,
+    /// Values in the model units instead of the display units.
+    pub model_units: bool,
 }
 
 impl Default for ReportOpts {
@@ -85,6 +88,7 @@ impl Default for ReportOpts {
             cycle: true,
             components: true,
             component_charts: true,
+            model_units: false,
         }
     }
 }

@@ -602,6 +602,9 @@ pub struct PlotInputs<'a> {
     pub tables: &'a [ParamTable],
     pub studies: &'a StudiesUi,
     pub display_units: &'a HashMap<String, String>,
+    /// Units of the quantities that are no variable (property-plot axes);
+    /// `None`: the model units.
+    pub unit_prefs: Option<&'a crate::units_ui::UnitPrefs>,
     pub script: &'a str,
 }
 
@@ -761,8 +764,10 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
     let mut out = PropData::default();
     let fluid = coolprop_fluid(&def.fluid);
     let (xk, yk) = def.diagram.axes();
-    let xu = m.unit_system.unit_for(xk.dim());
-    let yu = m.unit_system.unit_for(yk.dim());
+    // axes in the display units of the quantities (model units with no preferences)
+    let shown = |d| crate::units_ui::dim_unit(inp.unit_prefs, d, crate::units_ui::Kind::Plain, &m.unit_system);
+    let xu = shown(xk.dim());
+    let yu = shown(yk.dim());
     out.x_unit = xu.symbol.clone();
     out.y_unit = yu.symbol.clone();
     let to_disp = |c: &[f64; 2]| [xu.from_si(c[0]), yu.from_si(c[1])];
@@ -837,7 +842,7 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
                 distinct.push(p);
             }
         }
-        let pu = m.unit_system.unit_for(Key::P.dim());
+        let pu = shown(Key::P.dim());
         for p in distinct.into_iter().take(12) {
             let c = diagrams::isoline(&fluid, Key::P, p, xk, yk, tmin + 0.01, t1, 90);
             out.isobars.push((format!("{} {}", fmt_num(pu.from_si(p)), pu.symbol), c.iter().map(to_disp).collect()));
@@ -1538,9 +1543,25 @@ impl PlotsUi {
     }
 
     fn prop_data(&mut self, def: &PlotDef, inp: &PlotInputs) -> Arc<PropData> {
+        // the axis units depend on the unit preferences
+        let (xk, yk) = def.diagram.axes();
+        let shown = |d| crate::units_ui::dim_unit(inp.unit_prefs, d, crate::units_ui::Kind::Plain, &inp.analysis.model.unit_system).symbol;
         let key = format!(
-            "{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
-            inp.analysis.gen, def.fluid, def.diagram, def.map.t, def.map.p, def.map.h, def.map.s, def.map.v, def.order, def.isobars, def.processes
+            "{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            inp.analysis.gen,
+            def.fluid,
+            def.diagram,
+            def.map.t,
+            def.map.p,
+            def.map.h,
+            def.map.s,
+            def.map.v,
+            def.order,
+            def.isobars,
+            def.processes,
+            shown(xk.dim()),
+            shown(yk.dim()),
+            shown(Key::P.dim())
         );
         if let Some(d) = self.cache.get(&key) {
             return d.clone();
@@ -2324,7 +2345,7 @@ mod tests {
         let studies = StudiesUi::default();
         let du = HashMap::new();
         let hint = |tables: &[ParamTable], def: &PlotDef| {
-            let inp = PlotInputs { analysis: &a, tables, studies: &studies, display_units: &du, script: "" };
+            let inp = PlotInputs { analysis: &a, tables, studies: &studies, display_units: &du, unit_prefs: None, script: "" };
             parametric_hint(def, &inp)
         };
         let mut def = PlotDef::new("xy".into(), PlotKind::XY);
@@ -2353,7 +2374,7 @@ mod tests {
         let studies = StudiesUi::default();
         let du = HashMap::new();
         let script = include_str!("../../../examples/rankine.dfs");
-        let inp = PlotInputs { analysis: &a, tables: std::slice::from_ref(&table), studies: &studies, display_units: &du, script };
+        let inp = PlotInputs { analysis: &a, tables: std::slice::from_ref(&table), studies: &studies, display_units: &du, unit_prefs: None, script };
         assert_eq!(detect_fluid(script).as_deref(), Some("Water"));
         let mut ui = PlotsUi::default();
 

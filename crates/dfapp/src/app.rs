@@ -1032,7 +1032,14 @@ impl DfApp {
         let fig = match t {
             Target::Plot(i) => {
                 let def = self.s.plots.plots.get(*i)?.clone();
-                let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
+                let inp = PlotInputs {
+                    analysis: &a,
+                    tables: &self.s.tables,
+                    studies: &self.studies,
+                    display_units: &self.units,
+                    unit_prefs: Some(&self.s.unit_prefs),
+                    script: &self.s.text,
+                };
                 let st = &self.s.plots.style;
                 let mut spec = self.plots.spec(&def, &inp, st, self.s.export.zoomed)?;
                 spec.limits = self.s.export.limits.get(&self.figure_name(t)).copied().unwrap_or_default();
@@ -1040,11 +1047,11 @@ impl DfApp {
                 Some(render(&spec, st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm)))
             }
             Target::Cycle => {
-                let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
+                let inp = CycleInputs { analysis: &a, display_units: &self.units, unit_prefs: Some(&self.s.unit_prefs), script: &self.s.text };
                 crate::cycle::diagram_figure(&self.s.cycle, &inp, self.s.export.diagram_scale)
             }
             Target::Chart(id, key) => {
-                let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
+                let inp = CycleInputs { analysis: &a, display_units: &self.units, unit_prefs: Some(&self.s.unit_prefs), script: &self.s.text };
                 let r = self.cycle.report(&self.s.cycle, &inp, *id);
                 let ch = r.charts.iter().find(|c| crate::components::chart_key(c) == *key && c.missing.is_empty())?;
                 let st = &self.s.plots.style;
@@ -1144,6 +1151,7 @@ impl DfApp {
         let src = crate::tables::Source {
             a: &a,
             units: &self.units,
+            unit_prefs: Some(&self.s.unit_prefs),
             script: &self.s.text,
             init: &self.s.init,
             tables: &self.s.tables,
@@ -1210,13 +1218,16 @@ impl DfApp {
         use crate::figplot::{mm_to_pt, render, Lbl, PlotSpec, SeriesSpec};
         let a = self.analysis.clone()?;
         let opts = self.s.report.clone();
+        // the units of the report: the display units, or the model units throughout
+        let (units, prefs) = if opts.model_units { (crate::units_ui::model_units_map(&a.model), None) } else { (self.units.clone(), Some(&self.s.unit_prefs)) };
         let st = self.s.plots.style.clone();
         let size = (mm_to_pt(st.width_mm), mm_to_pt(st.height_mm));
         let book = {
             let role = |i: usize| Role::of(&a, i).tag();
             let src = crate::tables::Source {
                 a: &a,
-                units: &self.units,
+                units: &units,
+                unit_prefs: prefs,
                 script: &self.s.text,
                 init: &self.s.init,
                 tables: &self.s.tables,
@@ -1232,7 +1243,7 @@ impl DfApp {
         let mut plots = Vec::new();
         if opts.plots {
             let defs = self.s.plots.plots.clone();
-            let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
+            let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &units, unit_prefs: prefs, script: &self.s.text };
             for def in defs.iter().filter(|d| d.kind != crate::plots::PlotKind::Surface) {
                 if let Some(spec) = self.plots.spec(def, &inp, &st, false) {
                     plots.push((def.name.clone(), render(&spec, &st, size.0, size.1)));
@@ -1241,7 +1252,7 @@ impl DfApp {
         }
         let opt_plot = match (&self.studies.opt_result, self.s.report.studies) {
             (Some(r), true) => a.model.var(&self.s.opt.objective).map(|v| {
-                let (mu, du) = crate::studies_ui::conv(&a.model, &self.units, v);
+                let (mu, du) = crate::studies_ui::conv(&a.model, &units, v);
                 let pts: Vec<[f64; 2]> = r.history.iter().enumerate().filter(|(_, x)| x.is_finite()).map(|(i, x)| [i as f64 + 1.0, mu.convert(*x, &du)]).collect();
                 let mut y = vec![Lbl::Name(format!("best {}", self.s.opt.objective))];
                 if !du.symbol.is_empty() && du.symbol != "-" {
@@ -1259,7 +1270,7 @@ impl DfApp {
             _ => None,
         };
         let has_cycle = self.s.cycle.comps.iter().any(|c| c.kind != crate::cycle::Kind::Label) && a.solution.is_some();
-        let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
+        let inp = CycleInputs { analysis: &a, display_units: &units, unit_prefs: prefs, script: &self.s.text };
         let diagram = if opts.cycle && has_cycle { crate::cycle::diagram_figure(&self.s.cycle, &inp, 1.0) } else { None };
         let mut charts = Vec::new();
         if opts.components && opts.component_charts && has_cycle {
@@ -1279,7 +1290,18 @@ impl DfApp {
             Some(_) => "solution NOT converged".into(),
             None => "not solved".into(),
         };
-        let subtitle = format!("Unit system: {}   ·   {} equations, {} variables   ·   {status}", a.model.unit_system.name, a.model.eqs.len(), a.model.vars.len());
+        let shown = if opts.model_units {
+            "values in model units".to_string()
+        } else {
+            let sys = match self.s.unit_prefs.open_system() {
+                Some(crate::units_ui::DisplayPreset::SI) => " (SI)",
+                Some(crate::units_ui::DisplayPreset::Engineering) => " (Engineering)",
+                Some(crate::units_ui::DisplayPreset::Imperial) => " (Imperial)",
+                _ => "",
+            };
+            format!("values in display units{sys}")
+        };
+        let subtitle = format!("Unit system: {} ({shown})   ·   {} equations, {} variables   ·   {status}", a.model.unit_system.name, a.model.eqs.len(), a.model.vars.len());
         Some(crate::report::Content { title, subtitle, script: self.s.text.clone(), book, plots, opt_plot, diagram, charts })
     }
 
@@ -1306,6 +1328,12 @@ impl DfApp {
                     ui.selectable_value(&mut r.landscape, true, "landscape");
                 });
                 ui.end_row();
+                ui.label("Units");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut r.model_units, false, "display units").on_hover_text("As the app shows them (Units menu)");
+                    ui.selectable_value(&mut r.model_units, true, "model units").on_hover_text("The unit system of the model ($UnitSystem), for every value");
+                });
+                ui.end_row();
             });
             ui.separator();
             ui.label(RichText::new("Sections, in this order").strong());
@@ -1324,7 +1352,7 @@ impl DfApp {
             });
             ui.horizontal(|ui| {
                 if ui.small_button("all").clicked() {
-                    *r = crate::report::ReportOpts { paper: r.paper, landscape: r.landscape, ..Default::default() };
+                    *r = crate::report::ReportOpts { paper: r.paper, landscape: r.landscape, model_units: r.model_units, ..Default::default() };
                 }
                 if ui.small_button("none").clicked() {
                     *r = crate::report::ReportOpts {
@@ -1339,10 +1367,15 @@ impl DfApp {
                         cycle: false,
                         components: false,
                         component_charts: false,
+                        model_units: r.model_units,
                     };
                 }
             });
-            ui.label(RichText::new("Values in display units and decimals (View > Numbers). Parametric tables and studies appear once run in this session.").small().weak());
+            ui.label(
+                RichText::new("Values in the units chosen above, with the decimals of View > Numbers. Parametric tables and studies appear once run in this session.")
+                    .small()
+                    .weak(),
+            );
             ui.separator();
             save = ui.add_enabled(self.analysis.is_some(), egui::Button::new(RichText::new("Save PDF…").strong())).clicked();
         });
@@ -1458,7 +1491,14 @@ impl DfApp {
             ui.menu_button("Python script (matplotlib)", |ui| {
                 let Some(def) = plot.clone() else { return };
                 let Some(a) = self.analysis.clone() else { return };
-                let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
+                let inp = PlotInputs {
+                    analysis: &a,
+                    tables: &self.s.tables,
+                    studies: &self.studies,
+                    display_units: &self.units,
+                    unit_prefs: Some(&self.s.unit_prefs),
+                    script: &self.s.text,
+                };
                 if ui.button("Save…").on_hover_text("Self-contained matplotlib script with the data embedded").clicked() {
                     let code = self.plots.python(&def, &inp, &self.s.plots.style);
                     if let Some(p) = rfd::FileDialog::new().add_filter("Python", &["py"]).set_file_name(format!("{}.py", crate::export_ui::stem(&def.name))).save_file() {
@@ -3000,7 +3040,14 @@ impl eframe::App for DfApp {
             }
             Tab::Plots => {
                 if let Some(a) = self.analysis.clone() {
-                    let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &self.units, script: &self.s.text };
+                    let inp = PlotInputs {
+                        analysis: &a,
+                        tables: &self.s.tables,
+                        studies: &self.studies,
+                        display_units: &self.units,
+                        unit_prefs: Some(&self.s.unit_prefs),
+                        script: &self.s.text,
+                    };
                     self.plots.show(ui, &mut self.s.plots, &inp);
                 }
             }
@@ -3011,7 +3058,7 @@ impl eframe::App for DfApp {
                 });
                 ui.separator();
                 if let Some(a) = self.analysis.clone() {
-                    let inp = CycleInputs { analysis: &a, display_units: &self.units, script: &self.s.text };
+                    let inp = CycleInputs { analysis: &a, display_units: &self.units, unit_prefs: Some(&self.s.unit_prefs), script: &self.s.text };
                     match self.cycle_view {
                         CycleView::Diagram => self.cycle.show(ui, &mut self.s.cycle, &inp),
                         CycleView::Components => self.cycle.components_tab(ui, &mut self.s.cycle, &inp),

@@ -376,6 +376,44 @@ fn preset_unit(p: DisplayPreset, dim: Dim, kind: Kind, model: &UnitSystem) -> Op
     parse_unit(&u.symbol).ok().filter(|p| p.dim == dim).map(|_| u.symbol)
 }
 
+/// Display unit of a quantity that is no variable of the model (component
+/// results, property-plot axes, columns computed from CoolProp): the
+/// quantity choice or preset of `prefs`, else its display unit system, else
+/// the model unit. `None`: the model unit. A temperature difference takes
+/// the difference unit of the same degree size (dK, dC, dF, dR).
+pub fn dim_unit(prefs: Option<&UnitPrefs>, dim: Dim, kind: Kind, model: &UnitSystem) -> Unit {
+    let pick = prefs.and_then(|p| p.unit_for(dim, kind, model).or_else(|| p.open_system().and_then(|s| preset_unit(s, dim, kind, model))));
+    if let Some(u) = pick.and_then(|s| parse_unit(&s).ok()).filter(|u| u.dim == dim) {
+        return u;
+    }
+    let u = model.unit_for(dim);
+    if kind == Kind::TempDiff {
+        if let Some(d) = delta_of(&u.symbol).and_then(|s| parse_unit(s).ok()) {
+            return d;
+        }
+    }
+    u
+}
+
+/// Model unit of every variable that has a dimension, as a display-unit map:
+/// with it every value shows in the model's unit system (a report or table
+/// "in model units"). Variables without a dimension keep the script's unit.
+pub fn model_units_map(model: &Model) -> HashMap<String, String> {
+    model.with_units(|| {
+        let mut out = HashMap::with_capacity(model.vars.len());
+        for (i, v) in model.vars.iter().enumerate() {
+            let Some(d) = model.var_dim(i as u32) else { continue };
+            if d.is_none() || d.has_custom() {
+                continue;
+            }
+            if let Some(u) = preset_unit(DisplayPreset::ModelUnits, d, var_kind(model, i, d), &model.unit_system) {
+                out.insert(v.name.clone(), u);
+            }
+        }
+        out
+    })
+}
+
 /// Display unit of every variable: the per-variable choices over the
 /// per-quantity ones (see the module documentation for the order).
 pub fn effective_units(model: &Model, per_var: &HashMap<String, String>, prefs: &UnitPrefs) -> HashMap<String, String> {
@@ -589,6 +627,46 @@ mod tests {
                 assert!(u.is_some(), "{} has no unit in preset {p:?}", q.key);
             }
         }
+    }
+
+    /// A report "in model units": every variable in the model's system,
+    /// over the script's units and hints; quantities that are no variable
+    /// follow the display preferences, or the model units without them.
+    #[test]
+    fn model_units_and_dim_units() {
+        let si = "$UnitSystem SI\nT = 730 [C]\nP = 276 [bar]\nh = 1259 [kJ/kg]\nW = 1000 [kW]*2 {kW}\ndT = 7.4 [dK]\n";
+        let a = run(Request { gen: 1, text: si.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
+        assert!(a.solution.as_ref().unwrap().converged);
+        let mu = model_units_map(&a.model);
+        let (t, tu) = shown(&a, &mu, "T");
+        assert_eq!(tu, "K");
+        assert!((t - 1003.15).abs() < 1e-9, "{t}");
+        assert_eq!(shown(&a, &mu, "P").1, "Pa");
+        assert_eq!(shown(&a, &mu, "h").1, "J/kg");
+        let (w, wu) = shown(&a, &mu, "W");
+        assert_eq!(wu, "W");
+        assert!((w - 2.0e6).abs() < 1e-6, "{w}");
+        let (dt, du) = shown(&a, &mu, "dT");
+        assert!(du == "K" || du == "dK", "{du}");
+        assert!((dt - 7.4).abs() < 1e-12, "{dt}");
+        // quantities that are no variable
+        let us = &a.model.unit_system;
+        assert_eq!(dim_unit(None, Dim::PRESSURE, Kind::Plain, us).symbol, "Pa");
+        assert_eq!(dim_unit(None, Dim::TEMP, Kind::TempDiff, us).symbol, "dK");
+        let prefs = UnitPrefs { display_system: Some(DisplayPreset::Engineering), ..Default::default() };
+        assert_eq!(dim_unit(Some(&prefs), Dim::PRESSURE, Kind::Plain, us).symbol, "bar");
+        assert_eq!(dim_unit(Some(&prefs), Dim::SPEC_ENERGY, Kind::Plain, us).symbol, "kJ/kg");
+        assert_eq!(dim_unit(Some(&prefs), Dim::TEMP, Kind::Plain, us).symbol, "C");
+        let d = dim_unit(Some(&prefs), Dim::TEMP, Kind::TempDiff, us);
+        assert_eq!(d.symbol, "dC");
+        assert!((d.from_si(5.0) - 5.0).abs() < 1e-12);
+        let imp = UnitPrefs { display_system: Some(DisplayPreset::Imperial), ..Default::default() };
+        let d = dim_unit(Some(&imp), Dim::TEMP, Kind::TempDiff, us);
+        assert_eq!(d.symbol, "dF");
+        assert!((d.from_si(5.0) - 9.0).abs() < 1e-9);
+        // the display system set to the model units: the model units
+        let own = UnitPrefs { display_system: Some(DisplayPreset::Engineering), open_in_model: true, ..Default::default() };
+        assert_eq!(dim_unit(Some(&own), Dim::PRESSURE, Kind::Plain, us).symbol, "Pa");
     }
 
     #[test]

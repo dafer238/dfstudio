@@ -530,7 +530,7 @@ struct Fmt<'a> {
 
 impl Fmt<'_> {
     fn unit(&self, dim: Dim) -> dfcore::units::Unit {
-        self.inp.analysis.model.unit_system.unit_for(dim)
+        self.inp.unit_of(dim)
     }
     /// SI value -> (text, unit) in the model's unit system.
     fn q(&self, dim: Dim, si: f64) -> (String, String) {
@@ -541,9 +541,10 @@ impl Fmt<'_> {
         let (v, u) = self.q(dim, si);
         Row { label: label.into(), value: v, unit: u, note: note.into() }
     }
-    /// Temperature difference (K).
+    /// Temperature difference (`v` in K), in the display degree size.
     fn dt(&self, label: &str, v: f64, note: &str) -> Row {
-        Row { label: label.into(), value: crate::numfmt::fmt(v), unit: "K".into(), note: note.into() }
+        let u = self.inp.delta_t_unit();
+        Row { label: label.into(), value: crate::numfmt::fmt(u.from_si(v)), unit: u.symbol, note: note.into() }
     }
     fn pct(&self, label: &str, v: f64, note: &str) -> Row {
         Row { label: label.into(), value: crate::numfmt::fmt(100.0 * v), unit: "%".into(), note: note.into() }
@@ -1514,7 +1515,6 @@ pub fn derived_lines(d: &CycleDiagram, inp: &CycleInputs, l: &Link) -> Vec<Strin
     if !st.ok() {
         return Vec::new();
     }
-    let us = &inp.analysis.model.unit_system;
     DERIVED
         .iter()
         .filter(|(n, _, _)| d.derived.iter().any(|x| x == n))
@@ -1523,7 +1523,7 @@ pub fn derived_lines(d: &CycleDiagram, inp: &CycleInputs, l: &Link) -> Vec<Strin
             if !v.is_finite() {
                 return None;
             }
-            let u = us.unit_for(key.dim());
+            let u = inp.unit_of(key.dim());
             Some(format!("{n} = {} {}", fmt_sig(u.from_si(v)), u.symbol).trim_end().to_string())
         })
         .collect()
@@ -1921,7 +1921,7 @@ mod tests {
         });
         assert!(a.solution.is_some());
         let du = std::collections::HashMap::new();
-        let inp = CycleInputs { analysis: &a, display_units: &du, script };
+        let inp = CycleInputs { analysis: &a, display_units: &du, unit_prefs: None, script };
         let d = crate::templates::brayton_recuperated();
         let guess = FluidGuess::new(&inp);
         for l in &d.links {

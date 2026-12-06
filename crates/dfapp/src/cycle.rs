@@ -943,6 +943,9 @@ fn project_on(pts: &[[f32; 2]], q: [f32; 2]) -> f32 {
 pub struct CycleInputs<'a> {
     pub analysis: &'a Analysis,
     pub display_units: &'a HashMap<String, String>,
+    /// Units of the quantities that are no variable (component results,
+    /// CoolProp columns); `None`: the model units.
+    pub unit_prefs: Option<&'a crate::units_ui::UnitPrefs>,
     /// Script text (main fluid detection).
     pub script: &'a str,
 }
@@ -969,6 +972,15 @@ pub fn fmt_sig(x: f64) -> String {
 }
 
 impl CycleInputs<'_> {
+    /// Display unit of a quantity that is no variable (see
+    /// [`crate::units_ui::dim_unit`]).
+    pub fn unit_of(&self, dim: dfcore::units::Dim) -> dfcore::units::Unit {
+        crate::units_ui::dim_unit(self.unit_prefs, dim, crate::units_ui::Kind::Plain, &self.analysis.model.unit_system)
+    }
+    /// Display unit of a temperature difference (dK, dC, dF, dR).
+    pub fn delta_t_unit(&self) -> dfcore::units::Unit {
+        crate::units_ui::dim_unit(self.unit_prefs, dfcore::units::Dim::TEMP, crate::units_ui::Kind::TempDiff, &self.analysis.model.unit_system)
+    }
     /// (display name, value, unit) of a variable in display units.
     fn value(&self, name: &str) -> Option<(String, f64, String)> {
         let m = &self.analysis.model;
@@ -1116,7 +1128,6 @@ pub fn state_table_with(d: &CycleDiagram, inp: &CycleInputs, num: fn(f64) -> Str
             state(inp, &b, *k, stream_fluid_ex(l, &guess))
         })
         .collect();
-    let us = &inp.analysis.model.unit_system;
     let shown = |base: &str| d.state_vars.iter().any(|v| v.eq_ignore_ascii_case(base));
     let model_col = |base: &str| -> (String, String, Vec<String>) {
         let unit = states.iter().find_map(|k| inp.value(&format!("{base}[{k}]"))).map(|v| v.2).unwrap_or_default();
@@ -1129,7 +1140,7 @@ pub fn state_table_with(d: &CycleDiagram, inp: &CycleInputs, num: fn(f64) -> Str
     }
     let any_fluid = sts.iter().any(|s| s.fluid.is_some());
     let cp_col = |name: &str, key: Key, f: &dyn Fn(&crate::components::St) -> f64| -> (String, String, Vec<String>) {
-        let u = us.unit_for(key.dim());
+        let u = inp.unit_of(key.dim());
         let vals = sts.iter().map(|s| if s.fluid.is_some() { f(s) } else { f64::NAN }).map(|x| if x.is_finite() { num(u.from_si(x)) } else { "—".into() }).collect();
         (name.to_string(), if u.symbol == "-" { String::new() } else { u.symbol.clone() }, vals)
     };
@@ -1137,7 +1148,7 @@ pub fn state_table_with(d: &CycleDiagram, inp: &CycleInputs, num: fn(f64) -> Str
         Some(sb) if !shown(sb) => {
             // states the model leaves without s: CoolProp, when its reference matches the model's
             let mut c = model_col(sb);
-            let u = us.unit_for(Dim::SPEC_ENTROPY);
+            let u = inp.unit_of(Dim::SPEC_ENTROPY);
             for (i, st) in sts.iter().enumerate() {
                 if c.2[i] == "—" && st.fluid.is_some() && st.h_off == 0.0 && c.1 == u.symbol {
                     if let Some(x) = st.s_cp() {
@@ -1165,9 +1176,9 @@ pub fn state_table_with(d: &CycleDiagram, inp: &CycleInputs, num: fn(f64) -> Str
                 .collect();
             cols.push(("x".into(), String::new(), vals));
         }
-        // temperature difference in the unit system's degree size
-        let tu = us.unit_for(Dim::TEMP);
-        let (f, unit) = if (tu.factor - 1.0).abs() < 1e-12 { (1.0, "K".to_string()) } else { (1.0 / tu.factor, tu.symbol.clone()) };
+        // temperature difference in the display degree size
+        let du = inp.delta_t_unit();
+        let (f, unit) = (du.from_si(1.0), du.symbol.clone());
         let vals = phases
             .iter()
             .map(|p| match p {
@@ -3231,7 +3242,7 @@ mod tests {
             init: Default::default(),
         });
         let du = HashMap::new();
-        let inp = CycleInputs { analysis: &a, display_units: &du, script: "" };
+        let inp = CycleInputs { analysis: &a, display_units: &du, unit_prefs: None, script: "" };
         let l3 = inp.state_lines(&d, 3);
         assert_eq!(l3, vec!["T = 550 C", "P = 150 bar", "h = 3450 kJ/kg", "m = 50 kg/s"]);
         // state table: m, P, T, h, s, x first, then dT_sat, rho, cp from CoolProp
