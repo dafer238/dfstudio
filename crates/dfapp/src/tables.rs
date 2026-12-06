@@ -89,6 +89,9 @@ pub struct Source<'a> {
     pub a: &'a crate::analysis::Analysis,
     /// Display unit of every variable (as in the tables of the app).
     pub units: &'a std::collections::HashMap<String, String>,
+    /// Units of the quantities that are no variable (component results);
+    /// `None`: the model units.
+    pub unit_prefs: Option<&'a crate::units_ui::UnitPrefs>,
     pub script: &'a str,
     pub init: &'a std::collections::BTreeMap<String, crate::analysis::InitEntry>,
     pub tables: &'a [crate::studies_ui::ParamTable],
@@ -274,13 +277,8 @@ pub fn collect(src: &Source, inc: Include) -> Book {
                 dfcore::studies::OptMethod::DifferentialEvolution => "differential evolution",
             };
             let mut t = Table::new("Optimum", vec!["Variable".into(), "Value".into(), "Unit".into(), "Lower bound".into(), "Upper bound".into()]);
-            t.notes.push(format!(
-                "{} {} by {method}, {} evaluations{}",
-                if o.maximize { "Maximise" } else { "Minimise" },
-                src.display_name(&o.objective),
-                r.evaluations,
-                if r.message.is_empty() { String::new() } else { format!(": {}", r.message) }
-            ));
+            // the solver's message repeats the optimum in model units: the table below gives it
+            t.notes.push(format!("{} {} by {method}, {} evaluations", if o.maximize { "Maximise" } else { "Minimise" }, src.display_name(&o.objective), r.evaluations));
             let (mu, du) = conv(m, src.units, ov);
             t.rows.push(vec![
                 Cell::text(format!("{} (objective)", src.display_name(&o.objective))),
@@ -314,7 +312,7 @@ pub fn collect(src: &Source, inc: Include) -> Book {
     let d = src.cycle;
     let has_cycle = d.comps.iter().any(|c| c.kind != crate::cycle::Kind::Label);
     if has_cycle && src.a.solution.is_some() && (inc.cycle || inc.components) {
-        let inp = crate::cycle::CycleInputs { analysis: src.a, display_units: src.units, script: src.script };
+        let inp = crate::cycle::CycleInputs { analysis: src.a, display_units: src.units, unit_prefs: src.unit_prefs, script: src.script };
         if inc.cycle {
             let mut sh = Sheet { name: "Cycle".into(), tables: Vec::new() };
             let kpis = crate::cycle::kpi_values(d, &inp);
@@ -728,6 +726,7 @@ mod tests {
             let src = Source {
                 a: &a,
                 units: &du,
+                unit_prefs: None,
                 script: &s.text,
                 init: &s.init,
                 tables: &s.tables,

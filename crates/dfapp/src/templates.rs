@@ -339,7 +339,7 @@ mod tests {
             let sol = a.solution.as_ref().expect("solved");
             assert!(sol.converged, "{}", t.name);
             let du = HashMap::new();
-            let inp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, script: t.script };
+            let inp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, unit_prefs: None, script: t.script };
             for l in &d.links {
                 let lines = inp.state_lines(&d, l.state.unwrap());
                 assert_eq!(lines.len(), 4, "{}: state {:?} {lines:?}", t.name, l.state);
@@ -367,8 +367,8 @@ mod tests {
                 run(Request { gen: 1, text: t.script.into(), opts: Default::default(), solve: false, solve_opts: Default::default(), warm: None, init: Default::default() });
             assert!(unsolved.solution.is_none());
             let (a, b) = (
-                crate::cycle::CycleInputs { analysis: &solved, display_units: &du, script: t.script },
-                crate::cycle::CycleInputs { analysis: &unsolved, display_units: &du, script: t.script },
+                crate::cycle::CycleInputs { analysis: &solved, display_units: &du, unit_prefs: None, script: t.script },
+                crate::cycle::CycleInputs { analysis: &unsolved, display_units: &du, unit_prefs: None, script: t.script },
             );
             let mut by_kind: Vec<(crate::cycle::Kind, Vec<String>)> = Vec::new();
             for c in &d.comps {

@@ -47,7 +47,7 @@ mod tests {
             }
             let stem = t.name.replace(' ', "_");
             let studies = crate::studies_ui::StudiesUi::default();
-            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, script: &s.text };
+            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
             let mut ui = PlotsUi::default();
             for (i, def) in s.plots.plots.iter().enumerate() {
                 if def.kind == PlotKind::Surface {
@@ -68,7 +68,7 @@ mod tests {
                     }
                 }
             }
-            let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, script: &s.text };
+            let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
             if let Some(fig) = crate::cycle::diagram_figure(&s.cycle, &cinp, 1.0) {
                 out(&dir, &format!("{stem}_diagram"), &fig, &Format::ALL);
             }
@@ -113,7 +113,7 @@ mod tests {
             }
             let stem = t.name.replace(' ', "_");
             let studies = crate::studies_ui::StudiesUi::default();
-            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, script: &s.text };
+            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
             let mut ui = PlotsUi::default();
             let base = PlotStyle::preset(Preset::Ieee);
             let mut ps = s.plots.clone();
@@ -198,6 +198,7 @@ mod tests {
             let src = crate::tables::Source {
                 a: &a,
                 units: &du,
+                unit_prefs: Some(&s.unit_prefs),
                 script: &s.text,
                 init: &s.init,
                 tables: &s.tables,
@@ -209,7 +210,7 @@ mod tests {
                 role: &role,
             };
             let book = crate::tables::collect(&src, opts.include());
-            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, script: &s.text };
+            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
             let mut ui = PlotsUi::default();
             let mut ps = s.plots.clone();
             ps.apply_style(st.clone(), true);
@@ -219,7 +220,7 @@ mod tests {
                 .filter(|d| d.kind != PlotKind::Surface)
                 .filter_map(|d| ui.spec(d, &inp, &st, false).map(|sp| (d.name.clone(), render(&sp, &st, size.0, size.1))))
                 .collect();
-            let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, script: &s.text };
+            let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
             let diagram = crate::cycle::diagram_figure(&s.cycle, &cinp, 1.0);
             let charts = crate::cycle::component_order(&s.cycle)
                 .into_iter()
