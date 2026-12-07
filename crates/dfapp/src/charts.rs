@@ -1762,7 +1762,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
 
 fn color_opt(ui: &mut egui::Ui, c: &mut Option<[u8; 3]>, auto: [u8; 3]) {
     let mut v = c.unwrap_or(auto);
-    let r = ui.color_edit_button_srgb(&mut v).on_hover_text(if c.is_some() { "Colour (right-click: automatic)" } else { "Colour (automatic; pick one to set it)" });
+    let r = crate::colour_ui::edit_srgb(ui, &mut v).on_hover_text(if c.is_some() { "Colour (right-click: automatic)" } else { "Colour (automatic; pick one to set it)" });
     if r.changed() {
         *c = Some(v);
     }
@@ -1827,7 +1827,7 @@ fn series_ui(ui: &mut egui::Ui, def: &mut PlotDef, names: &[String], st: &PlotSt
         ui.push_id(("ser", k), |ui| {
             ui.horizontal(|ui| {
                 crate::plots::combo(ui, "y", &mut s.y, names, false);
-                ui.color_edit_button_srgb(&mut s.color);
+                crate::colour_ui::edit_srgb(ui, &mut s.color);
                 ui.add(egui::TextEdit::singleline(&mut s.label).hint_text("name").desired_width(70.0));
                 if ui.small_button("del").clicked() {
                     remove = Some(k);
@@ -1929,7 +1929,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
                     ui.push_id(("vs", k), |ui| {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut s.label).hint_text("series name").desired_width(110.0));
-                            ui.color_edit_button_srgb(&mut s.color);
+                            crate::colour_ui::edit_srgb(ui, &mut s.color);
                             if ui.small_button("del").clicked() {
                                 remove = Some(k);
                             }
@@ -1969,7 +1969,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
             });
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut o.edge).range(0.0..=3.0).speed(0.05).prefix("outline ").suffix(" pt"));
-                ui.color_edit_button_srgb(&mut o.edge_color);
+                crate::colour_ui::edit_srgb(ui, &mut o.edge_color);
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut o.values, "Values");
@@ -1995,9 +1995,9 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
             let o = &mut def.ch.waterfall;
             ui.horizontal(|ui| {
                 ui.label("Colours");
-                ui.color_edit_button_srgb(&mut o.up).on_hover_text("Increase");
-                ui.color_edit_button_srgb(&mut o.down).on_hover_text("Decrease");
-                ui.color_edit_button_srgb(&mut o.total).on_hover_text("Start and totals");
+                crate::colour_ui::edit_srgb(ui, &mut o.up).on_hover_text("Increase");
+                crate::colour_ui::edit_srgb(ui, &mut o.down).on_hover_text("Decrease");
+                crate::colour_ui::edit_srgb(ui, &mut o.total).on_hover_text("Start and totals");
             });
             ui.checkbox(&mut o.connectors, "Connectors between bars");
             ui.horizontal(|ui| {
@@ -2105,7 +2105,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
             ui.horizontal(|ui| {
                 ui.checkbox(&mut o.line, "Join the points");
                 if o.line {
-                    ui.color_edit_button_srgb(&mut o.line_color);
+                    crate::colour_ui::edit_srgb(ui, &mut o.line_color);
                 }
             });
             ui.horizontal(|ui| {

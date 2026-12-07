@@ -6,6 +6,24 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **Copy and paste colours.** Every colour button's picker has a hex field
+  and Copy and Paste buttons: copy a colour in one picker and paste it in
+  another. Paste also reads `#rrggbb` or `r, g, b` text from the system
+  clipboard.
+
+### Fixed
+- **Pinch marker on T-Q composite curves.** The Pinch option now always
+  marks where the hot and cold composites are closest, labelled as the pinch
+  or, for a threshold problem (no pinch), as the closest approach; the grand
+  composite marks the pinch or its minimum.
+- **T-Q composite curves slowed the app.** The stream curves (CoolProp
+  calls) were recomputed every frame for the side panel; they are now
+  computed once with the cached chart, and their warnings show above it.
+- **Icons in colour pickers.** The clipboard icon and other symbols drew as
+  boxes because no emoji font was bundled; egui's monochrome emoji fonts are
+  now included.
+
 ## [1.8.0] - 2026-12-07
 
 ### Added

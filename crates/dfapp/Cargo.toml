@@ -15,7 +15,8 @@ dfcore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wgpu", "persistence", "wayland", "x11"] }
-egui = "0.37"
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+arboard = { version = "3", default-features = false }
 egui_extras = { version = "0.37", features = ["svg"] }
 egui_plot = "0.38"
 rfd = "0.15"

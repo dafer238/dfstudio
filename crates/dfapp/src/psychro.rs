@@ -422,6 +422,6 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
     ui.horizontal(|ui| {
         ui.label("Order");
         ui.add(egui::TextEdit::singleline(&mut o.order).hint_text("19,20").desired_width(100.0));
-        ui.color_edit_button_srgb(&mut o.state_color);
+        crate::colour_ui::edit_srgb(ui, &mut o.state_color);
     });
 }

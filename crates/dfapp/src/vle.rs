@@ -245,8 +245,8 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
     });
     ui.horizontal(|ui| {
         ui.add(egui::DragValue::new(&mut o.points).range(4..=200).prefix("points "));
-        ui.color_edit_button_srgb(&mut o.bubble).on_hover_text("Bubble curve");
-        ui.color_edit_button_srgb(&mut o.dew).on_hover_text("Dew curve");
+        crate::colour_ui::edit_srgb(ui, &mut o.bubble).on_hover_text("Bubble curve");
+        crate::colour_ui::edit_srgb(ui, &mut o.dew).on_hover_text("Dew curve");
         if o.mode == VleMode::Envelope {
             ui.checkbox(&mut o.pure, "pure fluids");
         }

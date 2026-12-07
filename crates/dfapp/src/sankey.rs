@@ -655,7 +655,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle)
                 ui.label("to");
                 ui.add(egui::TextEdit::singleline(&mut f.to).hint_text(if f.end == End::Node { "to" } else { "name" }).desired_width(80.0));
                 let mut c = f.color.unwrap_or(o.band_color);
-                let r = ui.color_edit_button_srgb(&mut c).on_hover_text("Band colour (right-click: automatic)");
+                let r = crate::colour_ui::edit_srgb(ui, &mut c).on_hover_text("Band colour (right-click: automatic)");
                 if r.changed() {
                     f.color = Some(c);
                 }
@@ -717,7 +717,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle)
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&n.name).strong());
                     let mut c = n.color.unwrap_or(st.cat_color(i, n_nodes));
-                    let r = ui.color_edit_button_srgb(&mut c).on_hover_text("Node colour (right-click: automatic)");
+                    let r = crate::colour_ui::edit_srgb(ui, &mut c).on_hover_text("Node colour (right-click: automatic)");
                     if r.changed() {
                         n.color = Some(c);
                     }
@@ -745,7 +745,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle)
             ui.selectable_value(&mut o.color_by, ColorBy::Single, "one colour");
         }
         if o.grassmann || o.color_by == ColorBy::Single {
-            ui.color_edit_button_srgb(&mut o.band_color);
+            crate::colour_ui::edit_srgb(ui, &mut o.band_color);
         }
     });
     ui.horizontal(|ui| {

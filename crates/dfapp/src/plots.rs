@@ -1555,7 +1555,7 @@ impl PlotsUi {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.color_edit_button_srgb(&mut s.color).on_hover_text("Line colour");
+                    crate::colour_ui::edit_srgb(ui, &mut s.color).on_hover_text("Line colour");
                     egui::ComboBox::from_id_salt("line").width(70.0).selected_text(s.line.label()).show_ui(ui, |ui| {
                         for l in LineKind::ALL {
                             ui.selectable_value(&mut s.line, l, l.label());
@@ -1565,7 +1565,7 @@ impl PlotsUi {
                 });
                 ui.horizontal(|ui| {
                     let mut mc = s.marker_rgb();
-                    let r = ui.color_edit_button_srgb(&mut mc).on_hover_text(if s.marker_color.is_some() {
+                    let r = crate::colour_ui::edit_srgb(ui, &mut mc).on_hover_text(if s.marker_color.is_some() {
                         "Marker colour (right-click: same as the line)"
                     } else {
                         "Marker colour (now the line's)"
