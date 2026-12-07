@@ -3,13 +3,18 @@
 
 mod analysis;
 mod app;
+mod chartpy;
+mod charts;
+mod chartview;
 mod clipboard;
+mod cmap;
 mod completion;
 mod components;
 mod cycle;
 mod deps;
 mod editor;
 mod export_ui;
+mod expr;
 mod figplot;
 mod figure;
 mod find;
@@ -22,11 +27,14 @@ mod markdown;
 mod mixture_ui;
 mod numfmt;
 mod pdf;
+mod pinch;
 mod plots;
 mod plotstyle;
 mod project;
+mod psychro;
 mod recent;
 mod report;
+mod sankey;
 mod sidebar;
 mod studies_ui;
 mod support;
@@ -34,6 +42,7 @@ mod tables;
 mod templates;
 mod units_ui;
 mod varname;
+mod vle;
 
 /// `dfstudio --report project.df report.pdf`: solve a project and write its
 /// cycle-diagram report without opening a window.

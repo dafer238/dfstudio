@@ -315,7 +315,7 @@ pub fn unit_factors(unit: &str) -> Option<Vec<(String, i32)>> {
     let cleaned: String = t.replace("**", "^").replace("^-", "^~").chars().filter(|c| *c != '(' && *c != ')').collect();
     let (num, den) = cleaned.split_once('/').unwrap_or((&cleaned, ""));
     let mut out = Vec::new();
-    let mut structured = t.contains(['/', '^', '*', '·']) || t[1..].contains('-');
+    let mut structured = t.contains(['/', '^', '*', '·']) || t.chars().skip(1).any(|c| c == '-');
     // trailing digits of a unit name are a power: m3, s2
     let digit_power = |f: &str, structured: &mut bool| -> Option<(String, i32)> {
         let digits = f.len() - f.trim_end_matches(|c: char| c.is_ascii_digit()).len();
@@ -1117,5 +1117,15 @@ mod text_segs_tests {
         assert_eq!(text_segs("Delta T over eta"), vec![Seg::Name("Delta"), Seg::Text(" T over "), Seg::Name("eta")]);
         assert_eq!(text_segs("P = 150 bar"), vec![Seg::Text("P = 150 bar")]);
         assert_eq!(label_segs("eta_th [-]")[0], Seg::Name("eta_th"));
+    }
+}
+
+#[cfg(test)]
+mod unit_factor_tests {
+    /// A unit starting with a multi-byte character (°C) is not cut inside it.
+    #[test]
+    fn degree_sign() {
+        assert!(super::unit_factors("°C").is_none());
+        assert!(super::unit_factors("°C/s").is_some());
     }
 }

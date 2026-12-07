@@ -312,6 +312,20 @@ impl PlotStyle {
         let c = self.palette.colors();
         c[k % c.len()]
     }
+
+    /// Colour of category `k` of `n` (pie slices, bars coloured one by one,
+    /// Sankey nodes): the palette's while it has `n` colours, otherwise the
+    /// eight Okabe–Ito colours, so that no two categories share a colour
+    /// in short palettes (IEEE: four).
+    pub fn cat_color(&self, k: usize, n: usize) -> [u8; 3] {
+        let c = self.palette.colors();
+        if n <= c.len() {
+            c[k % c.len()]
+        } else {
+            let o = Palette::OkabeIto.colors();
+            o[k % o.len()]
+        }
+    }
 }
 
 /// Points to screen pixels for line widths and marker sizes in the app.

@@ -1,0 +1,540 @@
+//! Composite curves and the grand composite curve of pinch analysis
+//! (Linnhoff & Hindmarsh, 1983, Chem. Eng. Sci. 38(5) 745–763; Kemp,
+//! *Pinch Analysis and Process Integration*, 2nd ed., 2007, ch. 2–4).
+//!
+//! Each stream is a hot stream (it is cooled) or a cold one (it is heated),
+//! given either by two states of the model (fluid, mass flow and the T, P,
+//! h arrays: its temperature follows the real enthalpy, with P linear in h,
+//! so that the strongly varying heat capacity of a supercritical fluid or a
+//! phase change is followed) or by inlet and outlet temperatures and a duty
+//! (constant heat capacity flow rate, the textbook stream).
+//!
+//! Targets come from the problem table (heat cascade): hot temperatures
+//! are shifted down and cold ones up by ΔT_min/2; in each interval of
+//! shifted temperature the hot streams give and the cold ones take heat;
+//! the cascade of the surpluses from the top, made non-negative by the
+//! minimum hot utility Q_H,min, gives the pinch where it is zero and the
+//! minimum cold utility Q_C,min at the bottom. The cold composite is then
+//! drawn shifted by Q_C,min, so that the curves are ΔT_min apart at the
+//! pinch.
+
+use crate::charts::fmt_val;
+use crate::components::St;
+use crate::expr::Scope;
+use crate::figplot::{owned, Lbl, PatchSpec, PlotSpec, SeriesSpec, TextSpec, VLineSpec};
+use crate::figure::HAlign;
+use crate::plots::{LineKind, Marker, PlotDef, PlotInputs};
+use crate::plotstyle::PlotStyle;
+use dfcore::props::Key;
+use dfcore::units::Dim;
+use eframe::egui::{self, RichText};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum StreamMode {
+    /// Between two states of the model's arrays (real fluid).
+    #[default]
+    States,
+    /// Inlet and outlet temperatures and a duty (constant heat capacity).
+    Linear,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Stream {
+    pub name: String,
+    pub on: bool,
+    pub mode: StreamMode,
+    /// Fluid (CoolProp name; empty: the script's main fluid).
+    pub fluid: String,
+    /// Inlet and outlet state numbers (array indices).
+    pub from: i64,
+    pub to: i64,
+    /// Mass flow (kg/s) as an expression; empty: the model's m array.
+    pub m: String,
+    /// Linear streams: inlet and outlet temperatures and duty, in the
+    /// display units of the chart's axes.
+    pub t_in: String,
+    pub t_out: String,
+    pub q: String,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Stream {
+            name: String::new(),
+            on: true,
+            mode: StreamMode::States,
+            fluid: String::new(),
+            from: 1,
+            to: 2,
+            m: String::new(),
+            t_in: String::new(),
+            t_out: String::new(),
+            q: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum View {
+    #[default]
+    Composite,
+    Grand,
+    /// Each stream on its own (T against its duty), no targeting.
+    Streams,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CompositeOpts {
+    pub streams: Vec<Stream>,
+    /// Minimum approach temperature difference (expression, in the
+    /// temperature-difference unit of the axis).
+    pub dt_min: String,
+    pub view: View,
+    pub hot: [u8; 3],
+    pub cold: [u8; 3],
+    /// Shade the heat recovered between the curves.
+    pub shade: bool,
+    pub show_pinch: bool,
+    /// Q_H,min, Q_C,min and the recovered heat as texts.
+    pub targets: bool,
+    /// Shifted temperatures (T ∓ ΔT_min/2) on the composite curves.
+    pub shifted: bool,
+    pub decimals: i32,
+}
+
+impl Default for CompositeOpts {
+    fn default() -> Self {
+        CompositeOpts {
+            streams: Vec::new(),
+            dt_min: "10".into(),
+            view: View::Composite,
+            hot: [213, 94, 0],
+            cold: [0, 114, 178],
+            shade: true,
+            show_pinch: true,
+            targets: true,
+            shifted: false,
+            decimals: -1,
+        }
+    }
+}
+
+/// A stream as H(T): points (T [K], H [W]) with T increasing, H from 0.
+#[derive(Clone, Debug)]
+pub struct Curve {
+    pub hot: bool,
+    pub name: String,
+    pub pts: Vec<[f64; 2]>,
+}
+
+impl Curve {
+    /// Heat content between the lowest temperature and `t` (clamped).
+    fn h_at(&self, t: f64) -> f64 {
+        let p = &self.pts;
+        if p.is_empty() {
+            return 0.0;
+        }
+        if t <= p[0][0] {
+            return 0.0;
+        }
+        if t >= p[p.len() - 1][0] {
+            return p[p.len() - 1][1];
+        }
+        let k = p.partition_point(|q| q[0] <= t).max(1);
+        let (a, b) = (p[k - 1], p[k]);
+        if b[0] <= a[0] {
+            b[1]
+        } else {
+            a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0])
+        }
+    }
+}
+
+/// H(T) of a stream between two real states, n intervals of enthalpy.
+pub fn curve_states(name: &str, a: &St, b: &St, m: f64, n: usize) -> Option<Curve> {
+    if !(m.is_finite() && m > 0.0 && a.h.is_finite() && b.h.is_finite() && (b.h - a.h).abs() > 0.0) {
+        return None;
+    }
+    let hot = b.h < a.h;
+    let mut pts = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let f = k as f64 / n as f64;
+        let h = a.h + (b.h - a.h) * f;
+        let p = a.p + (b.p - a.p) * f;
+        let t = match a.at_ph(p, h, &[Key::T]) {
+            Some(r) => r[0],
+            None => a.t + (b.t - a.t) * f,
+        };
+        if !t.is_finite() {
+            return None;
+        }
+        pts.push([t, m * (h - a.h).abs()]);
+    }
+    // from the cold end, H growing with T
+    if hot {
+        let q = pts[n][1];
+        pts.reverse();
+        for p in &mut pts {
+            p[1] = q - p[1];
+        }
+    }
+    make_monotone(&mut pts);
+    Some(Curve { hot, name: name.into(), pts })
+}
+
+/// H(T) of a constant heat-capacity stream.
+pub fn curve_linear(name: &str, t_in: f64, t_out: f64, q: f64) -> Option<Curve> {
+    if !(t_in.is_finite() && t_out.is_finite() && q.is_finite() && q.abs() > 0.0) || t_in == t_out {
+        return None;
+    }
+    let hot = t_out < t_in;
+    let (lo, hi) = (t_in.min(t_out), t_in.max(t_out));
+    Some(Curve { hot, name: name.into(), pts: vec![[lo, 0.0], [hi, q.abs()]] })
+}
+
+/// Temperatures strictly increasing (a phase change at constant T gets a
+/// tiny slope), so that H(T) is a function.
+fn make_monotone(pts: &mut [[f64; 2]]) {
+    for k in 1..pts.len() {
+        if pts[k][0] <= pts[k - 1][0] {
+            pts[k][0] = pts[k - 1][0] + 1e-6;
+        }
+    }
+}
+
+/// Sum of the curves of one kind: (T, H) at every temperature where any
+/// of them changes slope.
+pub fn composite(curves: &[&Curve]) -> Vec<[f64; 2]> {
+    let mut ts: Vec<f64> = curves.iter().flat_map(|c| c.pts.iter().map(|p| p[0])).collect();
+    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    ts.into_iter().map(|t| [t, curves.iter().map(|c| c.h_at(t)).sum()]).collect()
+}
+
+/// Problem-table results.
+#[derive(Clone, Debug, Default)]
+pub struct Targets {
+    pub qh: f64,
+    pub qc: f64,
+    /// Shifted pinch temperature (NaN when there is no pinch: a threshold
+    /// problem).
+    pub pinch: f64,
+    /// Grand composite: (shifted T, net heat flow), from the top.
+    pub gcc: Vec<[f64; 2]>,
+}
+
+/// Heat cascade over the shifted temperature intervals.
+pub fn targets(curves: &[Curve], dt: f64) -> Targets {
+    let shift = |c: &Curve| if c.hot { -dt / 2.0 } else { dt / 2.0 };
+    let mut ts: Vec<f64> = curves.iter().flat_map(|c| c.pts.iter().map(move |p| p[0] + shift(c))).collect();
+    ts.sort_by(|a, b| b.total_cmp(a));
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    if ts.len() < 2 {
+        return Targets { qh: 0.0, qc: 0.0, pinch: f64::NAN, gcc: Vec::new() };
+    }
+    // heat in each stream between two shifted temperatures
+    let hs = |c: &Curve, ts: f64| c.h_at(ts - shift(c));
+    let mut cascade = vec![0.0];
+    for w in ts.windows(2) {
+        let (hi, lo) = (w[0], w[1]);
+        let surplus: f64 = curves.iter().map(|c| (hs(c, hi) - hs(c, lo)) * if c.hot { 1.0 } else { -1.0 }).sum();
+        let last = *cascade.last().unwrap();
+        cascade.push(last + surplus);
+    }
+    let scale = curves.iter().map(|c| c.pts.last().map(|p| p[1]).unwrap_or(0.0)).fold(0.0, f64::max).max(1e-12);
+    // round-off of the cascade (1e-13 of the duties) is zero
+    let snap = |v: f64| if v.abs() <= 1e-9 * scale { 0.0 } else { v };
+    let min = cascade.iter().copied().fold(f64::INFINITY, f64::min);
+    let qh = snap((-min).max(0.0));
+    let flows: Vec<f64> = cascade.iter().map(|r| snap(r + qh)).collect();
+    let qc = *flows.last().unwrap();
+    let pinch = ts.iter().zip(&flows).filter(|(_, f)| f.abs() <= 1e-9 * scale).map(|(t, _)| *t).find(|t| *t < ts[0] && *t > ts[ts.len() - 1]).unwrap_or(f64::NAN);
+    Targets { qh, qc, pinch, gcc: ts.iter().zip(&flows).map(|(t, f)| [*t, *f]).collect() }
+}
+
+fn cycle_inputs<'a>(inp: &'a PlotInputs<'a>) -> crate::cycle::CycleInputs<'a> {
+    crate::cycle::CycleInputs { analysis: inp.analysis, display_units: inp.display_units, unit_prefs: inp.unit_prefs, script: inp.script }
+}
+
+/// The streams' curves in SI (K, W) and the warnings.
+pub fn curves(o: &CompositeOpts, inp: &PlotInputs) -> (Vec<Curve>, Vec<String>) {
+    let m = &inp.analysis.model;
+    let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
+    let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
+    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let ci = cycle_inputs(inp);
+    let b = crate::components::bases(&ci);
+    let mut out = Vec::new();
+    let mut warn = Vec::new();
+    for (i, s) in o.streams.iter().enumerate().filter(|(_, s)| s.on) {
+        let name = if s.name.is_empty() { format!("Stream {}", i + 1) } else { s.name.clone() };
+        let c = match s.mode {
+            StreamMode::States => {
+                let fluid = if s.fluid.trim().is_empty() { crate::plots::detect_fluid(inp.script) } else { Some(s.fluid.trim().to_string()) };
+                let st = |k: i64| crate::components::state(&ci, &b, k, fluid.clone().map(|f| (f, true)));
+                let (a, z) = (st(s.from), st(s.to));
+                let mf = if s.m.trim().is_empty() {
+                    if a.m.is_finite() {
+                        a.m
+                    } else {
+                        z.m
+                    }
+                } else {
+                    scope.num(&s.m)
+                };
+                curve_states(&name, &a, &z, mf, 60)
+            }
+            StreamMode::Linear => curve_linear(&name, tu.to_si(scope.num(&s.t_in)), tu.to_si(scope.num(&s.t_out)), pu.to_si(scope.num(&s.q))),
+        };
+        match c {
+            Some(c) => out.push(c),
+            None => warn.push(format!("{name}: cannot be computed (check its states, mass flow or values).")),
+        }
+    }
+    (out, warn)
+}
+
+pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
+    let o = &def.ch.composite;
+    let m = &inp.analysis.model;
+    let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
+    let du = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::TempDiff, &m.unit_system);
+    let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
+    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, ..Default::default() };
+    let (cs, warn) = curves(o, inp);
+    for (k, w) in warn.iter().enumerate() {
+        let _ = (k, w);
+    }
+    let dt = du.to_si(scope.num(&o.dt_min)).max(0.0);
+    let dt = if dt.is_finite() { dt } else { 0.0 };
+    let tl = |s: &str| owned(&crate::varname::label_segs(&format!("{s} [{}]", tu.symbol)));
+    let ql = |s: &str| owned(&crate::varname::label_segs(&format!("{s} [{}]", pu.symbol)));
+    let tx = |t: f64| tu.from_si(t);
+    let qx = |q: f64| pu.from_si(q);
+    let us = format!(" {}", pu.symbol);
+    match o.view {
+        View::Streams => {
+            spec.x_label = if def.x_label.is_empty() { ql("Q̇") } else { owned(&crate::varname::label_segs(&def.x_label)) };
+            spec.y_label = if def.y_label.is_empty() { tl("T") } else { owned(&crate::varname::label_segs(&def.y_label)) };
+            for (k, c) in cs.iter().enumerate() {
+                let mut s = SeriesSpec::line(c.pts.iter().map(|p| [qx(p[1]), tx(p[0])]).collect(), st.color(k), st.line_pt * 1.2);
+                s.label = vec![Lbl::Text(format!("{} ({})", c.name, if c.hot { "hot" } else { "cold" }))];
+                s.legend = true;
+                spec.series.push(s);
+            }
+        }
+        View::Composite => {
+            let hot: Vec<&Curve> = cs.iter().filter(|c| c.hot).collect();
+            let cold: Vec<&Curve> = cs.iter().filter(|c| !c.hot).collect();
+            let tg = targets(&cs, dt);
+            let (hs, ct) = (if o.shifted { -dt / 2.0 } else { 0.0 }, if o.shifted { dt / 2.0 } else { 0.0 });
+            let hc: Vec<[f64; 2]> = composite(&hot).into_iter().map(|p| [qx(p[1]), tx(p[0] + hs)]).collect();
+            let cc: Vec<[f64; 2]> = composite(&cold).into_iter().map(|p| [qx(p[1] + tg.qc), tx(p[0] + ct)]).collect();
+            spec.x_label = if def.x_label.is_empty() { ql("Q̇") } else { owned(&crate::varname::label_segs(&def.x_label)) };
+            spec.y_label = if def.y_label.is_empty() { tl(if o.shifted { "T*" } else { "T" }) } else { owned(&crate::varname::label_segs(&def.y_label)) };
+            // heat recovered: between the curves where both exist
+            if o.shade && hc.len() >= 2 && cc.len() >= 2 {
+                let (a, b) = (hc[0][0].max(cc[0][0]), hc[hc.len() - 1][0].min(cc[cc.len() - 1][0]));
+                if b > a {
+                    let interp = |c: &[[f64; 2]], q: f64| {
+                        let k = c.partition_point(|p| p[0] <= q).clamp(1, c.len() - 1);
+                        let (p, r) = (c[k - 1], c[k]);
+                        if r[0] > p[0] {
+                            p[1] + (r[1] - p[1]) * (q - p[0]) / (r[0] - p[0])
+                        } else {
+                            r[1]
+                        }
+                    };
+                    let n = 80;
+                    let qs: Vec<f64> = (0..=n).map(|k| a + (b - a) * k as f64 / n as f64).collect();
+                    let mut poly: Vec<[f64; 2]> = qs.iter().map(|q| [*q, interp(&hc, *q)]).collect();
+                    poly.extend(qs.iter().rev().map(|q| [*q, interp(&cc, *q)]));
+                    let mut p = PatchSpec::filled(poly, [150, 150, 150]);
+                    p.alpha = 0.18;
+                    p.tip = format!("Heat recovered\n{}{us}", fmt_val(qx(b - a).max(b - a), o.decimals));
+                    p.label = vec![Lbl::Text("Heat recovery".into())];
+                    spec.patches.push(p);
+                }
+            }
+            let mut h = SeriesSpec::line(hc.clone(), o.hot, st.line_pt * 1.4);
+            h.label = vec![Lbl::Text("Hot composite".into())];
+            h.legend = true;
+            h.tips = hc.iter().map(|p| format!("Hot composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
+            let mut c = SeriesSpec::line(cc.clone(), o.cold, st.line_pt * 1.4);
+            c.label = vec![Lbl::Text("Cold composite".into())];
+            c.legend = true;
+            c.tips = cc.iter().map(|p| format!("Cold composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
+            spec.series.push(h);
+            spec.series.push(c);
+            if o.show_pinch && tg.pinch.is_finite() {
+                // the pinch: hot at T* + dT/2, cold at T* - dT/2, at the same Q
+                let th = tg.pinch + dt / 2.0;
+                let q = hot.iter().map(|c| c.h_at(th)).sum::<f64>();
+                let (yh, yc) = (tx(th + hs), tx(tg.pinch - dt / 2.0 + ct));
+                let mut s = SeriesSpec::line(vec![[qx(q), yh], [qx(q), yc]], st.ink().fg, st.line_pt);
+                s.line = LineKind::Dashed;
+                s.marker = Marker::Circle;
+                s.size = st.marker_pt;
+                s.marker_color = st.ink().fg;
+                s.tips = vec![format!("Pinch\nhot {} {}, cold {} {}", fmt_val(tx(th), -1), tu.symbol, fmt_val(tx(tg.pinch - dt / 2.0), -1), tu.symbol); 2];
+                spec.series.push(s);
+                spec.texts.push(TextSpec::pinned([qx(q), 0.5 * (yh + yc)], format!("  pinch, ΔT_min = {} {}", fmt_val(du.from_si(dt), -1), du.symbol), HAlign::Left, 0, 0.8));
+            }
+            if o.targets && hc.len() >= 2 && cc.len() >= 2 {
+                let top = hc.iter().chain(&cc).map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+                let bot = hc.iter().chain(&cc).map(|p| p[1]).fold(f64::INFINITY, f64::min);
+                let text = format!(
+                    "Q_H,min = {}{us}\nQ_C,min = {}{us}\nrecovered {}{us}",
+                    fmt_val(qx(tg.qh), o.decimals),
+                    fmt_val(qx(tg.qc), o.decimals),
+                    fmt_val(qx(composite(&hot).last().map(|p| p[1]).unwrap_or(0.0) - tg.qc), o.decimals)
+                );
+                let x = hc[0][0].min(cc[0][0]);
+                let _ = bot;
+                spec.texts.push(TextSpec::pinned([x, top], text, HAlign::Left, 1, 0.8));
+            }
+        }
+        View::Grand => {
+            let tg = targets(&cs, dt);
+            spec.x_label = if def.x_label.is_empty() { ql("Net heat flow Q̇") } else { owned(&crate::varname::label_segs(&def.x_label)) };
+            spec.y_label = if def.y_label.is_empty() { tl("Shifted temperature T*") } else { owned(&crate::varname::label_segs(&def.y_label)) };
+            let pts: Vec<[f64; 2]> = tg.gcc.iter().map(|p| [qx(p[1]), tx(p[0])]).collect();
+            let mut s = SeriesSpec::line(pts.clone(), st.color(0), st.line_pt * 1.4);
+            s.label = vec![Lbl::Text("Grand composite curve".into())];
+            s.legend = true;
+            s.tips = pts.iter().map(|p| format!("T* = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
+            spec.series.push(s);
+            spec.vlines.push(VLineSpec { x: 0.0, y: f64::NAN, label: String::new(), color: [150, 150, 150] });
+            if o.targets {
+                if let (Some(f), Some(l)) = (pts.first(), pts.last()) {
+                    spec.texts.push(TextSpec::pinned(*f, format!(" Q_H,min = {}{us}", fmt_val(f[0], o.decimals)), HAlign::Left, 0, 0.8));
+                    spec.texts.push(TextSpec::pinned(*l, format!(" Q_C,min = {}{us}", fmt_val(l[0], o.decimals)), HAlign::Left, 0, 0.8));
+                }
+            }
+            if o.show_pinch && tg.pinch.is_finite() {
+                spec.texts.push(TextSpec::pinned([0.0, tx(tg.pinch)], format!(" pinch T* = {} {}", fmt_val(tx(tg.pinch), -1), tu.symbol), HAlign::Left, 0, 0.8));
+            }
+        }
+    }
+    spec
+}
+
+pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, scope: &Scope) {
+    let o = &mut def.ch.composite;
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut o.view, View::Composite, "Composite curves");
+        ui.selectable_value(&mut o.view, View::Grand, "Grand composite");
+        ui.selectable_value(&mut o.view, View::Streams, "Streams");
+    });
+    ui.horizontal(|ui| {
+        ui.label("ΔT_min");
+        ui.add(egui::TextEdit::singleline(&mut o.dt_min).desired_width(90.0).font(egui::TextStyle::Monospace));
+        let v = scope.eval(&o.dt_min).map(|r| r.0);
+        match v {
+            Ok(v) => ui.label(RichText::new(format!("= {}", fmt_val(v, -1))).small().weak()),
+            Err(e) => ui.label(RichText::new("⚠").color(egui::Color32::from_rgb(200, 120, 0))).on_hover_text(e),
+        };
+    });
+    ui.strong("Streams");
+    ui.label(
+        RichText::new("A stream between two states follows the fluid's real T(h); a linear one has a constant heat capacity. Hot or cold is found from the temperatures.")
+            .small()
+            .weak(),
+    );
+    let (cs, warn) = curves(o, inp);
+    let _ = cs;
+    let mut remove = None;
+    for (i, s) in o.streams.iter_mut().enumerate() {
+        ui.push_id(("stream", i), |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.on, "");
+                ui.add(egui::TextEdit::singleline(&mut s.name).hint_text("name").desired_width(90.0));
+                ui.selectable_value(&mut s.mode, StreamMode::States, "states");
+                ui.selectable_value(&mut s.mode, StreamMode::Linear, "linear");
+                if ui.small_button("del").clicked() {
+                    remove = Some(i);
+                }
+            });
+            match s.mode {
+                StreamMode::States => {
+                    ui.horizontal(|ui| {
+                        ui.label("state");
+                        ui.add(egui::DragValue::new(&mut s.from).range(0..=999));
+                        ui.label("to");
+                        ui.add(egui::DragValue::new(&mut s.to).range(0..=999));
+                        ui.add(egui::TextEdit::singleline(&mut s.fluid).hint_text("fluid (auto)").desired_width(70.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("m [kg/s]");
+                        ui.add(egui::TextEdit::singleline(&mut s.m).hint_text("m array").desired_width(90.0).font(egui::TextStyle::Monospace));
+                    });
+                }
+                StreamMode::Linear => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut s.t_in).hint_text("T in").desired_width(60.0));
+                        ui.label("to");
+                        ui.add(egui::TextEdit::singleline(&mut s.t_out).hint_text("T out").desired_width(60.0));
+                        ui.add(egui::TextEdit::singleline(&mut s.q).hint_text("duty").desired_width(70.0));
+                    });
+                }
+            }
+        });
+    }
+    for w in warn {
+        ui.label(RichText::new(w).small().color(egui::Color32::from_rgb(200, 120, 0)));
+    }
+    if let Some(i) = remove {
+        o.streams.remove(i);
+    }
+    if ui.button("+ stream").clicked() {
+        let n = o.streams.len();
+        let last = o.streams.last().map(|s| s.to).unwrap_or(1);
+        o.streams.push(Stream { name: format!("Stream {}", n + 1), from: last, to: last + 1, ..Default::default() });
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Colours");
+        ui.color_edit_button_srgb(&mut o.hot).on_hover_text("Hot composite");
+        ui.color_edit_button_srgb(&mut o.cold).on_hover_text("Cold composite");
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut o.shade, "Shade recovery");
+        ui.checkbox(&mut o.show_pinch, "Pinch");
+        ui.checkbox(&mut o.targets, "Targets");
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut o.shifted, "Shifted temperatures");
+        crate::charts::decimals_ui(ui, &mut o.decimals);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four streams (CP in kW/K): cold 20→180 °C CP 20, hot 250→40 °C CP 15,
+    /// cold 140→230 °C CP 30, hot 200→80 °C CP 25, ΔT_min = 10 K. Problem
+    /// table by hand: surpluses 150, -600, 100, -400, 1400, -200, -200 kW
+    /// in the shifted intervals 245/235/195/185/145/75/35/25 °C; the cascade
+    /// is lowest (-750) at 145 °C, so Q_H,min = 750 kW, Q_C,min = 1000 kW and
+    /// the pinch is at 145 °C shifted (150 °C hot, 140 °C cold). This is the
+    /// four-stream example of Kemp (2007), Pinch Analysis and Process
+    /// Integration, 2nd ed., ch. 2 (7.5 MW / 10 MW in its units).
+    #[test]
+    fn four_stream_problem() {
+        let k = |c: f64| c + 273.15;
+        let cs = vec![
+            curve_linear("1 cold", k(20.0), k(180.0), 20.0 * 160.0).unwrap(),
+            curve_linear("2 hot", k(250.0), k(40.0), 15.0 * 210.0).unwrap(),
+            curve_linear("3 cold", k(140.0), k(230.0), 30.0 * 90.0).unwrap(),
+            curve_linear("4 hot", k(200.0), k(80.0), 25.0 * 120.0).unwrap(),
+        ];
+        let t = targets(&cs, 10.0);
+        assert!((t.qh - 750.0).abs() < 1e-6, "{}", t.qh);
+        assert!((t.qc - 1000.0).abs() < 1e-6, "{}", t.qc);
+        assert!((t.pinch - k(145.0)).abs() < 1e-9, "{}", t.pinch);
+    }
+}
