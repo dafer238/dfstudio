@@ -132,8 +132,11 @@ pub fn fingerprint(s: &Settings, studies: &StudyResults, files: &[Artifact]) -> 
         return h.finish();
     }
     let mut st = project_state(s, studies);
+    // view state, saved but not an edit: the pan and zoom of the cycle
+    // diagram and the plot shown
     st.cycle.offset = [0.0; 2];
     st.cycle.zoom = 1.0;
+    st.plots.sel = 0;
     serde_json::to_string(&st).unwrap_or_default().hash(&mut h);
     for t in &s.tables {
         for r in &t.results {
@@ -355,7 +358,7 @@ mod tests {
     }
 
     /// The fingerprint follows every saved change, and not the pan and zoom
-    /// of the diagram.
+    /// of the diagram or the plot shown.
     #[test]
     fn fingerprint_follows_saved_state() {
         let mut s = Settings::default();
@@ -365,6 +368,10 @@ mod tests {
         s.cycle.zoom = 2.5;
         s.cycle.offset = [10.0, -4.0];
         assert_eq!(fingerprint(&s, &r, &[]), h0);
+        // choosing another plot to show is not an edit
+        s.plots.sel = 3;
+        assert_eq!(fingerprint(&s, &r, &[]), h0);
+        s.plots.sel = 0;
         s.cycle.title = "Rankine".into();
         let h1 = fingerprint(&s, &r, &[]);
         assert_ne!(h1, h0);
