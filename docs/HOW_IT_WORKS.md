@@ -268,23 +268,58 @@ of the Newton form (Dennis and Schnabel, 1996, ch. 6; Nocedal and Wright,
    stagnated block whose residual is below √1e-10 = 1e-5 is accepted and
    reported as "converged to reduced tolerance".
 
+**Fluid-aware start values.** Before the first Newton run of a block, the
+unknowns that still have their automatic start (§5.1; an enthalpy at
+1 kJ/kg, where no fluid property can be evaluated) and are an input of a
+property call get a physical value (`solver::fluid_start`):
+
+- an input of a call whose output is set takes the value that makes the call
+  consistent, computed directly by the property library with the other
+  input pair: h in `T = temperature(CO2, P=p, h=h)` with T and P set is
+  `enthalpy(CO2, T=T, P=p)` (exact inversion, no iteration);
+- otherwise, when the other input is a set pressure, the input (an enthalpy,
+  entropy or density) takes its value at that pressure and at the mean
+  temperature of the set states within two equations (25 °C if none).
+
+Only the arguments of the call are evaluated, never the call itself, so a
+call that would fail at the automatic values does not stop it. Guesses and
+the warm start are never changed.
+
 If Newton's method fails on both forms (§2.2), the block is solved again by
 a **robust start-up** that needs no guesses (`solver::robust_solve`):
 
 1. *Tearing sweep.* The block's equations are solved one at a time, each for
-   its only unknown not yet set (direct evaluation of `v = expression`, else
-   a safeguarded scalar Newton iteration), in causal order. When no equation
-   has a single unknown left, one variable is *torn*: preferably a guessed
-   variable, then an absolute temperature or pressure, then a fraction, the
-   one that unlocks the most equations. A torn temperature or pressure
-   starts from the mean of the absolute states of the same kind found
-   nearest to it in the equation graph (at most four equation hops), e.g.
-   the inlet and outlet temperatures of the streams it exchanges heat with.
-   Temperature differences (`dK`, `dC`) never seed a state. A property
-   inversion that cannot start from its automatic value (an enthalpy at
-   1 kJ/kg) is started from the values of the same quantity nearby.
-2. Newton's method from that consistent point.
-3. If it fails, a **Newton homotopy** H(x, λ) = F(x) − (1 − λ)·F(x₀) and
+   its only unknown not yet set (direct evaluation of `v = expression`, an
+   exact property inversion as above, else a safeguarded scalar Newton
+   iteration), in causal order. When no equation has a single unknown left,
+   one variable is *torn*: preferably a guessed variable, then an absolute
+   temperature or pressure, then a fraction, the one that unlocks the most
+   equations. A torn temperature or pressure starts from the mean of the
+   absolute states of the same kind found nearest to it in the equation
+   graph (at most four equation hops). Temperature differences (`dK`, `dC`)
+   never seed a state. An equation that calls a costly user function (one
+   with a loop, such as a search for the minimum temperature difference
+   inside an exchanger) is not solved for an unknown by scalar iteration: it
+   is left as a residual of step 2, unless it defines its unknown
+   explicitly.
+2. *Newton's method on the tear variables.* The sweep's causal order is
+   recorded, and the equations left over (whose unknowns were all set by
+   then) are residuals g(t) of the few torn variables t: every evaluation
+   replays the sweep from t, so every iterate is a consistent state of the
+   block, as in the sequential-modular method of flowsheet simulators
+   (Westerberg et al., 1979; Biegler, Grossmann and Westerberg, 1997). The
+   Jacobian of g is by forward differences; the step is a
+   Levenberg–Marquardt step limited to 10 % of each tear's value (a trust
+   region: temperatures and pressures change gradually between consistent
+   states) with backtracking. A start that does not reduce ‖g‖² by 3 % in
+   three steps, 20 % in six or 75 % in ten is abandoned for the next. With
+   a single tear and a single residual, the tear's range is also scanned for
+   a sign change of g, which is then bisected: this crosses a jump that
+   stops Newton's method, such as that of u(T, P) at the saturation
+   temperature in a closed system heated from a wet to a superheated state.
+   A converged point is polished by Newton's method on the whole block.
+3. Newton's method on the whole block from the sweep start points.
+4. If it fails, a **Newton homotopy** H(x, λ) = F(x) − (1 − λ)·F(x₀) and
    then a **fixed-point homotopy** H(x, λ) = λ·F(x) + (1 − λ)·(x − x₀) are
    followed from λ = 0, where x₀ solves them, to λ = 1 by
    **pseudo-arclength continuation**: tangent predictor and Newton corrector
@@ -292,30 +327,42 @@ a **robust start-up** that needs no guesses (`solver::robust_solve`):
    turning points of the path in λ (Keller, 1977; Allgower and Georg, 2003;
    Wayburn and Seader, 1987). The unknowns are scaled by their magnitude,
    and trial points outside `$Bounds` shorten the step.
-4. A converged point is accepted only if it is a **regular root**: the
+5. A converged point is accepted only if it is a **regular root**: the
    smallest-to-largest pivot ratio of the equilibrated Jacobian exceeds
    1e-12. A singular root, such as the zero-flow solution of a cycle where
    the states of a stream drop out of every balance, is removed by
    **deflation** (the residuals are multiplied by 1/‖(x − r)/s‖² + 1; Farrell,
    Birkisson and Funke, 2015) and the same start is tried again.
-5. Steps 1–4 are repeated from up to eight start points: the first as in
-   step 1, the others with the torn temperatures and pressures spread over
-   the range of the states already known (a Halton sequence; Halton, 1960).
+
+Steps 1–2 are repeated from up to 64 start points: the first as in step 1,
+the others with the torn temperatures and pressures spread over a range by
+a Halton sequence (Halton, 1960). The range is that of the set states of the
+tear's own fluid (the fluid of the property calls that take it), when it
+holds two distinct values: the states of a CO2 loop are seeded between the
+CO2 temperatures already known, not between those of the hot gas and the
+cooling water. Otherwise it is that of all set states, and with fewer than
+two of them 250–1500 K and 0.1–300 bar. Steps 3–4 use the first eight
+start points.
 
 Blocks that Newton's method solves are not affected. With the robust
 start-up on, the first Newton runs of a block are limited to 60 iterations,
 so that a block that cannot be solved from its start values reaches it
-quickly; full-length Newton runs are tried last. The start points are first
-tried with short Newton runs, and continuation follows from each of them.
-The whole fallback has a time budget (`SolveOptions::robust_seconds`,
-10 s, counted from the start of the solve; a block reached later gets at
-least 3 s): a model that cannot be solved fails in about that time. The
-solve can also be stopped at any moment (*Stop*, next to the spinner while
-solving): the block being solved and those after it are reported as not
-converged and the values reached so far are kept. Guesses or the warm start
-remain the faster route once a model has been solved (a cold start of a
-30–60 equation block with property calls takes a few seconds). A block for
-which only a singular root is found is reported as not converged.
+quickly; when the start values cannot even be evaluated, the run on the
+equations as written is also limited to 5 % of the time budget (at least
+0.5 s), since each of its iterations may be slow. Full-length Newton runs
+are tried last. The whole fallback has a time budget
+(`SolveOptions::robust_seconds`, 15 s, counted from the start of the solve;
+a block reached later gets at least 3 s): a model that cannot be solved
+fails in about that time. While a model is solving, the line next to the
+spinner shows the block (number, size), the method in use (Newton, tear
+iteration and start number, Newton from a start, continuation with its λ),
+the current residual and whether it is still falling, and the time used.
+The solve can be stopped at any moment (*Stop*): the block being solved and
+those after it are reported as not converged and the values reached so far
+are kept. Guesses or the warm start remain the faster route once a model
+has been solved (a cold start of a 30–60 equation block with property calls
+and exchanger pinch searches takes a few seconds). A block for which only a
+singular root is found is reported as not converged.
 
 Unknowns of a block that did not converge keep their last iterate, and the
 following blocks are still solved with those values, so that as much of the
@@ -557,6 +604,7 @@ tables or another solver.
 * Allgower, E.L., Georg, K. (2003). *Introduction to Numerical Continuation Methods*. SIAM Classics in Applied Mathematics 45. doi:10.1137/1.9780898719154
 * Bell, I.H., Wronski, J., Quoilin, S., Lemort, V. (2014). Pure and pseudo-pure fluid thermophysical property evaluation and the open-source thermophysical property library CoolProp. *Industrial & Engineering Chemistry Research* 53(6), 2498–2508. doi:10.1021/ie4033999
 * Berge, C. (1957). Two theorems in graph theory. *Proceedings of the National Academy of Sciences* 43(9), 842–844. doi:10.1073/pnas.43.9.842
+* Biegler, L.T., Grossmann, I.E., Westerberg, A.W. (1997). *Systematic Methods of Chemical Process Design*. Prentice Hall (ch. 4, process flowsheeting: tearing and convergence of recycle loops).
 * Brent, R.P. (1973). *Algorithms for Minimization without Derivatives*. Prentice-Hall (ch. 4, root finding; ch. 5, minimisation).
 * Broyden, C.G. (1965). A class of methods for solving nonlinear simultaneous equations. *Mathematics of Computation* 19(92), 577–593. doi:10.1090/S0025-5718-1965-0198670-6
 * Chase, M.W. (1998). NIST-JANAF Thermochemical Tables, 4th ed. *Journal of Physical and Chemical Reference Data*, Monograph 9.
@@ -576,4 +624,5 @@ tables or another solver.
 * Storn, R., Price, K. (1997). Differential evolution: a simple and efficient heuristic for global optimization over continuous spaces. *Journal of Global Optimization* 11, 341–359. doi:10.1023/A:1008202821328
 * Tarjan, R.E. (1972). Depth-first search and linear graph algorithms. *SIAM Journal on Computing* 1(2), 146–160. doi:10.1137/0201010
 * Wayburn, T.L., Seader, J.D. (1987). Homotopy continuation methods for computer-aided process design. *Computers & Chemical Engineering* 11(1), 7–25. doi:10.1016/0098-1354(87)80002-9
+* Westerberg, A.W., Hutchison, H.P., Motard, R.L., Winter, P. (1979). *Process Flowsheeting*. Cambridge University Press.
 * Zavoico, A.B. (2001). *Solar Power Tower Design Basis Document*. SAND2001-2100, Sandia National Laboratories.

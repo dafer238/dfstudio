@@ -497,9 +497,14 @@ table: `Mt`, `kt`, `hPa`, `kbar`, `nm`, `mA`.
    start-up tries again without guesses (a consistent start built from the
    block's own equations, continuation, several start points; see
    [HOW_IT_WORKS.md](HOW_IT_WORKS.md) §5.2), within the **time limit** set in
-   *Solve > Time limit* (10 s by default, saved with the project; 0 turns it
-   off). While a model is solving, **Stop** next to the spinner ends the
-   solve and keeps the values reached so far.
+   *Solve > Time limit* (15 s by default, saved with the project; 0 turns it
+   off). While a model is solving, the line next to the spinner shows the
+   block being solved, the method in use (Newton, the robust start-up's tear
+   iteration and start number, continuation), the residual and whether it is
+   still falling, and the time used: a residual that keeps falling is worth
+   waiting for, one that stops falling over several starts suggests initial
+   values are needed. **Stop** ends the solve and keeps the values reached so
+   far.
 4. The status bar reports blocks, iterations and the largest scaled
    residual; a failed block is named in the Problems panel. After an
    explicit solve that fails, the *Model not solved* window says whether the

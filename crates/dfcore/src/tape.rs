@@ -168,6 +168,14 @@ impl Tape {
 
     /// Forward sweep; returns all node values in `scratch.vals`.
     fn forward(&self, x: &[f64], s: &mut Scratch, need_grad: bool) -> Result<(), EvalError> {
+        self.forward_to(x, s, need_grad, self.ops.len())
+    }
+
+    /// Forward sweep over the prefix `ops[..upto]` only. Ops are stored in
+    /// topological order, so every node below `upto` depends only on nodes
+    /// below it; nodes after it (e.g. a property call that would fail at the
+    /// current point) are never evaluated.
+    fn forward_to(&self, x: &[f64], s: &mut Scratch, need_grad: bool, upto: usize) -> Result<(), EvalError> {
         let n = self.ops.len();
         s.vals.clear();
         s.vals.resize(n, 0.0);
@@ -176,7 +184,7 @@ impl Tape {
                 s.ext_grads.resize_with(n, Vec::new);
             }
         }
-        for i in 0..n {
+        for i in 0..upto.min(n) {
             let v = match &self.ops[i] {
                 Op::Const(c) => *c,
                 Op::Var(id) => x[*id as usize],
@@ -218,7 +226,7 @@ impl Tape {
     }
 
     pub fn eval(&self, root: u32, x: &[f64], s: &mut Scratch) -> Result<f64, EvalError> {
-        self.forward(x, s, false)?;
+        self.forward_to(x, s, false, root as usize + 1)?;
         Ok(s.vals[root as usize])
     }
 

@@ -35,6 +35,32 @@ pub trait ExtFn: Send + Sync {
         None
     }
     fn eval(&self, args: &[f64]) -> Result<f64, String>;
+    /// Whether one evaluation is expensive (a user function with a loop,
+    /// such as a search over an exchanger): the robust start-up then does
+    /// not solve its equation for an unknown by a scalar iteration, but keeps
+    /// it as a residual of the tear iteration (see `solver::tearing_sweep`).
+    fn costly(&self) -> bool {
+        false
+    }
+    /// The value of argument `k` for which the function equals `y`, the
+    /// other arguments held, when it can be computed directly (a property
+    /// call evaluated with another input pair: `T = temperature(CO2, P=p,
+    /// h=?)` gives h from (T, P)). `None`: not available.
+    fn invert(&self, _k: usize, _args: &[f64], _y: f64) -> Option<f64> {
+        None
+    }
+    /// A physically valid value of argument `k` (an enthalpy, entropy,
+    /// density...) at the temperature `t_si` (K), the other argument held
+    /// (a pressure): a start value for an unknown state. `None`: not
+    /// available.
+    fn state_start(&self, _k: usize, _args: &[f64], _t_si: f64) -> Option<f64> {
+        None
+    }
+    /// The fluid whose properties the function evaluates, if any: states
+    /// of one fluid share a temperature and pressure range.
+    fn fluid(&self) -> Option<&str> {
+        None
+    }
     /// Physical range of each argument, if restricted (empty: unknown).
     fn arg_kinds(&self) -> Vec<Option<ArgKind>> {
         Vec::new()
@@ -342,9 +368,29 @@ pub struct UserFn {
     pub label: String,
 }
 
+/// Whether a function body has a loop (in itself or in a procedure it calls).
+fn has_loop(body: &[IStmt], depth: usize) -> bool {
+    body.iter().any(|st| match st {
+        IStmt::Repeat(..) | IStmt::While(..) | IStmt::For { .. } => true,
+        IStmt::If(c, a, b) => costly_expr(c, depth) || has_loop(a, depth) || has_loop(b, depth),
+        IStmt::Call(cell, ..) => depth < 8 && cell.def.get().is_some_and(|d| has_loop(&d.body, depth + 1)),
+        IStmt::Assign(_, e) | IStmt::AssignIdx(_, _, e) => costly_expr(e, depth),
+        _ => false,
+    })
+}
+
+/// Whether an expression calls a costly function (e.g. a function whose body
+/// has a loop).
+fn costly_expr(e: &Expr1, depth: usize) -> bool {
+    depth < 8 && e.tape.ops.iter().any(|op| matches!(op, Op::Ext(f, ..) if f.costly()))
+}
+
 impl ExtFn for UserFn {
     fn name(&self) -> &str {
         &self.label
+    }
+    fn costly(&self) -> bool {
+        self.cell.def.get().is_some_and(|d| has_loop(&d.body, 0))
     }
     fn eval(&self, args: &[f64]) -> Result<f64, String> {
         Ok(call_func(&self.cell, args)?[self.index])

@@ -6,6 +6,36 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **Cold start without initial values for harder models.** The robust
+  start-up now iterates on the few torn variables of a block with Newton's
+  method, replaying the block's causal order from them so every iterate is
+  a consistent state (the sequential-modular method of flowsheet
+  simulators), from up to 64 start points. The five native sCO2 benchmark
+  models (Brayton, recuperated Brayton, RC, MRC, Echogen) and a native EIB
+  model solve with no initial values; RC, MRC and Echogen did not before.
+- **Fluid-aware start values.** An unknown enthalpy, entropy or density
+  that is an input of a property call starts from its value at the known
+  pressure and a nearby temperature, or from the exact inversion of the
+  call when its output is known (h from T and P), instead of 1 kJ/kg.
+- Seed ranges per fluid: torn temperatures and pressures are spread over
+  the range of the known states of their own fluid.
+- A single torn variable is also bracketed over its range and bisected,
+  which crosses jumps such as u(T, P) at saturation (closed systems heated
+  through the phase change).
+- **Live solver status** next to the spinner: block, method (Newton, tear
+  iteration and start, continuation and λ), residual and whether it is
+  falling, and the time used, to decide whether to wait or stop.
+- `dfs run --time-limit s` sets the robust start-up time limit.
+
+### Changed
+- Default time limit of the robust start-up: 15 s (was 10 s). Projects
+  keep the limit they were saved with.
+- An equation that calls a costly user function (one with a loop) is not
+  solved by scalar iteration during the start-up; it stays a residual.
+- Evaluating part of an equation (an argument of a property call) no longer
+  evaluates the rest of it.
+
 ## [1.7.3] - 2026-12-06
 
 ### Added

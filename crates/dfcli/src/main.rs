@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! dfs run   model.dfs [--units eng|si|si-kpa|imperial]   solve and print variables
+//!           [--time-limit s]                          robust start-up time limit (default 15 s)
 //! dfs check model.dfs                                 structural analysis only
 //! dfs info  model.df                                  list the sections of a project file
 //! dfs pack  model.dfs -o model.df [--attach f ...]    solve and save as a .df project
@@ -18,7 +19,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "DeltaF Studio command-line solver
 
-usage: dfs <run|check|info|pack|unpack|export> <file> [--units eng|si|si-kpa|imperial] [-o out.df] [--attach files...] [--project state.json] [--table name=file.csv ...]
+usage: dfs <run|check|info|pack|unpack|export> <file> [--units eng|si|si-kpa|imperial] [--time-limit s] [-o out.df] [--attach files...] [--project state.json] [--table name=file.csv ...]
        dfs --version
 
   run    model.dfs    solve and print the variables (.df projects too)
@@ -159,7 +160,16 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let sopts = SolveOptions::default();
+    let mut sopts = SolveOptions::default();
+    if let Some(i) = args.iter().position(|a| a == "--time-limit") {
+        match args.get(i + 1).and_then(|s| s.parse::<f64>().ok()).filter(|t| *t >= 0.0) {
+            Some(t) => sopts.robust_seconds = t,
+            None => {
+                eprintln!("--time-limit needs a number of seconds (0 turns the robust start-up off)");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut x = solver::initial_values(&model, &sopts);
     let sol = solver::solve_with_plan(&model, &plan, &mut x, &sopts);
     println!("{} ({:.2} ms)", sol.message, sol.elapsed_ms);

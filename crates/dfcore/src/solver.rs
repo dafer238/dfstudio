@@ -41,21 +41,88 @@ pub struct SolveOptions {
     /// and those after it are reported as not converged.
     #[serde(skip)]
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Filled by the solver as it works, for a live display of its state
+    /// (block, method, residual and whether it is falling).
+    #[serde(skip)]
+    pub progress: Option<Progress>,
 }
 
+/// Live state of a running solve (see [`SolveOptions::progress`]).
+#[derive(Debug, Clone, Default)]
+pub struct SolveProgress {
+    /// Block being solved (from 1) and the number of blocks.
+    pub block: usize,
+    pub blocks: usize,
+    /// Equations of the block.
+    pub size: usize,
+    /// What the solver is doing, e.g. "Newton" or "robust start-up: tear
+    /// iteration, start 4/64".
+    pub stage: String,
+    /// Current residual of the method in use (scaled; NaN: none yet).
+    pub residual: f64,
+    /// Smallest residual of the current stage.
+    pub best: f64,
+    /// Residual updates since the best one last fell by 1 % or more.
+    pub stalled: usize,
+    /// Continuation parameter (0 to 1) while a homotopy runs.
+    pub lambda: Option<f64>,
+    /// Start of the solve, and the time allowed for the robust start-up.
+    pub started: Option<Instant>,
+    pub limit: f64,
+}
+
+impl SolveProgress {
+    fn set_stage(&mut self, stage: String) {
+        self.stage = stage;
+        self.lambda = None;
+        self.residual = f64::NAN;
+        self.best = f64::INFINITY;
+        self.stalled = 0;
+    }
+    fn set_residual(&mut self, r: f64) {
+        self.residual = r;
+        if r.is_finite() && r < 0.99 * self.best {
+            self.best = r;
+            self.stalled = 0;
+        } else {
+            self.stalled += 1;
+        }
+    }
+    /// The residual is falling: it reached a new low within the last few
+    /// updates.
+    pub fn falling(&self) -> bool {
+        self.best.is_finite() && self.stalled < 5
+    }
+}
+
+pub type Progress = Arc<std::sync::Mutex<SolveProgress>>;
+
 fn default_robust_seconds() -> f64 {
-    10.0
+    15.0
 }
 
 impl Default for SolveOptions {
     fn default() -> Self {
-        SolveOptions { max_iter: 250, rtol: 1e-10, default_guess: 1.0, robust_seconds: default_robust_seconds(), cancel: None }
+        SolveOptions { max_iter: 250, rtol: 1e-10, default_guess: 1.0, robust_seconds: default_robust_seconds(), cancel: None, progress: None }
     }
 }
 
 impl SolveOptions {
     fn cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+    fn report(&self, f: impl FnOnce(&mut SolveProgress)) {
+        if let Some(p) = &self.progress {
+            if let Ok(mut g) = p.lock() {
+                f(&mut g);
+            }
+        }
+    }
+    fn stage(&self, stage: impl FnOnce() -> String) {
+        self.report(|p| p.set_stage(stage()));
+    }
+    fn residual(&self, r: f64) {
+        self.report(|p| p.set_residual(r));
     }
 }
 
@@ -262,13 +329,17 @@ struct Ctx<'a> {
     timed_out: bool,
     /// Inside [`robust_solve`]: the deadline applies.
     robust: bool,
+    /// End of the time allowed for the current short Newton run, so that a
+    /// block whose equations are costly to evaluate (e.g. an exchanger with
+    /// an interior pinch search) reaches the robust start-up quickly.
+    short_until: Option<Instant>,
 }
 
 impl Ctx<'_> {
     /// Whether the current iteration must stop: the user cancelled, or the
     /// robust start-up ran out of time.
     fn stop(&self, opts: &SolveOptions) -> bool {
-        opts.cancelled() || (self.robust && self.deadline.is_some_and(|d| Instant::now() >= d))
+        opts.cancelled() || (self.robust && self.deadline.is_some_and(|d| Instant::now() >= d)) || self.short_until.is_some_and(|d| Instant::now() >= d)
     }
     /// scaled residual of equation e
     fn resid(&mut self, e: u32, x: &[f64]) -> Option<f64> {
@@ -289,8 +360,19 @@ fn Scratch_val(s: &Scratch, n: u32) -> f64 {
 /// on entry and the solution on exit.
 pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOptions) -> Solution {
     let t0 = Instant::now();
-    let mut ctx =
-        Ctx { model, sc: Scratch::default(), grad: Vec::new(), natural: false, deflate: Vec::new(), deadline: None, robust: false, t0, tears: Vec::new(), timed_out: false };
+    let mut ctx = Ctx {
+        model,
+        sc: Scratch::default(),
+        grad: Vec::new(),
+        natural: false,
+        deflate: Vec::new(),
+        deadline: None,
+        robust: false,
+        t0,
+        tears: Vec::new(),
+        timed_out: false,
+        short_until: None,
+    };
     let mut reports = Vec::with_capacity(plan.blocks.len());
     let mut known = plan.fixed.clone();
     let mut converged = true;
@@ -319,6 +401,16 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
         }
         ctx.tears.clear();
         ctx.timed_out = false;
+        if b.explicit.is_none() {
+            opts.report(|p| {
+                p.block = bi + 1;
+                p.blocks = plan.blocks.len();
+                p.size = b.vars.len();
+                p.started.get_or_insert(t0);
+                p.limit = opts.robust_seconds;
+                p.set_stage("Newton".into());
+            });
+        }
         let rep = if let Some(ex) = b.explicit { solve_explicit(&mut ctx, b, ex, x) } else { solve_block(&mut ctx, b, x, opts, &known) };
         if rep.converged {
             for &v in &b.vars {
@@ -466,6 +558,10 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
     };
     let robust_on = opts.robust_seconds > 0.0;
     let short = if robust_on { SolveOptions { max_iter: opts.max_iter.min(SHORT_NEWTON), ..opts.clone() } } else { opts.clone() };
+    // the robust start-up builds its own consistent start from the
+    // automatic values; the fluid-aware start serves the direct Newton runs
+    let auto0 = get(x);
+    fluid_start(ctx, b, x, opts, known);
     let start = get(x);
     ctx.natural = false;
     let rep = newton(ctx, b, x, &short);
@@ -484,7 +580,19 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
         ctx.natural = false;
         rep
     };
+    // the natural form runs only after the usual form has failed: when its
+    // iterations are slow, it gets a bounded share of the time before the
+    // robust start-up
+    // (only when the usual form could not even start, i.e. the start
+    // values are far from a solution; a block that Newton started on keeps
+    // its natural-form run whole)
+    if robust_on && rep.iterations == 0 {
+        let cap = (opts.robust_seconds * 0.05).max(0.5);
+        ctx.short_until = Some(Instant::now() + Duration::from_secs_f64(cap));
+    }
+    opts.stage(|| "Newton (equations as written)".into());
     let rep2 = natural(ctx, x, &short);
+    ctx.short_until = None;
     if rep2.converged {
         return rep2;
     }
@@ -498,7 +606,7 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
         ctx.robust = true;
         // robust start: a consistent start point from the block's own
         // equations (tearing sweep), Newton, then continuation
-        put(x, &start);
+        put(x, &auto0);
         let rep3 = robust_solve(ctx, b, x, opts, known);
         if rep3.converged {
             ctx.robust = false;
@@ -510,6 +618,7 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
                 if out_of_time(ctx) {
                     break;
                 }
+                opts.stage(|| "Newton, full length".into());
                 let rep4 = if form == 0 {
                     put(x, &start);
                     ctx.natural = false;
@@ -538,6 +647,113 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
     }
     put(x, &first);
     rep
+}
+
+/// Fluid-aware start values for the unknowns of a block that still have
+/// their automatic start ([`auto_start`]), such as an enthalpy at 1 J/kg,
+/// where the fluid's properties cannot be evaluated:
+/// 1. an input of a property call whose output has a value, e.g. h in
+///    `T = temperature(CO2, P=p, h=h)` with T set, takes the value that makes
+///    the call consistent (h from T and P; [`invert_eq`]);
+/// 2. otherwise an input of a property call whose other input is a set
+///    pressure, e.g. h in `s = entropy(Water, P=p, h=h)`, takes its value at
+///    that pressure and the temperature of the states nearby (25 °C if none).
+/// Repeated while it sets values, so that they propagate through the block.
+fn fluid_start(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, known: &[bool]) {
+    let model = ctx.model;
+    let mut auto: Vec<bool> = b.vars.iter().map(|&v| !model.guesses.contains_key(&v) && x[v as usize] == auto_start(model, v, opts)).collect();
+    if !auto.iter().any(|a| *a) {
+        return;
+    }
+    let pos = |v: VarId| b.vars.iter().position(|w| *w == v);
+    for pass in 0..6 {
+        let mut changed = false;
+        for (i, &e) in b.eqs.iter().enumerate() {
+            for k in 0..b.vars.len() {
+                let v = b.vars[k];
+                if !auto[k] || !b.cols[i].contains(&k) {
+                    continue;
+                }
+                let is_set = |u: VarId| known[u as usize] || pos(u).is_some_and(|p| !auto[p]);
+                let val = match prop_input(model, e, v) {
+                    Some((out, f, ka, args)) => {
+                        let vals: Option<Vec<f64>> =
+                            args.iter().enumerate().map(|(j, &n)| if j == ka { Some(f64::NAN) } else { model.eqs[e as usize].tape.eval(n, x, &mut ctx.sc).ok() }).collect();
+                        let others_set = args.iter().enumerate().all(|(j, &n)| j == ka || model.eqs[e as usize].tape.vars_of(n).iter().all(|u| is_set(*u)));
+                        match (vals, others_set) {
+                            (Some(vals), true) if is_set(out) => f.invert(ka, &vals, x[out as usize]),
+                            (Some(vals), true) if pass >= 2 => {
+                                let t = neighbour_temperature(model, v, x, is_set).unwrap_or(298.15);
+                                f.state_start(ka, &vals, t)
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(val) = val {
+                    let (lo, hi) = model.bounds.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                    x[v as usize] = val.clamp(lo, hi);
+                    auto[k] = false;
+                    changed = true;
+                }
+            }
+        }
+        if !changed && pass >= 2 {
+            break;
+        }
+    }
+}
+
+/// For an equation `u = f(args)` with `f` external and `v` a direct
+/// argument: (u, f, position of v, argument nodes).
+fn prop_input(model: &Model, e: u32, v: VarId) -> Option<(VarId, std::sync::Arc<dyn crate::funcs::ExtFn>, usize, Vec<u32>)> {
+    let eq = &model.eqs[e as usize];
+    let t = &eq.tape;
+    for (side, other) in [(eq.lhs, eq.rhs), (eq.rhs, eq.lhs)] {
+        let Op::Var(u) = t.ops[side as usize] else { continue };
+        if u == v {
+            continue;
+        }
+        let Op::Ext(f, st, l) = &t.ops[other as usize] else { continue };
+        let args: Vec<u32> = t.args[*st as usize..(*st + *l) as usize].to_vec();
+        let k = args.iter().position(|&n| matches!(t.ops[n as usize], Op::Var(w) if w == v))?;
+        return Some((u, f.clone(), k, args));
+    }
+    None
+}
+
+/// Mean absolute temperature (K) of the set states within two equations of
+/// `v`, if any.
+fn neighbour_temperature(model: &Model, v: VarId, x: &[f64], is_set: impl Fn(VarId) -> bool) -> Option<f64> {
+    let mut vals = Vec::new();
+    let mut front = vec![v];
+    let mut seen = vec![false; model.vars.len()];
+    seen[v as usize] = true;
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for &u in &front {
+            for eq in &model.eqs {
+                if !eq.vars.contains(&u) {
+                    continue;
+                }
+                for &w in &eq.vars {
+                    if !seen[w as usize] {
+                        seen[w as usize] = true;
+                        next.push(w);
+                        if is_set(w) && state_dim(model, w) == Some(Dim::TEMP) && x[w as usize].is_finite() {
+                            vals.push(model.unit_system.unit_for(Dim::TEMP).to_si(x[w as usize]));
+                        }
+                    }
+                }
+            }
+        }
+        if !vals.is_empty() {
+            break;
+        }
+        front = next;
+    }
+    (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
 }
 
 /// Newton iterations allowed before a block goes to the robust start-up.
@@ -607,20 +823,35 @@ fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, k
         singular.push(rep);
         Some(false)
     };
-    // 1. consistent starts by tearing, each followed by a short Newton run
+    // 1. consistent starts by tearing. Each is first improved by Newton on
+    // the tears alone (cheap: a few unknowns, every iterate consistent),
+    // so many starts can be tried; a start whose tear iteration converges
+    // is polished by Newton on the whole block.
     let mut starts: Vec<Vec<f64>> = Vec::new();
     let mut done = false;
-    'starts: for attempt in 0..ROBUST_STARTS {
+    'tears: for attempt in 0..TEAR_STARTS {
         if ctx.stop(opts) {
             break;
         }
         put(x, &start);
-        let torn = tearing_sweep(ctx, b, x, known, attempt, &span);
+        let mut order = SweepOrder::default();
+        let torn = tearing_sweep(ctx, b, x, known, attempt, &span, &mut order);
         if attempt > 0 && torn == 0 {
             break; // nothing to vary: further starts would repeat the first
         }
+        if starts.len() < ROBUST_STARTS {
+            starts.push(get(x));
+        }
+        opts.stage(|| format!("robust start-up: tear iteration on {} unknowns, start {}/{TEAR_STARTS}", order.tears.len(), attempt + 1));
+        let solved = tear_newton(ctx, b, x, &order, opts)
+            || (attempt == 0 && {
+                opts.stage(|| "robust start-up: scan of the tear range".into());
+                tear_bracket(ctx, b, x, &order, &span, opts)
+            });
+        if !solved {
+            continue;
+        }
         let x0 = get(x);
-        starts.push(x0.clone());
         for _pass in 0..2 {
             put(x, &x0);
             ctx.natural = false;
@@ -628,17 +859,40 @@ fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, k
             match check(ctx, x, rep, &mut last) {
                 Some(true) => {
                     done = true;
-                    break 'starts;
+                    break 'tears;
                 }
-                Some(false) => continue, // deflated: once more from the same start
+                Some(false) => continue,
                 None => break,
             }
         }
     }
-    // 2. continuation from the same starts
+    // 2. Newton on the whole block from the sweep starts
     if !done {
-        'paths: for x0 in &starts {
+        'starts: for (si, x0) in starts.iter().enumerate() {
+            opts.stage(|| format!("robust start-up: Newton from start {}/{}", si + 1, starts.len()));
+            for _pass in 0..2 {
+                if ctx.stop(opts) {
+                    break 'starts;
+                }
+                put(x, x0);
+                ctx.natural = false;
+                let rep = newton(ctx, b, x, &quick);
+                match check(ctx, x, rep, &mut last) {
+                    Some(true) => {
+                        done = true;
+                        break 'starts;
+                    }
+                    Some(false) => continue, // deflated: once more from the same start
+                    None => break,
+                }
+            }
+        }
+    }
+    // 3. continuation from the same starts
+    if !done {
+        'paths: for (si, x0) in starts.iter().enumerate() {
             for fixed_point in [false, true] {
+                opts.stage(|| format!("robust start-up: continuation ({} homotopy) from start {}/{}", if fixed_point { "fixed-point" } else { "Newton" }, si + 1, starts.len()));
                 for _pass in 0..2 {
                     if ctx.stop(opts) {
                         break 'paths;
@@ -734,10 +988,49 @@ const SINGULAR_RATIO: f64 = 1e-12;
 /// values, the others spread over the model's temperature and pressure range.
 const ROBUST_STARTS: usize = 8;
 
+/// Start points whose tears are iterated alone ([`tear_newton`]) before
+/// Newton on the whole block is tried: cheap, so many more.
+const TEAR_STARTS: usize = 64;
+
 /// Range of the absolute temperatures and pressures already set (known
-/// from earlier blocks or fixed by the start values of the block).
-fn state_span(model: &Model, x: &[f64], known: &[bool]) -> [(f64, f64); 2] {
-    let mut span = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+/// from earlier blocks or fixed by the start values of the block): over all
+/// states, and for each fluid (the states of a working fluid lie between its
+/// own set temperatures far more often than between those of a hot gas and a
+/// cooling water).
+struct StateSpan {
+    all: [(f64, f64); 2],
+    fluid: std::collections::HashMap<String, [(f64, f64); 2]>,
+}
+
+impl StateSpan {
+    /// Range for an unknown of dimension index `i` (0 temperature, 1
+    /// pressure): its fluid's, when that holds two distinct values.
+    fn get(&self, model: &Model, v: VarId, i: usize) -> (f64, f64) {
+        if let Some(r) = var_fluid(model, v).and_then(|f| self.fluid.get(&f)).map(|s| s[i]) {
+            if r.0 < r.1 {
+                return r;
+            }
+        }
+        let r = self.all[i];
+        if r.0 < r.1 {
+            return r;
+        }
+        // fewer than two distinct set states: the usual range of
+        // engineering systems (250-1500 K, 0.1-300 bar), widened to include
+        // the set state
+        let (d, lo, hi) = if i == 0 { (Dim::TEMP, 250.0, 1500.0) } else { (Dim::PRESSURE, 1e4, 3e7) };
+        let u = model.unit_system.unit_for(d);
+        let (lo, hi) = (u.from_si(lo), u.from_si(hi));
+        if r.0.is_finite() {
+            (lo.min(r.0), hi.max(r.1))
+        } else {
+            (lo, hi)
+        }
+    }
+}
+
+fn state_span(model: &Model, x: &[f64], known: &[bool]) -> StateSpan {
+    let mut span = StateSpan { all: [(f64::INFINITY, f64::NEG_INFINITY); 2], fluid: std::collections::HashMap::new() };
     for v in 0..model.vars.len() {
         if !known.get(v).copied().unwrap_or(false) || !x[v].is_finite() {
             continue;
@@ -747,9 +1040,30 @@ fn state_span(model: &Model, x: &[f64], known: &[bool]) -> [(f64, f64); 2] {
             Some(Dim::PRESSURE) => 1,
             _ => continue,
         };
-        span[i] = (span[i].0.min(x[v]), span[i].1.max(x[v]));
+        span.all[i] = (span.all[i].0.min(x[v]), span.all[i].1.max(x[v]));
+        if let Some(f) = var_fluid(model, v as VarId) {
+            let e = span.fluid.entry(f).or_insert([(f64::INFINITY, f64::NEG_INFINITY); 2]);
+            e[i] = (e[i].0.min(x[v]), e[i].1.max(x[v]));
+        }
     }
     span
+}
+
+/// The fluid of the first property call that takes `v` directly as an
+/// argument.
+fn var_fluid(model: &Model, v: VarId) -> Option<String> {
+    for eq in &model.eqs {
+        let t = &eq.tape;
+        for op in &t.ops {
+            if let Op::Ext(f, st, l) = op {
+                let Some(fl) = f.fluid() else { continue };
+                if t.args[*st as usize..(*st + *l) as usize].iter().any(|&n| matches!(t.ops[n as usize], Op::Var(w) if w == v)) {
+                    return Some(fl.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Radical inverse of `i` in base `p` (Halton sequence, a low-discrepancy
@@ -781,7 +1095,20 @@ fn meaningful_start(model: &Model, v: VarId) -> u32 {
 }
 
 /// Assign the block's unknowns one equation at a time (see [`robust_solve`]).
-fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attempt: usize, span: &[(f64, f64); 2]) -> usize {
+/// The causal order a tearing sweep found: the equations solved one at a
+/// time for one unknown each (block positions), the torn unknowns, and the
+/// equations left over once every unknown was assigned. Replaying the order
+/// from new tear values gives a consistent point; the leftover residuals
+/// are then functions of the tears alone ([`tear_newton`]).
+#[derive(Default, Clone)]
+struct SweepOrder {
+    steps: Vec<(usize, usize)>,
+    tears: Vec<usize>,
+    left: Vec<usize>,
+}
+
+fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attempt: usize, span: &StateSpan, rec: &mut SweepOrder) -> usize {
+    *rec = SweepOrder::default();
     const PRIMES: [usize; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
     let mut torn = 0usize;
     let n = b.vars.len();
@@ -795,6 +1122,22 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
         }
     }
     let unassigned_in = |i: usize, assigned: &[bool]| -> Vec<usize> { b.cols[i].iter().filter(|&&c| c != usize::MAX && !assigned[c]).copied().collect() };
+    // equations with an expensive function (e.g. a search over an exchanger)
+    // are not solved for an unknown by iteration: their unknown is torn and
+    // they stay residuals of the tear iteration; an explicit definition
+    // (`v = f(...)`) is still evaluated directly
+    let costly: Vec<bool> = b
+        .eqs
+        .iter()
+        .map(|&e| {
+            let t = &model.eqs[e as usize].tape;
+            t.ops.iter().any(|op| matches!(op, Op::Ext(f, ..) if f.costly()))
+        })
+        .collect();
+    let explicit_in = |i: usize, v: VarId| -> bool {
+        let eq = &model.eqs[b.eqs[i] as usize];
+        [(eq.lhs, eq.rhs), (eq.rhs, eq.lhs)].iter().any(|&(side, other)| matches!(eq.tape.ops[side as usize], Op::Var(u) if u == v) && !eq.tape.vars_of(other).contains(&v))
+    };
     loop {
         // an equation with exactly one unassigned unknown: solve it for that unknown
         let mut progress = false;
@@ -804,10 +1147,15 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
             }
             let un = unassigned_in(i, &assigned);
             match un.len() {
-                0 => used[i] = true,
+                0 => {
+                    used[i] = true;
+                    rec.left.push(i);
+                }
+                1 if costly[i] && !explicit_in(i, b.vars[un[0]]) => {}
                 1 => {
                     let k = un[0];
                     let v = b.vars[k];
+                    rec.steps.push((i, k));
                     if !solve_scalar(ctx, b.eqs[i], v, x) && !model.guesses.contains_key(&v) {
                         // e.g. a property inversion that cannot start from
                         // the automatic value: start from the values of the
@@ -871,6 +1219,7 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
             Some((k, _)) => {
                 let v = b.vars[k];
                 if !model.guesses.contains_key(&v) {
+                    rec.tears.push(k);
                     let sd = state_dim(model, v);
                     if attempt == 0 || sd.is_none() {
                         let is_set = |u: VarId| known[u as usize] || b.vars.iter().position(|w| *w == u).is_some_and(|p| assigned[p]);
@@ -879,7 +1228,7 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
                         }
                     } else if let Some(d) = sd {
                         // spread over the range of the states already known
-                        let (lo, hi) = span[if d == Dim::TEMP { 0 } else { 1 }];
+                        let (lo, hi) = span.get(model, v, if d == Dim::TEMP { 0 } else { 1 });
                         if lo < hi {
                             let u = halton(attempt, PRIMES[torn % PRIMES.len()]);
                             x[v as usize] = if d == Dim::PRESSURE && lo > 0.0 { lo * (hi / lo).powf(u) } else { lo + (hi - lo) * u };
@@ -898,6 +1247,233 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
         }
     }
     torn
+}
+
+/// Recompute the block from the tears in the causal order of a sweep
+/// ([`SweepOrder`]), each step from the current values. False if a step
+/// cannot be solved.
+fn replay(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], order: &SweepOrder) -> bool {
+    for &(i, k) in &order.steps {
+        let ok = solve_scalar(ctx, b.eqs[i], b.vars[k], x);
+        if !ok && ctx.resid(b.eqs[i], x).is_none_or(|r| r.abs() > 1e-9) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Residuals (scaled) of the equations a sweep left over.
+fn left_residuals(ctx: &mut Ctx, b: &PBlock, x: &[f64], order: &SweepOrder) -> Option<Vec<f64>> {
+    order.left.iter().map(|&i| ctx.resid(b.eqs[i], x)).collect()
+}
+
+/// Newton's method on the torn unknowns of a block (reduced space): the
+/// other unknowns follow from the tears by replaying the sweep's causal
+/// order, so every iterate is a consistent state of the block, and the
+/// unknowns are the leftover equations' residuals as functions of the tears
+/// (tearing with Newton on the tear variables, the method of
+/// sequential-modular flowsheet simulators; Westerberg et al., *Process
+/// Flowsheeting*, Cambridge University Press 1979, ch. 4; Biegler, Grossmann
+/// & Westerberg, *Systematic Methods of Chemical Process Design*, Prentice
+/// Hall 1997, ch. 4). The Jacobian is by forward differences over the few
+/// tears; steps are Levenberg-Marquardt with a backtracking line search.
+/// `x` is left at the best consistent point found. Returns whether the
+/// leftover residuals vanished.
+/// One tear and one residual: scan the tear over its range for a sign
+/// change of the residual and bisect it. Unlike Newton's method this crosses
+/// a jump, such as that of u(T, P) at the saturation temperature when a
+/// closed system is heated from liquid to vapour at constant pressure; a
+/// jump itself, which also changes sign, is rejected by the polish that
+/// follows, and the next bracket is tried.
+fn tear_bracket(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], order: &SweepOrder, span: &StateSpan, opts: &SolveOptions) -> bool {
+    if order.tears.len() != 1 || order.left.len() != 1 {
+        return false;
+    }
+    let v = b.vars[order.tears[0]];
+    let model = ctx.model;
+    let (lo, hi) = match state_dim(model, v) {
+        Some(Dim::TEMP) => span.get(model, v, 0),
+        Some(Dim::PRESSURE) => span.get(model, v, 1),
+        _ => return false,
+    };
+    let (blo, bhi) = model.bounds.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+    let (lo, hi) = (lo.max(blo), hi.min(bhi));
+    if !(lo < hi) {
+        return false;
+    }
+    let base = x.to_vec();
+    let res = |ctx: &mut Ctx, t: f64| -> Option<(f64, Vec<f64>)> {
+        let mut xt = base.clone();
+        xt[v as usize] = t;
+        if !replay(ctx, b, &mut xt, order) {
+            return None;
+        }
+        let g = left_residuals(ctx, b, &xt, order)?;
+        g[0].is_finite().then_some((g[0], xt))
+    };
+    const N: usize = 48;
+    let grid: Vec<f64> = (0..=N).map(|k| lo + (hi - lo) * k as f64 / N as f64).collect();
+    let mut prev: Option<(f64, f64)> = None;
+    for &t in &grid {
+        if ctx.stop(opts) {
+            return false;
+        }
+        let Some((g, _)) = res(ctx, t) else {
+            prev = None;
+            continue;
+        };
+        if let Some((tp, gp)) = prev {
+            if gp.signum() != g.signum() {
+                let (mut a, mut ga, mut c) = (tp, gp, t);
+                for _ in 0..60 {
+                    let m = 0.5 * (a + c);
+                    match res(ctx, m) {
+                        Some((gm, _)) if gm.signum() == ga.signum() => {
+                            a = m;
+                            ga = gm;
+                        }
+                        Some(_) => c = m,
+                        None => break,
+                    }
+                    if (c - a).abs() <= 1e-12 * m.abs().max(1.0) {
+                        break;
+                    }
+                }
+                if let Some((gm, xt)) = res(ctx, 0.5 * (a + c)) {
+                    // a root, not a jump: the residual vanishes there
+                    if gm.abs() < 1e-6 {
+                        x.copy_from_slice(&xt);
+                        return true;
+                    }
+                }
+            }
+        }
+        prev = Some((t, g));
+    }
+    false
+}
+
+fn tear_newton(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], order: &SweepOrder, opts: &SolveOptions) -> bool {
+    let m = order.tears.len();
+    let nr = order.left.len();
+    if m == 0 || nr == 0 || m > 12 {
+        return false;
+    }
+    let tv: Vec<VarId> = order.tears.iter().map(|&k| b.vars[k]).collect();
+    let bounds: Vec<(f64, f64)> = tv.iter().map(|v| ctx.model.bounds.get(v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY))).collect();
+    let mut cur = x.to_vec();
+    if !replay(ctx, b, &mut cur, order) {
+        return false;
+    }
+    let Some(mut g) = left_residuals(ctx, b, &cur, order) else { return false };
+    let mut f = norm2(&g);
+    let mut lambda = 1e-6f64;
+    let f0 = f;
+    for it in 0..40 {
+        // a start that does not make progress is left for the next one
+        // (a start in the basin of a solution reduces the residual by tens
+        // of per cent in its first steps even within the trust region; one
+        // near a spurious minimum stalls within a few per cent)
+        if (it == 3 && f > 0.97 * f0) || (it == 6 && f > 0.8 * f0) || (it == 10 && f > 0.25 * f0) {
+            break;
+        }
+        if ctx.stop(opts) {
+            break;
+        }
+        opts.residual(f.sqrt());
+        if g.iter().all(|r| r.abs() < 1e-9) {
+            break;
+        }
+        // forward-difference Jacobian (nr x m)
+        let mut jac = vec![0.0; nr * m];
+        let mut ok = true;
+        for j in 0..m {
+            let v = tv[j] as usize;
+            let t = cur[v];
+            let mut h = 1e-7 * t.abs().max(1.0);
+            if t + h > bounds[j].1 {
+                h = -h;
+            }
+            let mut xp = cur.clone();
+            xp[v] = t + h;
+            let gp = if replay(ctx, b, &mut xp, order) { left_residuals(ctx, b, &xp, order) } else { None };
+            match gp {
+                Some(gp) => {
+                    for i in 0..nr {
+                        jac[i * m + j] = (gp[i] - g[i]) / h;
+                    }
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            break;
+        }
+        // Levenberg-Marquardt step: (JtJ + lambda diag) dt = -Jt g
+        let mut accepted = false;
+        for _ in 0..12 {
+            let mut a = vec![0.0; m * m];
+            let mut rhs = vec![0.0; m];
+            for p in 0..m {
+                for q in 0..m {
+                    a[p * m + q] = (0..nr).map(|i| jac[i * m + p] * jac[i * m + q]).sum();
+                }
+                rhs[p] = (0..nr).map(|i| jac[i * m + p] * g[i]).sum();
+            }
+            for p in 0..m {
+                a[p * m + p] *= 1.0 + lambda;
+                a[p * m + p] += lambda * 1e-12;
+            }
+            let mut dt = vec![0.0; m];
+            if !lu_solve(&a, &rhs, &mut dt, m) {
+                lambda = (lambda * 10.0).max(1e-6);
+                continue;
+            }
+            // trust region: no tear moves by more than 10 % of its value
+            // (states such as temperatures and pressures change gradually
+            // between consistent points), then backtracking
+            let big = (0..m).map(|j| dt[j].abs() / (0.1 * cur[tv[j] as usize].abs().max(1.0))).fold(0.0f64, f64::max);
+            let mut step = if big > 1.0 { 1.0 / big } else { 1.0 };
+            for _ in 0..8 {
+                let mut xt = cur.clone();
+                for j in 0..m {
+                    let v = tv[j] as usize;
+                    xt[v] = (cur[v] + step * dt[j]).clamp(bounds[j].0, bounds[j].1);
+                }
+                if replay(ctx, b, &mut xt, order) {
+                    if let Some(gt) = left_residuals(ctx, b, &xt, order) {
+                        let ft = norm2(&gt);
+                        if ft < f {
+                            cur = xt;
+                            g = gt;
+                            f = ft;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
+                step *= 0.5;
+            }
+            if accepted {
+                lambda = (lambda * 0.1).max(1e-12);
+                break;
+            }
+            lambda = (lambda * 10.0).max(1e-6);
+            if lambda > 1e8 {
+                break;
+            }
+        }
+        if !accepted {
+            break;
+        }
+    }
+    for v in &b.vars {
+        x[*v as usize] = cur[*v as usize];
+    }
+    g.iter().all(|r| r.abs() < 1e-9)
 }
 
 /// Values already set near `v` in the equation graph for quantities of the
@@ -981,6 +1557,38 @@ fn state_dim(model: &Model, v: VarId) -> Option<Dim> {
     (dim == Dim::TEMP || dim == Dim::PRESSURE).then_some(dim)
 }
 
+/// The value of `v` that satisfies an equation `u = f(..., v, ...)` where
+/// `f` is an external function that can be inverted for that argument
+/// ([`crate::funcs::ExtFn::invert`]): a property call evaluated with another
+/// input pair, e.g. h from T and P for `T = temperature(CO2, P=p, h=h)`.
+/// `v` must be a direct argument of `f` and appear nowhere else.
+fn invert_eq(ctx: &mut Ctx, e: u32, v: VarId, x: &[f64]) -> Option<f64> {
+    let eq = &ctx.model.eqs[e as usize];
+    let t = &eq.tape;
+    for (side, other) in [(eq.lhs, eq.rhs), (eq.rhs, eq.lhs)] {
+        let Op::Var(u) = t.ops[side as usize] else { continue };
+        if u == v {
+            continue;
+        }
+        let Op::Ext(f, st, l) = &t.ops[other as usize] else { continue };
+        let args = &t.args[*st as usize..(*st + *l) as usize];
+        let k = args.iter().position(|&n| matches!(t.ops[n as usize], Op::Var(w) if w == v))?;
+        if args.iter().enumerate().any(|(j, &n)| j != k && t.vars_of(n).contains(&v)) {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for (j, &n) in args.iter().enumerate() {
+            vals.push(if j == k { f64::NAN } else { t.eval(n, x, &mut ctx.sc).ok()? });
+        }
+        let y = x[u as usize];
+        if !y.is_finite() {
+            return None;
+        }
+        return f.invert(k, &vals, y);
+    }
+    None
+}
+
 /// Solve one equation for one unknown, the others held at their values:
 /// direct evaluation when the equation defines it (`v = f(...)`), else a
 /// safeguarded scalar Newton iteration. The value is kept only if it is
@@ -1002,6 +1610,16 @@ fn solve_scalar(ctx: &mut Ctx, e: u32, v: VarId, x: &mut [f64]) -> bool {
     let Some(pos) = eq.vars.iter().position(|u| *u == v) else {
         return false;
     };
+    // a property call: computed directly with another input pair
+    if let Some(val) = invert_eq(ctx, e, v, x) {
+        let keep = x[v as usize];
+        x[v as usize] = val.clamp(lo, hi);
+        if ctx.resid(e, x).is_some_and(|r| r.abs() < 1e-8) {
+            return true;
+        }
+        x[v as usize] = keep;
+    }
+    let eq = &ctx.model.eqs[e as usize];
     let x_start = x[v as usize];
     let mut grad = vec![0.0; eq.vars.len()];
     let resid = |ctx: &mut Ctx, x: &[f64], grad: &mut [f64]| -> Option<(f64, f64)> {
@@ -1121,6 +1739,7 @@ fn homotopy(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, fixed
         if ctx.stop(opts) {
             break;
         }
+        opts.report(|p| p.lambda = Some(y[n]));
         // tangent at y: [[Jₛ, F₀], [t_prevᵀ]] t = e_{n+1}
         set_x(x, &y);
         if block_eval(ctx, b, x, &mut r, Some(&mut jac), &mut scl).is_err() {
@@ -1349,6 +1968,7 @@ fn newton(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions) -> Bloc
     let mut f = norm2(&r);
     loop {
         let maxr = true_residual(ctx, b, x);
+        opts.residual(maxr);
         if maxr <= opts.rtol {
             return BlockReport { size: n, iterations: it, residual: maxr, converged: true, explicit: false, message: None };
         }

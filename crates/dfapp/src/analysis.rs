@@ -120,6 +120,8 @@ pub struct Worker {
     pub solving: bool,
     /// Cancel flag of the last solve submitted.
     cancel: Arc<AtomicBool>,
+    /// Live state of the last solve submitted (block, method, residual).
+    pub progress: dfcore::solver::Progress,
 }
 
 impl Worker {
@@ -135,11 +137,15 @@ impl Worker {
                     while let Ok(r) = rx_req.try_recv() {
                         let solve = req.solve && !r.solve;
                         let cancel = req.solve_opts.cancel.clone();
+                        let progress = req.solve_opts.progress.clone();
                         req = r;
                         if solve {
                             req.solve = true;
                             if req.solve_opts.cancel.is_none() {
                                 req.solve_opts.cancel = cancel;
+                            }
+                            if req.solve_opts.progress.is_none() {
+                                req.solve_opts.progress = progress;
                             }
                         }
                     }
@@ -151,7 +157,7 @@ impl Worker {
                 }
             })
             .expect("spawn analysis thread");
-        Worker { tx, rx, busy: false, solving: false, cancel: Arc::new(AtomicBool::new(false)) }
+        Worker { tx, rx, busy: false, solving: false, cancel: Arc::new(AtomicBool::new(false)), progress: Default::default() }
     }
 
     pub fn submit(&mut self, mut r: Request) {
@@ -160,6 +166,8 @@ impl Worker {
             // a fresh flag per solve: stopping one never stops the next
             self.cancel = Arc::new(AtomicBool::new(false));
             r.solve_opts.cancel = Some(self.cancel.clone());
+            self.progress = Default::default();
+            r.solve_opts.progress = Some(self.progress.clone());
             self.solving = true;
         }
         let _ = self.tx.send(r);
@@ -169,6 +177,35 @@ impl Worker {
     /// not converged, and the values reached so far are kept.
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// One line on the state of the running solve, and a longer hover text;
+    /// `None` before the first block that needs an iteration.
+    pub fn progress_text(&self) -> Option<(String, String)> {
+        let p = self.progress.lock().ok()?.clone();
+        if p.block == 0 {
+            return None;
+        }
+        let mut line = format!("Block {}/{} ({} eq.): {}", p.block, p.blocks, p.size, p.stage);
+        if let Some(l) = p.lambda {
+            line += &format!(", λ = {l:.3}");
+        } else if p.residual.is_finite() {
+            line += &format!(", residual {:.1e} {}", p.residual, if p.falling() { "falling" } else { "not falling" });
+        }
+        if let Some(t0) = p.started {
+            line += &format!(" · {:.1} s", t0.elapsed().as_secs_f64());
+        }
+        let hover = format!(
+            "Block {} of {} that needs an iteration has {} equations.\n\
+             Newton's method is tried first. When it cannot solve a block from its start values, the robust start-up \
+             takes over: it iterates on a few torn unknowns from up to 64 starts, then Newton from those starts, then \
+             continuation (λ from 0 to 1).\n\
+             A falling residual means the current method is converging; one that stops falling over several starts \
+             suggests the model needs start values (Initial values) or has no solution.\n\
+             The robust start-up stops after {:.0} s from the start of the solve (Solve > Time limit).",
+            p.block, p.blocks, p.size, p.limit
+        );
+        Some((line, hover))
     }
 
     pub fn poll(&mut self) -> Option<Analysis> {
