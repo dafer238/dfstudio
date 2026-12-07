@@ -94,6 +94,8 @@ pub struct CompositeOpts {
     pub view: View,
     pub hot: [u8; 3],
     pub cold: [u8; 3],
+    /// Opacities of the hot and cold curves.
+    pub alpha: [f32; 2],
     /// Shade the heat recovered between the curves.
     pub shade: bool,
     pub show_pinch: bool,
@@ -112,6 +114,7 @@ impl Default for CompositeOpts {
             view: View::Composite,
             hot: [213, 94, 0],
             cold: [0, 114, 178],
+            alpha: [1.0; 2],
             shade: true,
             show_pinch: true,
             targets: true,
@@ -213,6 +216,34 @@ pub fn composite(curves: &[&Curve]) -> Vec<[f64; 2]> {
     ts.into_iter().map(|t| [t, curves.iter().map(|c| c.h_at(t)).sum()]).collect()
 }
 
+/// Closest approach of the hot composite and the cold composite moved
+/// right by `q_off`, both as (T, Q) in SI with Q rising: (Q, T_hot, T_cold)
+/// where T_hot − T_cold is least over the heat both share. It is the pinch
+/// when the cascade has one, and otherwise (a threshold problem) the
+/// point that limits the heat recovery.
+pub fn closest_approach(hot: &[[f64; 2]], cold: &[[f64; 2]], q_off: f64) -> Option<(f64, f64, f64)> {
+    if hot.len() < 2 || cold.len() < 2 {
+        return None;
+    }
+    let t_at = |c: &[[f64; 2]], off: f64, q: f64| {
+        let k = c.partition_point(|p| p[1] + off <= q).clamp(1, c.len() - 1);
+        let (a, b) = (c[k - 1], c[k]);
+        if b[1] > a[1] {
+            a[0] + (b[0] - a[0]) * (q - a[1] - off) / (b[1] - a[1])
+        } else {
+            b[0]
+        }
+    };
+    let (lo, hi) = (hot[0][1].max(cold[0][1] + q_off), hot[hot.len() - 1][1].min(cold[cold.len() - 1][1] + q_off));
+    if hi <= lo {
+        return None;
+    }
+    // the difference is piecewise linear: its least value is at a breakpoint
+    let mut qs: Vec<f64> = hot.iter().map(|p| p[1]).chain(cold.iter().map(|p| p[1] + q_off)).filter(|q| *q >= lo && *q <= hi).collect();
+    qs.extend([lo, hi]);
+    qs.into_iter().map(|q| (q, t_at(hot, 0.0, q), t_at(cold, q_off, q))).filter(|x| x.1.is_finite() && x.2.is_finite()).min_by(|a, b| (a.1 - a.2).total_cmp(&(b.1 - b.2)))
+}
+
 /// Problem-table results.
 #[derive(Clone, Debug, Default)]
 pub struct Targets {
@@ -305,9 +336,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, ..Default::default() };
     let (cs, warn) = curves(o, inp);
-    for (k, w) in warn.iter().enumerate() {
-        let _ = (k, w);
-    }
+    spec.notes.extend(warn);
     let dt = du.to_si(scope.num(&o.dt_min)).max(0.0);
     let dt = if dt.is_finite() { dt } else { 0.0 };
     let tl = |s: &str| owned(&crate::varname::label_segs(&format!("{s} [{}]", tu.symbol)));
@@ -360,28 +389,48 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                 }
             }
             let mut h = SeriesSpec::line(hc.clone(), o.hot, st.line_pt * 1.4);
+            h.alpha = o.alpha[0];
             h.label = vec![Lbl::Text("Hot composite".into())];
             h.legend = true;
             h.tips = hc.iter().map(|p| format!("Hot composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
             let mut c = SeriesSpec::line(cc.clone(), o.cold, st.line_pt * 1.4);
+            c.alpha = o.alpha[1];
             c.label = vec![Lbl::Text("Cold composite".into())];
             c.legend = true;
             c.tips = cc.iter().map(|p| format!("Cold composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
             spec.series.push(h);
             spec.series.push(c);
-            if o.show_pinch && tg.pinch.is_finite() {
-                // the pinch: hot at T* + dT/2, cold at T* - dT/2, at the same Q
-                let th = tg.pinch + dt / 2.0;
-                let q = hot.iter().map(|c| c.h_at(th)).sum::<f64>();
-                let (yh, yc) = (tx(th + hs), tx(tg.pinch - dt / 2.0 + ct));
-                let mut s = SeriesSpec::line(vec![[qx(q), yh], [qx(q), yc]], st.ink().fg, st.line_pt);
-                s.line = LineKind::Dashed;
-                s.marker = Marker::Circle;
-                s.size = st.marker_pt;
-                s.marker_color = st.ink().fg;
-                s.tips = vec![format!("Pinch\nhot {} {}, cold {} {}", fmt_val(tx(th), -1), tu.symbol, fmt_val(tx(tg.pinch - dt / 2.0), -1), tu.symbol); 2];
-                spec.series.push(s);
-                spec.texts.push(TextSpec::pinned([qx(q), 0.5 * (yh + yc)], format!("  pinch, ΔT_min = {} {}", fmt_val(du.from_si(dt), -1), du.symbol), HAlign::Left, 0, 0.8));
+            if o.show_pinch {
+                // the pinch, or where a threshold problem's curves come closest,
+                // measured on the curves as drawn
+                if let Some((q, th, tc)) = closest_approach(&composite(&hot), &composite(&cold), tg.qc) {
+                    let (yh, yc) = (tx(th + hs), tx(tc + ct));
+                    let name = if tg.pinch.is_finite() { "Pinch" } else { "Closest approach" };
+                    let mut s = SeriesSpec::line(vec![[qx(q), yh], [qx(q), yc]], st.ink().fg, st.line_pt);
+                    s.line = LineKind::Dashed;
+                    s.marker = Marker::Circle;
+                    s.size = st.marker_pt;
+                    s.marker_color = st.ink().fg;
+                    s.tips = vec![
+                        format!(
+                            "{name}\nhot {} {}, cold {} {}\nΔT = {} {}",
+                            fmt_val(tx(th), -1),
+                            tu.symbol,
+                            fmt_val(tx(tc), -1),
+                            tu.symbol,
+                            fmt_val(du.from_si(th - tc), -1),
+                            du.symbol
+                        );
+                        2
+                    ];
+                    spec.series.push(s);
+                    let text = if tg.pinch.is_finite() {
+                        format!("  pinch, ΔT = {} {}", fmt_val(du.from_si(th - tc), -1), du.symbol)
+                    } else {
+                        format!("  closest approach, ΔT = {} {}\n  (threshold problem: no pinch)", fmt_val(du.from_si(th - tc), -1), du.symbol)
+                    };
+                    spec.texts.push(TextSpec::pinned([qx(q), 0.5 * (yh + yc)], text, HAlign::Left, 0, 0.8));
+                }
             }
             if o.targets && hc.len() >= 2 && cc.len() >= 2 {
                 let top = hc.iter().chain(&cc).map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
@@ -414,15 +463,31 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                     spec.texts.push(TextSpec::pinned(*l, format!(" Q_C,min = {}{us}", fmt_val(l[0], o.decimals)), HAlign::Left, 0, 0.8));
                 }
             }
-            if o.show_pinch && tg.pinch.is_finite() {
-                spec.texts.push(TextSpec::pinned([0.0, tx(tg.pinch)], format!(" pinch T* = {} {}", fmt_val(tx(tg.pinch), -1), tu.symbol), HAlign::Left, 0, 0.8));
+            if o.show_pinch {
+                // where the cascade is least: the pinch (zero), or the end a
+                // threshold problem reaches zero at
+                let at = if tg.pinch.is_finite() { tg.gcc.iter().find(|p| p[0] == tg.pinch) } else { tg.gcc.iter().min_by(|a, b| a[1].total_cmp(&b[1])) };
+                if let Some(p) = at {
+                    let mut m = SeriesSpec::line(vec![[qx(p[1]), tx(p[0])]], st.ink().fg, 0.0);
+                    m.line = LineKind::None;
+                    m.marker = Marker::Circle;
+                    m.size = st.marker_pt * 1.2;
+                    m.marker_color = st.ink().fg;
+                    spec.series.push(m);
+                    let text = if tg.pinch.is_finite() {
+                        format!(" pinch, T* = {} {}", fmt_val(tx(p[0]), -1), tu.symbol)
+                    } else {
+                        format!(" no pinch (threshold problem)\n least at T* = {} {}", fmt_val(tx(p[0]), -1), tu.symbol)
+                    };
+                    spec.texts.push(TextSpec::pinned([qx(p[1]), tx(p[0])], text, HAlign::Left, 0, 0.8));
+                }
             }
         }
     }
     spec
 }
 
-pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, scope: &Scope) {
+pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, _inp: &PlotInputs, scope: &Scope) {
     let o = &mut def.ch.composite;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut o.view, View::Composite, "Composite curves");
@@ -444,8 +509,6 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, scope: &Scop
             .small()
             .weak(),
     );
-    let (cs, warn) = curves(o, inp);
-    let _ = cs;
     let mut remove = None;
     for (i, s) in o.streams.iter_mut().enumerate() {
         ui.push_id(("stream", i), |ui| {
@@ -483,9 +546,6 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, scope: &Scop
             }
         });
     }
-    for w in warn {
-        ui.label(RichText::new(w).small().color(egui::Color32::from_rgb(200, 120, 0)));
-    }
     if let Some(i) = remove {
         o.streams.remove(i);
     }
@@ -497,8 +557,8 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, scope: &Scop
     ui.separator();
     ui.horizontal(|ui| {
         ui.label("Colours");
-        ui.color_edit_button_srgb(&mut o.hot).on_hover_text("Hot composite");
-        ui.color_edit_button_srgb(&mut o.cold).on_hover_text("Cold composite");
+        crate::colour_ui::edit_srgba(ui, &mut o.hot, &mut o.alpha[0]).on_hover_text("Hot composite");
+        crate::colour_ui::edit_srgba(ui, &mut o.cold, &mut o.alpha[1]).on_hover_text("Cold composite");
     });
     ui.horizontal(|ui| {
         ui.checkbox(&mut o.shade, "Shade recovery");
@@ -536,5 +596,10 @@ mod tests {
         assert!((t.qh - 750.0).abs() < 1e-6, "{}", t.qh);
         assert!((t.qc - 1000.0).abs() < 1e-6, "{}", t.qc);
         assert!((t.pinch - k(145.0)).abs() < 1e-9, "{}", t.pinch);
+        // the composites placed as drawn come closest at the pinch, ΔT_min apart
+        let hot: Vec<&Curve> = cs.iter().filter(|c| c.hot).collect();
+        let cold: Vec<&Curve> = cs.iter().filter(|c| !c.hot).collect();
+        let (_, th, tc) = closest_approach(&composite(&hot), &composite(&cold), t.qc).unwrap();
+        assert!((th - k(150.0)).abs() < 1e-6 && (tc - k(140.0)).abs() < 1e-6, "{th} {tc}");
     }
 }

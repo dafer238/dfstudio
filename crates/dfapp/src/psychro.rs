@@ -51,6 +51,8 @@ pub struct PsychroOpts {
     /// State order (e.g. "19,20"); empty: every state, in order.
     pub order: String,
     pub state_color: [u8; 3],
+    /// Opacity of the process lines and states.
+    pub state_alpha: f32,
 }
 
 impl Default for PsychroOpts {
@@ -76,6 +78,7 @@ impl Default for PsychroOpts {
             map_p: String::new(),
             order: String::new(),
             state_color: [213, 94, 0],
+            state_alpha: 1.0,
         }
     }
 }
@@ -317,6 +320,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             for (ci, ch) in chains.iter().enumerate() {
                 let pts: Vec<[f64; 2]> = ch.iter().filter_map(|k| states.iter().find(|s| s.0 == *k)).map(|s| s.1).collect();
                 let mut s = SeriesSpec::line(disp(&pts), o.state_color, st.line_pt * 1.3);
+                s.alpha = o.state_alpha;
                 if ci == 0 {
                     s.label = vec![Lbl::Text("Process".into())];
                     s.legend = true;
@@ -328,6 +332,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             dots.marker = Marker::Circle;
             dots.size = st.marker_pt * 1.3;
             dots.marker_color = o.state_color;
+            dots.alpha = o.state_alpha;
             dots.tips = states
                 .iter()
                 .map(|(k, q)| {
@@ -422,6 +427,6 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
     ui.horizontal(|ui| {
         ui.label("Order");
         ui.add(egui::TextEdit::singleline(&mut o.order).hint_text("19,20").desired_width(100.0));
-        ui.color_edit_button_srgb(&mut o.state_color);
+        crate::colour_ui::edit_srgba(ui, &mut o.state_color, &mut o.state_alpha);
     });
 }

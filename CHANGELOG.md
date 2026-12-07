@@ -39,10 +39,20 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   charts, scatter plots coloured by a variable, histograms, box plots,
   violin plots, contour maps and heat maps, Sankey and Grassmann diagrams.
 - **Thermodynamic charts**: composite and grand composite curves (T-Q,
-  pinch analysis), T-x-y / P-x-y diagrams and phase envelopes of binary
-  mixtures, and the psychrometric chart.
+  pinch analysis; the pinch is marked, or for a threshold problem, which
+  has none, the closest approach of the curves), T-x-y / P-x-y diagrams and
+  phase envelopes of binary mixtures, and the psychrometric chart.
 - **P-T phase diagram**, and on every property diagram the supercritical
   region and the Widom line (maximum of c_p along supercritical isobars).
+- **Copy and paste colours.** Every colour picker has a hex field and Copy
+  and Paste buttons: copy a colour in one picker and paste it in another.
+  Paste also reads `#rrggbb`, `#rrggbbaa` or `r, g, b` text copied in
+  another program.
+- **Opacity** in the colour pickers of series lines and markers, bars, pie
+  slices, waterfall steps, histogram, box and violin fills, composite and
+  VLE curves, psychrometric processes and Sankey nodes and bands, kept on
+  screen, in every export and in the Python script. Older projects open
+  fully opaque.
 
 ### Changed
 - Default time limit of the robust start-up: 15 s (was 10 s). Projects
@@ -57,6 +67,10 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   character of several bytes, such as `°C`.
 - The Python export of plots writes names with accents or combining
   characters (`Q̇`) as valid Python strings.
+- Selecting another plot no longer marks the project as having unsaved
+  changes.
+- The clipboard icon and other symbols in the colour picker drew as boxes:
+  egui's monochrome emoji fonts are now bundled.
 
 ## [1.7.3] - 2026-12-06
 

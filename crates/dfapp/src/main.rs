@@ -8,6 +8,7 @@ mod charts;
 mod chartview;
 mod clipboard;
 mod cmap;
+mod colour_ui;
 mod completion;
 mod components;
 mod cycle;

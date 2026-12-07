@@ -400,7 +400,7 @@ fn colour_or_auto(ui: &mut egui::Ui, c: &mut Option<[u8; 3]>, auto: [u8; 3], hin
         *c = if on { None } else { Some(auto) };
     }
     let mut v = c.unwrap_or(auto);
-    if ui.add_enabled_ui(!on, |ui| ui.color_edit_button_srgb(&mut v)).inner.changed() {
+    if ui.add_enabled_ui(!on, |ui| crate::colour_ui::edit_srgb(ui, &mut v)).inner.changed() {
         *c = Some(v);
     }
 }

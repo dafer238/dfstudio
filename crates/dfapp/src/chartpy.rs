@@ -89,15 +89,16 @@ pub fn python(name: &str, spec: &PlotSpec, st: &PlotStyle) -> String {
         let y: Vec<String> = sr.pts.iter().map(|p| num(p[1])).collect();
         let _ = writeln!(s, "x{k} = np.array([{}])\ny{k} = np.array([{}])", x.join(", "), y.join(", "));
         let label = if sr.legend && !sr.label.is_empty() { q(&text(&sr.label)) } else { "None".into() };
+        let alpha = if sr.alpha < 1.0 { format!(", alpha={:.3}", sr.alpha.max(0.0)) } else { String::new() };
         if sr.line != LineKind::None && sr.width > 0.0 {
-            let _ = writeln!(s, "ax.plot(x{k}, y{k}, color='{}', lw={}, ls='{}', label={label})", hex(sr.color), sr.width, ls(sr.line));
+            let _ = writeln!(s, "ax.plot(x{k}, y{k}, color='{}', lw={}, ls='{}'{alpha}, label={label})", hex(sr.color), sr.width, ls(sr.line));
         }
         if sr.marker != Marker::None {
             let colors: Vec<String> =
                 if sr.point_colors.is_empty() { vec![format!("'{}'", hex(sr.marker_color))] } else { sr.point_colors.iter().map(|c| format!("'{}'", hex(*c))).collect() };
             let c = if colors.len() == 1 { colors[0].clone() } else { format!("[{}]", colors.join(", ")) };
             let lab = if sr.line == LineKind::None || sr.width <= 0.0 { label.clone() } else { "None".into() };
-            let _ = writeln!(s, "ax.scatter(x{k}, y{k}, c={c}, s={:.2}, marker={}, linewidths=0, zorder=3, label={lab})", (2.0 * sr.size).powi(2), mk(sr.marker));
+            let _ = writeln!(s, "ax.scatter(x{k}, y{k}, c={c}, s={:.2}, marker={}, linewidths=0, zorder=3{alpha}, label={lab})", (2.0 * sr.size).powi(2), mk(sr.marker));
         }
     }
     for t in &spec.texts {

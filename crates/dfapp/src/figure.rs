@@ -102,17 +102,12 @@ pub enum Prim {
         r: f32,
         stroke: Option<Stroke>,
         fill: Option<Rgb>,
+        /// Opacity of stroke and fill (1: opaque).
+        alpha: f32,
     },
     /// Text whose baseline starts at `at`; `rot`: turned 90° anticlockwise
     /// (read from bottom to top, as a y-axis label).
-    Text {
-        at: [f32; 2],
-        rot: bool,
-        runs: Vec<Run>,
-        family: Family,
-        bold: bool,
-        color: Rgb,
-    },
+    Text { at: [f32; 2], rot: bool, runs: Vec<Run>, family: Family, bold: bool, color: Rgb },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -341,7 +336,13 @@ impl Figure {
     }
     pub fn circle(&mut self, c: [f32; 2], r: f32, stroke: Option<Stroke>, fill: Option<Rgb>) {
         if stroke.is_some() || fill.is_some() {
-            self.prims.push(Prim::Circle { c, r, stroke, fill });
+            self.prims.push(Prim::Circle { c, r, stroke, fill, alpha: 1.0 });
+        }
+    }
+    /// A circle drawn with opacity `alpha` (0 to 1).
+    pub fn circle_alpha(&mut self, c: [f32; 2], r: f32, stroke: Option<Stroke>, fill: Option<Rgb>, alpha: f32) {
+        if (stroke.is_some() || fill.is_some()) && alpha > 0.0 {
+            self.prims.push(Prim::Circle { c, r, stroke, fill, alpha: alpha.min(1.0) });
         }
     }
 
@@ -498,8 +499,11 @@ fn svg_doc(fig: &Figure, editable: bool) -> String {
                 svg_paint(&mut s, stroke, fill);
                 s.push_str("/>\n");
             }
-            Prim::Circle { c, r, stroke, fill } => {
+            Prim::Circle { c, r, stroke, fill, alpha } => {
                 let _ = write!(s, "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.3}\"", c[0], c[1], r);
+                if *alpha < 1.0 {
+                    let _ = write!(s, " opacity=\"{alpha:.3}\"");
+                }
                 svg_paint(&mut s, stroke, fill);
                 s.push_str("/>\n");
             }
@@ -661,11 +665,15 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
                 };
                 let _ = writeln!(ops, "{op} Q");
             }
-            Prim::Circle { c, r, stroke, fill } => {
+            Prim::Circle { c, r, stroke, fill, alpha } => {
                 let k = 0.552_284_8 * r * scale;
                 let r = r * scale;
                 let [x, y] = tf(*c);
                 ops.push_str("q ");
+                if *alpha < 1.0 {
+                    let _ = write!(ops, "/{} gs ", crate::pdf::alpha_state(*alpha));
+                    uses_alpha = true;
+                }
                 if let Some(st) = stroke {
                     stroke_ops(&mut ops, st);
                 }
@@ -991,7 +999,9 @@ pub fn to_emf(fig: &Figure) -> Vec<u8> {
                 e.rec(if *closed || fill.is_some() { 3 } else { 4 }, &b);
                 e.unpaint(stroke, fill);
             }
-            Prim::Circle { c, r, stroke, fill } => {
+            Prim::Circle { c, r, stroke, fill, alpha } => {
+                let stroke = &stroke.as_ref().map(|st| Stroke { color: blend(st.color, fig.bg, *alpha), ..st.clone() });
+                let fill = &fill.map(|f| blend(f, fig.bg, *alpha));
                 let mut b = Vec::new();
                 Emf::rect_bytes(&mut b, [e.u(c[0] - r), e.u(c[1] - r), e.u(c[0] + r), e.u(c[1] + r)]);
                 e.paint(stroke, fill);

@@ -354,15 +354,15 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
                 if ok(p) {
                     part.push(*p);
                 } else if !part.is_empty() {
-                    line(&painter, std::mem::take(&mut part), s.width * SCREEN_PX_PER_PT, c32(style.show(s.color)), s.line);
+                    line(&painter, std::mem::take(&mut part), s.width * SCREEN_PX_PER_PT, c32(style.show(s.color)).gamma_multiply(s.alpha.clamp(0.0, 1.0)), s.line);
                 }
             }
-            line(&painter, part, s.width * SCREEN_PX_PER_PT, c32(style.show(s.color)), s.line);
+            line(&painter, part, s.width * SCREEN_PX_PER_PT, c32(style.show(s.color)).gamma_multiply(s.alpha.clamp(0.0, 1.0)), s.line);
         }
         if s.marker != Marker::None {
             for (i, p) in pts.iter().enumerate().filter(|(_, p)| ok(p) && frame.expand(4.0).contains(**p)) {
                 let c = s.point_colors.get(i).copied().unwrap_or(s.marker_color);
-                marker(&painter, s.marker, *p, s.size * SCREEN_PX_PER_PT, c32(style.show(c)));
+                marker(&painter, s.marker, *p, s.size * SCREEN_PX_PER_PT, c32(style.show(c)).gamma_multiply(s.alpha.clamp(0.0, 1.0)));
             }
         }
         let name = varname::concat(&segs(&s.label));
@@ -496,11 +496,17 @@ fn legend(ui: &egui::Ui, painter: &egui::Painter, frame: egui::Rect, spec: &Plot
         match e {
             Entry::S(s) => {
                 if s.line != LineKind::None && s.width > 0.0 {
-                    line(painter, vec![Pos2::new(x0, cy), Pos2::new(x1, cy)], s.width * SCREEN_PX_PER_PT, c32(style.show(s.color)), s.line);
+                    line(
+                        painter,
+                        vec![Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                        s.width * SCREEN_PX_PER_PT,
+                        c32(style.show(s.color)).gamma_multiply(s.alpha.clamp(0.25, 1.0)),
+                        s.line,
+                    );
                 }
                 if s.marker != Marker::None {
                     let c = s.point_colors.first().copied().unwrap_or(s.marker_color);
-                    marker(painter, s.marker, Pos2::new((x0 + x1) / 2.0, cy), (s.size * SCREEN_PX_PER_PT).min(6.0), c32(style.show(c)));
+                    marker(painter, s.marker, Pos2::new((x0 + x1) / 2.0, cy), (s.size * SCREEN_PX_PER_PT).min(6.0), c32(style.show(c)).gamma_multiply(s.alpha.clamp(0.25, 1.0)));
                 }
             }
             Entry::P(p) => {

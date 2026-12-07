@@ -66,7 +66,7 @@ impl Step {
 }
 
 /// A labelled value: a bar category, a waterfall step, a pie slice.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Item {
     pub label: String,
@@ -74,9 +74,17 @@ pub struct Item {
     pub exprs: Vec<String>,
     /// Colour; `None`: the style's colour of its place.
     pub color: Option<[u8; 3]>,
+    /// Opacity of its bar or slice (1: opaque).
+    pub alpha: f32,
     pub step: Step,
     /// Pie: slice pulled out by this fraction of the radius.
     pub explode: f32,
+}
+
+impl Default for Item {
+    fn default() -> Self {
+        Item { label: String::new(), exprs: Vec::new(), color: None, alpha: 1.0, step: Step::default(), explode: 0.0 }
+    }
 }
 
 impl Item {
@@ -163,6 +171,8 @@ pub struct WaterfallOpts {
     pub up: [u8; 3],
     pub down: [u8; 3],
     pub total: [u8; 3],
+    /// Opacities of the increase, decrease and total colours.
+    pub alpha: [f32; 3],
     pub connectors: bool,
     pub values: bool,
     pub decimals: i32,
@@ -174,7 +184,18 @@ pub struct WaterfallOpts {
 
 impl Default for WaterfallOpts {
     fn default() -> Self {
-        WaterfallOpts { up: [0, 158, 115], down: [213, 94, 0], total: [0, 114, 178], connectors: true, values: true, decimals: -1, width: 0.6, horizontal: false, edge: 0.0 }
+        WaterfallOpts {
+            up: [0, 158, 115],
+            down: [213, 94, 0],
+            total: [0, 114, 178],
+            alpha: [1.0; 3],
+            connectors: true,
+            values: true,
+            decimals: -1,
+            width: 0.6,
+            horizontal: false,
+            edge: 0.0,
+        }
     }
 }
 
@@ -595,12 +616,12 @@ pub fn nice_levels(lo: f64, hi: f64, n: usize) -> Vec<f64> {
 struct Table {
     cats: Vec<String>,
     /// Series names, colours and outlines.
-    series: Vec<(String, [u8; 3])>,
+    series: Vec<(String, [u8; 3], f32)>,
     /// vals[series][category]
     vals: Vec<Vec<f64>>,
     unit: String,
     /// Item colours (single series, coloured bar by bar).
-    item_colors: Vec<[u8; 3]>,
+    item_colors: Vec<([u8; 3], f32)>,
 }
 
 fn bar_table(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> Table {
@@ -623,11 +644,11 @@ fn bar_table(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> Table {
                 }
             }
             let series = if def.series.is_empty() {
-                vec![(String::new(), st.color(0))]
+                vec![(String::new(), st.color(0), 1.0)]
             } else {
-                def.series.iter().enumerate().map(|(k, s)| (if s.label.is_empty() { format!("Series {}", k + 1) } else { s.label.clone() }, s.color)).collect()
+                def.series.iter().enumerate().map(|(k, s)| (if s.label.is_empty() { format!("Series {}", k + 1) } else { s.label.clone() }, s.color, s.alpha)).collect()
             };
-            let item_colors = ch.items.iter().enumerate().map(|(i, it)| it.color.unwrap_or(st.cat_color(i, ch.items.len()))).collect();
+            let item_colors = ch.items.iter().enumerate().map(|(i, it)| (it.color.unwrap_or(st.cat_color(i, ch.items.len())), it.alpha)).collect();
             Table { cats, series, vals, unit, item_colors }
         }
         DataMode::Columns => {
@@ -645,10 +666,10 @@ fn bar_table(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> Table {
                 if unit.is_empty() {
                     unit = c.unit.clone();
                 }
-                series.push((if s.label.is_empty() { header(c) } else { s.label.clone() }, s.color));
+                series.push((if s.label.is_empty() { header(c) } else { s.label.clone() }, s.color, s.alpha));
                 vals.push(c.values.clone());
             }
-            let item_colors = (0..cats.len()).map(|i| st.cat_color(i, cats.len())).collect();
+            let item_colors = (0..cats.len()).map(|i| (st.cat_color(i, cats.len()), 1.0)).collect();
             Table { cats, series, vals, unit, item_colors }
         }
     }
@@ -672,7 +693,7 @@ fn bar_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     for row in &mut tb.vals {
         *row = order.iter().map(|&i| row.get(i).copied().unwrap_or(f64::NAN)).collect();
     }
-    tb.item_colors = order.iter().map(|&i| tb.item_colors.get(i).copied().unwrap_or([0, 0, 0])).collect();
+    tb.item_colors = order.iter().map(|&i| tb.item_colors.get(i).copied().unwrap_or(([0, 0, 0], 1.0))).collect();
     let ns = tb.series.len().max(1);
     let single = ns == 1 && o.per_bar_colors && def.ch.data == DataMode::Values;
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend && !single && tb.series.iter().any(|s| !s.0.is_empty()), grid: def.grid, ..Default::default() };
@@ -712,7 +733,7 @@ fn bar_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
         let c = pos(i);
         let total: f64 = tb.vals.iter().map(|r| r[i]).filter(|v| v.is_finite()).map(f64::abs).sum();
         let (mut up, mut down) = (0.0f64, 0.0f64);
-        for (k, (sname, scol)) in tb.series.iter().enumerate() {
+        for (k, (sname, scol, salpha)) in tb.series.iter().enumerate() {
             let mut v = tb.vals.get(k).map(|r| r[i]).unwrap_or(f64::NAN);
             if !v.is_finite() {
                 continue;
@@ -738,8 +759,9 @@ fn bar_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                     (c - group_w / 2.0, c + group_w / 2.0, lo, hi)
                 }
             };
-            let color = if single { tb.item_colors.get(i).copied().unwrap_or(*scol) } else { *scol };
+            let (color, alpha) = if single { tb.item_colors.get(i).copied().unwrap_or((*scol, *salpha)) } else { (*scol, *salpha) };
             let mut p = if o.horizontal { PatchSpec::rect(lo, a, hi, b, color) } else { PatchSpec::rect(a, lo, b, hi, color) };
+            p.alpha = alpha;
             p.stroke = edge;
             let unit = if o.layout == BarLayout::Percent {
                 " %".to_string()
@@ -827,11 +849,13 @@ fn waterfall_spec(def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
             1 => o.down,
             _ => o.total,
         });
+        let alpha = if it.color.is_some() { it.alpha } else { o.alpha.get(kind).copied().unwrap_or(1.0) };
         let mut p = if o.horizontal {
             PatchSpec::rect(lo.min(hi), c - w / 2.0, lo.max(hi), c + w / 2.0, color)
         } else {
             PatchSpec::rect(c - w / 2.0, lo.min(hi), c + w / 2.0, lo.max(hi), color)
         };
+        p.alpha = alpha;
         p.stroke = edge;
         let shown = match it.step {
             Step::Subtract => -v,
@@ -893,7 +917,7 @@ fn waterfall_spec(def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
 fn pie_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let o = &def.ch.pie;
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, frameless: true, ..Default::default() };
-    let (labels, vals, colors, explode, unit): (Vec<String>, Vec<f64>, Vec<[u8; 3]>, Vec<f32>, String) = match def.ch.data {
+    let (labels, vals, colors, explode, unit): (Vec<String>, Vec<f64>, Vec<([u8; 3], f32)>, Vec<f32>, String) = match def.ch.data {
         DataMode::Values => {
             let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
             let mut unit = String::new();
@@ -914,7 +938,7 @@ fn pie_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             (
                 def.ch.items.iter().map(|i| i.label.clone()).collect(),
                 vals,
-                def.ch.items.iter().enumerate().map(|(i, it)| it.color.unwrap_or(st.cat_color(i, def.ch.items.len()))).collect(),
+                def.ch.items.iter().enumerate().map(|(i, it)| (it.color.unwrap_or(st.cat_color(i, def.ch.items.len())), it.alpha)).collect(),
                 def.ch.items.iter().map(|i| i.explode).collect(),
                 unit,
             )
@@ -926,7 +950,7 @@ fn pie_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                 Some(xc) => xc.values.iter().map(|v| auto_num(*v)).collect(),
                 None => (1..=yc.values.len()).map(|k| k.to_string()).collect(),
             };
-            (labels, yc.values.clone(), (0..yc.values.len()).map(|i| st.cat_color(i, yc.values.len())).collect(), vec![0.0; yc.values.len()], yc.unit.clone())
+            (labels, yc.values.clone(), (0..yc.values.len()).map(|i| (st.cat_color(i, yc.values.len()), 1.0)).collect(), vec![0.0; yc.values.len()], yc.unit.clone())
         }
     };
     let total: f64 = vals.iter().filter(|v| v.is_finite() && **v > 0.0).sum();
@@ -954,7 +978,8 @@ fn pie_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
         } else {
             pts.push([ox, oy]);
         }
-        let mut p = PatchSpec::filled(pts, colors[i]);
+        let mut p = PatchSpec::filled(pts, colors[i].0);
+        p.alpha = colors[i].1;
         if o.edge > 0.0 {
             p.stroke = Some((o.edge, bg));
         }
@@ -1002,8 +1027,11 @@ fn pie_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             let mut t = TextSpec::pinned(at, text, align, vv, 0.85);
             if !outside {
                 // light text on dark slices, dark on light ones
-                let c = colors[i];
-                let lum = 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
+                // (a translucent slice: its colour over the background)
+                let (c, al) = colors[i];
+                let y = |c: [u8; 3]| 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
+                let al = al.clamp(0.0, 1.0);
+                let lum = al * y(c) + (1.0 - al) * y(bg);
                 t.color = Some(if lum < 140.0 { [255, 255, 255] } else { [0, 0, 0] });
             }
             spec.texts.push(t);
@@ -1158,8 +1186,8 @@ fn hist_counts(data: &[f64], edges: &[f64]) -> Vec<f64> {
     c
 }
 
-/// Columns of the distribution charts: (name, colour, values).
-fn dist_data(def: &PlotDef, inp: &PlotInputs) -> (Vec<(String, [u8; 3], Vec<f64>)>, String) {
+/// Columns of the distribution charts: (name, colour, opacity, values).
+fn dist_data(def: &PlotDef, inp: &PlotInputs) -> (Vec<(String, [u8; 3], f32, Vec<f64>)>, String) {
     let cols = crate::plots::columns(def.source, def.table, inp);
     let mut unit = String::new();
     let mut out = Vec::new();
@@ -1168,7 +1196,7 @@ fn dist_data(def: &PlotDef, inp: &PlotInputs) -> (Vec<(String, [u8; 3], Vec<f64>
             if unit.is_empty() {
                 unit = c.unit.clone();
             }
-            out.push((if s.label.is_empty() { c.name.clone() } else { s.label.clone() }, s.color, c.values.clone()));
+            out.push((if s.label.is_empty() { c.name.clone() } else { s.label.clone() }, s.color, s.alpha, c.values.clone()));
         }
     }
     (out, unit)
@@ -1203,7 +1231,7 @@ fn histogram_spec(def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
             (Norm::Density, true) => "Cumulative probability",
         },
     );
-    let all: Vec<f64> = data.iter().flat_map(|d| d.2.iter().copied()).collect();
+    let all: Vec<f64> = data.iter().flat_map(|d| d.3.iter().copied()).collect();
     let edges = bin_edges(&all, o);
     if edges.len() < 2 {
         return spec;
@@ -1211,7 +1239,7 @@ fn histogram_spec(def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
     let nb = edges.len() - 1;
     let ns = data.len();
     let mut base = vec![0.0f64; nb];
-    for (k, (name, color, vals)) in data.iter().enumerate() {
+    for (k, (name, color, salpha, vals)) in data.iter().enumerate() {
         let n = vals.iter().filter(|v| v.is_finite()).count() as f64;
         let mut c = hist_counts(vals, &edges);
         for (j, x) in c.iter_mut().enumerate() {
@@ -1240,6 +1268,7 @@ fn histogram_spec(def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
             }
             pts.push([edges[nb], 0.0]);
             let mut s = SeriesSpec::line(pts, *color, o.edge.max(0.6));
+            s.alpha = *salpha;
             s.label = label;
             s.legend = true;
             spec.series.push(s);
@@ -1256,7 +1285,7 @@ fn histogram_spec(def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
                     continue;
                 }
                 let mut p = PatchSpec::rect(a, lo, b, lo + c[j], *color);
-                p.alpha = if o.layout == HistLayout::Overlay && ns > 1 { o.alpha } else { 1.0 };
+                p.alpha = salpha * if o.layout == HistLayout::Overlay && ns > 1 { o.alpha } else { 1.0 };
                 if o.edge > 0.0 {
                     p.stroke = Some((o.edge * 0.5, if o.layout == HistLayout::Overlay && ns > 1 { *color } else { [255, 255, 255] }));
                 }
@@ -1318,7 +1347,7 @@ fn box_violin_spec(def: &PlotDef, inp: &PlotInputs, violin: bool) -> PlotSpec {
     // (category axis, value axis) -> (x, y)
     let xy = |c: f64, v: f64| if hz { [v, c] } else { [c, v] };
     let half = (o.width.clamp(0.05, 1.0) / 2.0) as f64;
-    for (k, (name, color, vals)) in data.iter().enumerate() {
+    for (k, (name, color, salpha, vals)) in data.iter().enumerate() {
         let s = finite_sorted(vals);
         if s.is_empty() {
             continue;
@@ -1363,7 +1392,7 @@ fn box_violin_spec(def: &PlotDef, inp: &PlotInputs, violin: bool) -> PlotSpec {
             let mut pts: Vec<[f64; 2]> = grid.iter().zip(&dens).map(|(v, d)| xy(c + half * d / dmax, *v)).collect();
             pts.extend(grid.iter().zip(&dens).rev().map(|(v, d)| xy(c - half * d / dmax, *v)));
             let mut p = PatchSpec::filled(pts, *color);
-            p.alpha = o.alpha;
+            p.alpha = o.alpha * salpha;
             p.stroke = (o.edge > 0.0).then_some((o.edge, *color));
             p.tip = tip.clone();
             spec.patches.push(p);
@@ -1396,7 +1425,7 @@ fn box_violin_spec(def: &PlotDef, inp: &PlotInputs, violin: bool) -> PlotSpec {
             }
         } else {
             let mut bx = if hz { PatchSpec::rect(q1, c - half, q3, c + half, *color) } else { PatchSpec::rect(c - half, q1, c + half, q3, *color) };
-            bx.alpha = o.alpha;
+            bx.alpha = o.alpha * salpha;
             bx.stroke = Some((o.edge.max(0.4), ink));
             bx.tip = tip.clone();
             spec.patches.push(bx);
@@ -1760,9 +1789,13 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
 
 // ------------------------------------------------------------------ side panel
 
-fn color_opt(ui: &mut egui::Ui, c: &mut Option<[u8; 3]>, auto: [u8; 3]) {
+fn color_opt(ui: &mut egui::Ui, c: &mut Option<[u8; 3]>, auto: [u8; 3], alpha: Option<&mut f32>) {
     let mut v = c.unwrap_or(auto);
-    let r = ui.color_edit_button_srgb(&mut v).on_hover_text(if c.is_some() { "Colour (right-click: automatic)" } else { "Colour (automatic; pick one to set it)" });
+    let r = match alpha {
+        Some(a) => crate::colour_ui::edit_srgba(ui, &mut v, a),
+        None => crate::colour_ui::edit_srgb(ui, &mut v),
+    };
+    let r = r.on_hover_text(if c.is_some() { "Colour (right-click: automatic)" } else { "Colour (automatic; pick one to set it)" });
     if r.changed() {
         *c = Some(v);
     }
@@ -1827,7 +1860,7 @@ fn series_ui(ui: &mut egui::Ui, def: &mut PlotDef, names: &[String], st: &PlotSt
         ui.push_id(("ser", k), |ui| {
             ui.horizontal(|ui| {
                 crate::plots::combo(ui, "y", &mut s.y, names, false);
-                ui.color_edit_button_srgb(&mut s.color);
+                crate::colour_ui::edit_srgba(ui, &mut s.color, &mut s.alpha);
                 ui.add(egui::TextEdit::singleline(&mut s.label).hint_text("name").desired_width(70.0));
                 if ui.small_button("del").clicked() {
                     remove = Some(k);
@@ -1854,7 +1887,7 @@ fn items_ui(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle,
         ui.push_id(("item", i), |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut it.label).hint_text("label").desired_width(110.0));
-                color_opt(ui, &mut it.color, st.cat_color(i, n));
+                color_opt(ui, &mut it.color, st.cat_color(i, n), Some(&mut it.alpha));
                 if steps {
                     egui::ComboBox::from_id_salt("step").width(80.0).selected_text(it.step.label()).show_ui(ui, |ui| {
                         for s in Step::ALL {
@@ -1929,7 +1962,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
                     ui.push_id(("vs", k), |ui| {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut s.label).hint_text("series name").desired_width(110.0));
-                            ui.color_edit_button_srgb(&mut s.color);
+                            crate::colour_ui::edit_srgba(ui, &mut s.color, &mut s.alpha);
                             if ui.small_button("del").clicked() {
                                 remove = Some(k);
                             }
@@ -1969,7 +2002,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
             });
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut o.edge).range(0.0..=3.0).speed(0.05).prefix("outline ").suffix(" pt"));
-                ui.color_edit_button_srgb(&mut o.edge_color);
+                crate::colour_ui::edit_srgb(ui, &mut o.edge_color);
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut o.values, "Values");
@@ -1995,9 +2028,9 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
             let o = &mut def.ch.waterfall;
             ui.horizontal(|ui| {
                 ui.label("Colours");
-                ui.color_edit_button_srgb(&mut o.up).on_hover_text("Increase");
-                ui.color_edit_button_srgb(&mut o.down).on_hover_text("Decrease");
-                ui.color_edit_button_srgb(&mut o.total).on_hover_text("Start and totals");
+                crate::colour_ui::edit_srgba(ui, &mut o.up, &mut o.alpha[0]).on_hover_text("Increase");
+                crate::colour_ui::edit_srgba(ui, &mut o.down, &mut o.alpha[1]).on_hover_text("Decrease");
+                crate::colour_ui::edit_srgba(ui, &mut o.total, &mut o.alpha[2]).on_hover_text("Start and totals");
             });
             ui.checkbox(&mut o.connectors, "Connectors between bars");
             ui.horizontal(|ui| {
@@ -2105,7 +2138,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
             ui.horizontal(|ui| {
                 ui.checkbox(&mut o.line, "Join the points");
                 if o.line {
-                    ui.color_edit_button_srgb(&mut o.line_color);
+                    crate::colour_ui::edit_srgb(ui, &mut o.line_color);
                 }
             });
             ui.horizontal(|ui| {
@@ -2215,7 +2248,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotSty
             if o.mode != ContourMode::Heatmap {
                 ui.horizontal(|ui| {
                     ui.label("Lines");
-                    color_opt(ui, &mut o.line_color, st.ink().fg);
+                    color_opt(ui, &mut o.line_color, st.ink().fg, None);
                     ui.add(egui::DragValue::new(&mut o.line_width).range(0.1..=3.0).speed(0.02).prefix("w ").suffix(" pt"));
                     ui.checkbox(&mut o.labels, "values");
                     decimals_ui(ui, &mut o.decimals);
