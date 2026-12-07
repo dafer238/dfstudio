@@ -2922,6 +2922,13 @@ impl eframe::App for DfApp {
                         self.worker.stop();
                         self.status = "Stopping…".into();
                     }
+                    if self.worker.solving {
+                        if let Some((line, hover)) = self.worker.progress_text() {
+                            ui.label(RichText::new(line).weak().small()).on_hover_text(hover);
+                        }
+                        // the state changes while the solve runs
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                    }
                 }
             });
         });

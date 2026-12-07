@@ -6,7 +6,29 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-07
+
 ### Added
+- **Cold start without initial values for harder models.** The robust
+  start-up now iterates on the few torn variables of a block with Newton's
+  method, replaying the block's causal order from them so every iterate is
+  a consistent state (the sequential-modular method of flowsheet
+  simulators), from up to 64 start points. The five native sCO2 benchmark
+  models (Brayton, recuperated Brayton, RC, MRC, Echogen) and a native EIB
+  model solve with no initial values; RC, MRC and Echogen did not before.
+- **Fluid-aware start values.** An unknown enthalpy, entropy or density
+  that is an input of a property call starts from its value at the known
+  pressure and a nearby temperature, or from the exact inversion of the
+  call when its output is known (h from T and P), instead of 1 kJ/kg.
+- Seed ranges per fluid: torn temperatures and pressures are spread over
+  the range of the known states of their own fluid.
+- A single torn variable is also bracketed over its range and bisected,
+  which crosses jumps such as u(T, P) at saturation (closed systems heated
+  through the phase change).
+- **Live solver status** next to the spinner: block, method (Newton, tear
+  iteration and start, continuation and λ), residual and whether it is
+  falling, and the time used, to decide whether to wait or stop.
+- `dfs run --time-limit s` sets the robust start-up time limit.
 - **New plot menu**: *+ New plot…* in the Plots tab lists every kind in
   groups (charts, distributions, maps and flows, thermodynamics), replacing
   the separate XY / property / 3D buttons.
@@ -21,6 +43,14 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   mixtures, and the psychrometric chart.
 - **P-T phase diagram**, and on every property diagram the supercritical
   region and the Widom line (maximum of c_p along supercritical isobars).
+
+### Changed
+- Default time limit of the robust start-up: 15 s (was 10 s). Projects
+  keep the limit they were saved with.
+- An equation that calls a costly user function (one with a loop) is not
+  solved by scalar iteration during the start-up; it stays a residual.
+- Evaluating part of an equation (an argument of a property call) no longer
+  evaluates the rest of it.
 
 ### Fixed
 - Exporting a figure no longer stops when an axis label starts with a
@@ -728,7 +758,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.7.3...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/dafer238/dfstudio/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/dafer238/dfstudio/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/dafer238/dfstudio/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/dafer238/dfstudio/compare/v1.7.0...v1.7.1

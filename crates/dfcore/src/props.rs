@@ -834,6 +834,35 @@ impl ExtFn for PropCall {
         let y = backend::props(&self.fluid, self.out, &self.inputs, &si, None)?;
         Ok(self.conv_out.from_cp(y))
     }
+    fn fluid(&self) -> Option<&str> {
+        Some(&self.fluid)
+    }
+    fn invert(&self, k: usize, args: &[f64], y: f64) -> Option<f64> {
+        if self.inputs.len() != 2 || k > 1 {
+            return None;
+        }
+        let o = 1 - k;
+        let (ko, kk) = (self.inputs[o], self.inputs[k]);
+        backend::pair_name(self.out, ko)?;
+        let vals = [self.conv_out.to_cp(y), self.conv_in[o].to_cp(args[o])];
+        let v = backend::props(&self.fluid, kk, &[self.out, ko], &vals, None).ok()?;
+        let r = self.conv_in[k].from_cp(v);
+        r.is_finite().then_some(r)
+    }
+    fn state_start(&self, k: usize, args: &[f64], t_si: f64) -> Option<f64> {
+        if self.inputs.len() != 2 || k > 1 {
+            return None;
+        }
+        let o = 1 - k;
+        let kk = self.inputs[k];
+        if self.inputs[o] != Key::P || matches!(kk, Key::T | Key::P | Key::Q) {
+            return None;
+        }
+        let p = self.conv_in[o].to_cp(args[o]);
+        let v = backend::props(&self.fluid, kk, &[Key::T, Key::P], &[t_si, p], None).ok()?;
+        let r = self.conv_in[k].from_cp(v);
+        r.is_finite().then_some(r)
+    }
     fn eval_grad(&self, args: &[f64], grad: &mut [f64]) -> Result<f64, String> {
         let si: Vec<f64> = args.iter().zip(&self.conv_in).map(|(a, c)| c.to_cp(*a)).collect();
         let mut g = [0.0f64; 2];

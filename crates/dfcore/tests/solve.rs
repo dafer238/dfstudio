@@ -345,6 +345,101 @@ fn robust_start_up_off_and_cancel() {
     assert!(s.message.contains("stopped by the user"), "{}", s.message);
 }
 
+/// Reheat-regenerative Rankine cycle solved without start values: the
+/// turbine inlet temperature follows from the exhaust quality and the mass
+/// flow from the net power. The enthalpies of the property-call blocks get
+/// fluid-aware starts (h at the known pressure and a nearby temperature)
+/// instead of 1 kJ/kg, where the water properties cannot be evaluated.
+#[test]
+fn cold_start_reheat_regenerative_rankine() {
+    let (m, s) = run(RANKINE_RH_FWH);
+    assert!(s.converged, "{}", s.message);
+    assert!((val(&m, &s, "T[3]") - 521.1122).abs() < 1e-3, "{}", val(&m, &s, "T[3]"));
+    assert!((val(&m, &s, "m_dot") - 204.7807).abs() < 1e-3);
+    assert!((val(&m, &s, "y1") - 0.124943).abs() < 1e-5);
+}
+
+const RANKINE_RH_FWH: &str = r#""Reheat-regenerative Rankine: closed FWH (HP bleed, drains cascaded) and open FWH (deaerator).
+ Turbine inlet temperature is not given: it follows from the LP exhaust quality. Mass flow from net power."
+$UnitSystem Eng
+P_b = 150 [bar]; P_rh = 30 [bar]; P_d = 7 [bar]; P_c = 0.08 [bar]
+x[7] = 0.93; eta_t = 0.88; eta_p = 0.85; TTD = 3 [dK]; DCA = 5 [dK]; W_net = 250000 [kW]
+P[1] = P_c; x[1] = 0
+P[2] = P_d; P[3] = P_b; P[4] = P_rh; P[5] = P_rh; P[6] = P_d; P[7] = P_c
+P[8] = P_d; x[8] = 0; P[9] = P_b; P[10] = P_b; P[11] = P_rh; P[12] = P_d
+T[5] = T[3]
+"pumps"
+h[1] = enthalpy(Water, P=P[1], x=x[1]); s[1] = entropy(Water, P=P[1], x=x[1])
+eta_p = (enthalpy(Water, P=P[2], s=s[1]) - h[1])/(h[2] - h[1])
+h[8] = enthalpy(Water, P=P[8], x=x[8]); s[8] = entropy(Water, P=P[8], x=x[8])
+eta_p = (enthalpy(Water, P=P[9], s=s[8]) - h[8])/(h[9] - h[8])
+T[9] = temperature(Water, P=P[9], h=h[9])
+"turbines"
+h[3] = enthalpy(Water, P=P[3], T=T[3]); s[3] = entropy(Water, P=P[3], T=T[3])
+eta_t = (h[3] - h[4])/(h[3] - enthalpy(Water, P=P[4], s=s[3]))
+h[5] = enthalpy(Water, P=P[5], T=T[5]); s[5] = entropy(Water, P=P[5], T=T[5])
+eta_t = (h[5] - h[6])/(h[5] - enthalpy(Water, P=P[6], s=s[5]))
+s[6] = entropy(Water, P=P[6], h=h[6])
+eta_t = (h[6] - h[7])/(h[6] - enthalpy(Water, P=P[7], s=s[6]))
+x[7] = quality(Water, P=P[7], h=h[7])
+"closed FWH: terminal and drain-cooler approaches"
+T[10] = t_sat(Water, P=P[4]) - TTD
+h[10] = enthalpy(Water, P=P[10], T=T[10])
+T[11] = T[9] + DCA
+h[11] = enthalpy(Water, P=P[11], T=T[11])
+y1*(h[4] - h[11]) = h[10] - h[9]
+h[12] = h[11]
+"open FWH"
+(1 - y1 - y2)*h[2] + y2*h[6] + y1*h[12] = h[8]
+"plant"
+w_sp = (h[3] - h[4]) + (1 - y1)*(h[5] - h[6]) + (1 - y1 - y2)*(h[6] - h[7]) - (1 - y1 - y2)*(h[2] - h[1]) - (h[9] - h[8])
+q_sp = (h[3] - h[10]) + (1 - y1)*(h[5] - h[4])
+eta_th = w_sp/q_sp
+W_net = m_dot*w_sp
+"#;
+
+/// Closed system heated at constant pressure from a wet state to
+/// superheated vapour, with T as the unknown: u(T, P) jumps at the
+/// saturation temperature, so Newton's method from 25 C stalls in the
+/// liquid; the scan of the torn temperature over its range brackets the
+/// root across the jump.
+#[test]
+fn cold_start_closed_system_across_the_phase_change() {
+    let (m, s) = run(CLOSED_PISTON);
+    assert!(s.converged, "{}", s.message);
+    assert!((val(&m, &s, "T[2]") - 262.91796).abs() < 1e-4, "{}", val(&m, &s, "T[2]"));
+    assert!((val(&m, &s, "W_12") - 416.93871).abs() < 1e-4);
+}
+
+const CLOSED_PISTON: &str = r#""Closed system: water in a piston-cylinder. 1-2 heating at constant pressure with a given heat input;
+ 2-3 polytropic expansion (n = 1.3) to 1 bar. First law on each process."
+$UnitSystem Eng
+m = 2 [kg]; P[1] = 3 [bar]; x[1] = 0.2; Q_12 = 4000 [kJ]; n = 1.3; P[3] = 1 [bar]
+P[2] = P[1]
+u[1] = intenergy(Water, P=P[1], x=x[1]); v[1] = volume(Water, P=P[1], x=x[1])
+u[2] = intenergy(Water, P=P[2], T=T[2]); v[2] = volume(Water, P=P[2], T=T[2])
+W_12 = m*P[1]*(v[2] - v[1])*convert(bar*m^3, kJ)
+Q_12 = m*(u[2] - u[1]) + W_12
+P[3]*v[3]^n = P[2]*v[2]^n
+u[3] = intenergy(Water, P=P[3], v=v[3]); T[3] = temperature(Water, P=P[3], v=v[3])
+W_23 = m*(P[3]*v[3] - P[2]*v[2])/(1 - n)*convert(bar*m^3, kJ)
+Q_23 = m*(u[3] - u[2]) + W_23
+"#;
+
+/// The solver reports its state while it works (for the app's status
+/// line): after a solve the last block that needed an iteration is shown.
+#[test]
+fn progress_is_reported() {
+    let m = compile("x^3 - 2*x + 2 = 0", &eng());
+    let p: dfcore::solver::Progress = Default::default();
+    let o = SolveOptions { progress: Some(p.clone()), ..SolveOptions::default() };
+    let (_, s) = solve(&m, &o);
+    assert!(s.converged);
+    let g = p.lock().unwrap();
+    assert_eq!((g.block, g.blocks, g.size), (1, 1, 1));
+    assert!(g.started.is_some() && !g.stage.is_empty());
+}
+
 /// abstemp gives the absolute temperature in the model's degree size and
 /// sigma# is in model units: a radiation loss written once is right in any
 /// unit system (5583.08 kW for 0.87·σ·251 m²·(823⁴ − 298⁴) K⁴).
