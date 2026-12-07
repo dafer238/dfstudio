@@ -730,6 +730,85 @@ The Plots tab holds any number of plots, saved with the project.
 * **3D**: x, y, z from a parametric table (surface for a full grid,
   scatter otherwise).
 
+**+ New plot…** opens a menu of every kind, in four groups. Every chart
+reads any data: the columns of a parametric table, the arrays of the
+solution, the optimisation history, or values typed as **expressions** of
+the solution's variables (`W_PT`, `W_comp_el - W_MC - W_AC`,
+`m[5]*(h[5] - h[6])`, with `+ - * / ^`, `abs sqrt exp ln log10 min max`
+and `pi`), evaluated in the display units; the panel shows each value as
+you type. Every chart is drawn on screen from the same description as the
+exported figure, so the journal presets (IEEE, Elsevier, ...), fonts, sizes
+and colours apply to it as to the other plots, and *Export* writes it as
+SVG, PDF, EMF, PNG, JPEG or a Python (matplotlib) script.
+
+* **Charts**
+  * **Bar chart**: typed values (one bar per item, several series side by
+    side) or table rows (one group per row, one bar per column); grouped,
+    stacked or 100 % stacked, vertical or horizontal; bar width, gap,
+    outline, value labels (outside, inside or centred), sorting, and each
+    bar its own colour for a single series.
+  * **Waterfall (cascade)**: items marked *Start*, *+ Add*, *− Subtract*
+    or *= Total* (a total is the running sum); colours for increases,
+    decreases and totals, connectors and value labels. E.g. from the gross
+    to the net power through each auxiliary consumption.
+  * **Pie / donut**: hole size, start angle and direction, exploded slices,
+    labels (name, value and/or percentage, inside or outside, hidden below
+    a share), and a centre text (`{total}` for the sum).
+  * **Scatter coloured by a variable**: x, y and a third column as colour
+    (colour maps viridis, plasma, inferno, magma, cividis, coolwarm and
+    single-hue scales, reversible, with a colour bar), optionally a fourth
+    as marker size.
+* **Distributions** of one or more columns: **histogram** (bins by number,
+  width, Sturges, Freedman–Diaconis or automatic, the larger of the last
+  two as numpy's `auto`; counts, probability or density, cumulative;
+  overlaid, stacked or side by side), **box plot** (quartiles by linear
+  interpolation, as numpy; whiskers at 1.5 IQR after Tukey (1977), at the
+  extremes, or at the 5th/95th percentiles; mean, outliers, jittered
+  points) and **violin plot** (Gaussian kernel density with Scott's or
+  Silverman's bandwidth, with an inner box or quartile lines).
+* **Maps and flows**
+  * **Contour map / heat map** of z(x, y) on a full grid, such as a
+    two-input parametric table: filled contours, contour lines with values,
+    both, or a heat map of cells with their values; levels by number or
+    typed, colour map and colour bar, smoothing of the filled bands.
+  * **Sankey / Grassmann diagram**: flows *from* → *to* with any value
+    (energy, exergy, mass, cost). A flow ends in a node, as an **output**
+    (arrow to the right, e.g. the net power), as a **loss** (arrow turning
+    down, e.g. the stack) or as **destroyed** (a band narrowing to a point,
+    for exergy destruction). Nodes are placed in columns by their longest
+    path from a source; a flow back to an earlier column (e.g. the
+    compressor work fed back from the generator) is drawn as a loop under
+    the diagram. The Grassmann look draws every band in one colour with
+    thin nodes (Szargut, Morris & Steward, 1988; Bejan, Tsatsaronis &
+    Moran, 1996). Values, percentages of the input, colours by source,
+    target or one colour, node colours, labels and columns can be set.
+* **Thermodynamics**
+  * **Property diagram** (above), also **P-T**, with the **supercritical
+    region** (T > T_c and P > P_c) shaded and the **Widom line**, the
+    locus of the maximum of c_p along supercritical isobars up to three
+    times P_c (Simeoni et al., 2010; Banuti, 2015). Both can be shown on
+    every property diagram.
+  * **Composite curves (T-Q, pinch)**: hot and cold streams between two
+    states of the model (the fluid's real T(h), across phase changes) or
+    with linear T(Q) from inlet and outlet temperatures and a duty. Views:
+    hot and cold **composite curves**, the **grand composite curve** of the
+    problem-table cascade, or each stream alone; ΔT_min (a number or an
+    expression), the minimum hot and cold utilities, the pinch and the
+    recovered heat (Linnhoff & Hindmarsh, 1983; Kemp, 2007).
+  * **Mixture phase diagram (T-x-y, P-x-y)** of a binary mixture with
+    CoolProp's Helmholtz-energy mixture model, of the GERG-2008 form
+    (Kunz & Wagner, 2012; Bell et al., 2014):
+    bubble and dew curves at a pressure or a temperature, or the phase
+    envelope of one composition with the pure fluids' vapour-pressure
+    curves, and states of the model as marks. Points where CoolProp's flash
+    fails (near mixture critical points) are left out and counted above
+    the chart.
+  * **Psychrometric chart** at any pressure (a number or a variable) from
+    CoolProp's humid-air model (ASHRAE RP-1485; Herrmann, Kretzschmar &
+    Gatley, 2009): relative humidity, wet-bulb, enthalpy and volume lines,
+    and the model's air states (T with w, RH or h per kg of dry air)
+    joined in the given order (`19,20`).
+
 **Logarithmic axes** (*log x*, *log y*; on by default for the pressure
 of P-h and P-v diagrams) are drawn as on log paper: strong lines at each
 decade and fainter lines at 2, 3, ... 9 times the decade, which crowd

@@ -243,4 +243,49 @@ mod tests {
             }
         }
     }
+
+    /// Every kind of the "+ New plot" menu, as created (defaults), on the
+    /// examples with a parametric table: built, drawn in every export
+    /// format and written as Python, without a panic. Written to
+    /// `$DF_GALLERY` when set.
+    #[test]
+    fn new_plot_kinds() {
+        let dir = std::env::var("DF_GALLERY").ok();
+        if let Some(d) = &dir {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let t = crate::templates::ALL.iter().find(|t| t.name == "Simple Brayton").unwrap();
+        let mut s = crate::app::Settings::default();
+        s.text = t.script.to_string();
+        (t.studies)(&mut s);
+        let a = run(Request {
+            gen: 1,
+            text: s.text.clone(),
+            opts: dfcore::CompileOptions { unit_system: Some(s.unit_system.clone()), check_fluids: true, files: Default::default() },
+            solve: true,
+            solve_opts: Default::default(),
+            warm: None,
+            init: Default::default(),
+        });
+        let du = s.units_for(&a.model);
+        for table in &mut s.tables {
+            let _ = table.solve_now(&a, &du);
+        }
+        let studies = crate::studies_ui::StudiesUi::default();
+        let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
+        let mut ui = PlotsUi::default();
+        for (_, kinds) in PlotKind::MENU {
+            for &kind in kinds.iter().filter(|k| **k != PlotKind::Surface) {
+                let def = PlotsUi::new_plot(kind, &s.plots, &inp);
+                for p in [Preset::Ieee, Preset::Presentation] {
+                    let st = PlotStyle::preset(p);
+                    let spec = ui.spec(&def, &inp, &st, false).unwrap();
+                    let fig = render(&spec, &st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm));
+                    let name = format!("new_{}_{p:?}", def.name.replace(' ', "_"));
+                    out(&dir, &name, &fig, if p == Preset::Ieee { &Format::ALL } else { &[Format::Png] });
+                    assert!(!ui.python(&def, &inp, &st).is_empty());
+                }
+            }
+        }
+    }
 }

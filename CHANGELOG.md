@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-07
+
 ### Added
 - **Cold start without initial values for harder models.** The robust
   start-up now iterates on the few torn variables of a block with Newton's
@@ -27,6 +29,20 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   iteration and start, continuation and λ), residual and whether it is
   falling, and the time used, to decide whether to wait or stop.
 - `dfs run --time-limit s` sets the robust start-up time limit.
+- **New plot menu**: *+ New plot…* in the Plots tab lists every kind in
+  groups (charts, distributions, maps and flows, thermodynamics), replacing
+  the separate XY / property / 3D buttons.
+- **Charts** that read any data (table columns, arrays, the optimisation
+  history, or typed expressions of the solution's variables), drawn on
+  screen as exported and following the plot style presets: bar charts
+  (grouped, stacked, 100 %), waterfall (cascade) charts, pie and donut
+  charts, scatter plots coloured by a variable, histograms, box plots,
+  violin plots, contour maps and heat maps, Sankey and Grassmann diagrams.
+- **Thermodynamic charts**: composite and grand composite curves (T-Q,
+  pinch analysis), T-x-y / P-x-y diagrams and phase envelopes of binary
+  mixtures, and the psychrometric chart.
+- **P-T phase diagram**, and on every property diagram the supercritical
+  region and the Widom line (maximum of c_p along supercritical isobars).
 
 ### Changed
 - Default time limit of the robust start-up: 15 s (was 10 s). Projects
@@ -35,6 +51,12 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   solved by scalar iteration during the start-up; it stays a residual.
 - Evaluating part of an equation (an argument of a property call) no longer
   evaluates the rest of it.
+
+### Fixed
+- Exporting a figure no longer stops when an axis label starts with a
+  character of several bytes, such as `°C`.
+- The Python export of plots writes names with accents or combining
+  characters (`Q̇`) as valid Python strings.
 
 ## [1.7.3] - 2026-12-06
 
@@ -736,7 +758,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.7.3...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/dafer238/dfstudio/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/dafer238/dfstudio/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/dafer238/dfstudio/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/dafer238/dfstudio/compare/v1.7.0...v1.7.1
