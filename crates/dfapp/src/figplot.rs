@@ -51,6 +51,8 @@ pub struct SeriesSpec {
     pub marker: Marker,
     pub marker_color: Rgb,
     pub size: f32,
+    /// Opacity of the line and the markers (1: opaque).
+    pub alpha: f32,
     pub y2: bool,
     /// Listed in the legend.
     pub legend: bool,
@@ -73,6 +75,7 @@ impl SeriesSpec {
             marker: Marker::None,
             marker_color: color,
             size: 0.0,
+            alpha: 1.0,
             y2: false,
             legend: false,
             point_labels: Vec::new(),
@@ -534,20 +537,20 @@ pub fn dash(line: LineKind, width: f32) -> Vec<f32> {
 }
 
 /// Draw a marker of radius `r` at `c`.
-pub fn marker(fig: &mut Figure, m: Marker, c: [f32; 2], r: f32, color: Rgb, lw: f32) {
+pub fn marker(fig: &mut Figure, m: Marker, c: [f32; 2], r: f32, color: Rgb, lw: f32, alpha: f32) {
     let poly = |k: &[[f32; 2]]| k.iter().map(|p| [c[0] + p[0] * r, c[1] + p[1] * r]).collect::<Vec<_>>();
     match m {
         Marker::None => {}
-        Marker::Circle => fig.circle(c, r, None, Some(color)),
-        Marker::Square => fig.path(poly(&[[-0.89, -0.89], [0.89, -0.89], [0.89, 0.89], [-0.89, 0.89]]), true, None, Some(color)),
-        Marker::Diamond => fig.path(poly(&[[0.0, -1.25], [1.0, 0.0], [0.0, 1.25], [-1.0, 0.0]]), true, None, Some(color)),
-        Marker::Up => fig.path(poly(&[[0.0, -1.3], [1.13, 0.65], [-1.13, 0.65]]), true, None, Some(color)),
-        Marker::Down => fig.path(poly(&[[0.0, 1.3], [1.13, -0.65], [-1.13, -0.65]]), true, None, Some(color)),
+        Marker::Circle => fig.circle_alpha(c, r, None, Some(color), alpha),
+        Marker::Square => fig.path_alpha(poly(&[[-0.89, -0.89], [0.89, -0.89], [0.89, 0.89], [-0.89, 0.89]]), true, None, Some(color), alpha),
+        Marker::Diamond => fig.path_alpha(poly(&[[0.0, -1.25], [1.0, 0.0], [0.0, 1.25], [-1.0, 0.0]]), true, None, Some(color), alpha),
+        Marker::Up => fig.path_alpha(poly(&[[0.0, -1.3], [1.13, 0.65], [-1.13, 0.65]]), true, None, Some(color), alpha),
+        Marker::Down => fig.path_alpha(poly(&[[0.0, 1.3], [1.13, -0.65], [-1.13, -0.65]]), true, None, Some(color), alpha),
         Marker::Cross | Marker::Plus => {
             let s = Some(Stroke::solid(lw.max(0.3 * r).max(0.5), color));
             let (a, b) = if m == Marker::Cross { ([[-0.9, -0.9], [0.9, 0.9]], [[-0.9, 0.9], [0.9, -0.9]]) } else { ([[-1.1, 0.0], [1.1, 0.0]], [[0.0, -1.1], [0.0, 1.1]]) };
-            fig.path(poly(&a), false, s.clone(), None);
-            fig.path(poly(&b), false, s, None);
+            fig.path_alpha(poly(&a), false, s.clone(), None, alpha);
+            fig.path_alpha(poly(&b), false, s, None, alpha);
         }
     }
 }
@@ -752,7 +755,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         if s.line != LineKind::None && s.width > 0.0 {
             for part in to_screen(s) {
                 for piece in clip(&part, rect) {
-                    fig.path(piece, false, Some(Stroke { width: s.width, color, dash: dash(s.line, s.width) }), None);
+                    fig.path_alpha(piece, false, Some(Stroke { width: s.width, color, dash: dash(s.line, s.width) }), None, s.alpha);
                 }
             }
         }
@@ -762,14 +765,14 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
                 let p = [fx(x), if s.y2 { fy2(y) } else { fy(y) }];
                 if p[0].is_finite() && p[1].is_finite() && p[0] >= l - 0.01 && p[0] <= r + 0.01 && p[1] >= t - 0.01 && p[1] <= b + 0.01 {
                     let c = s.point_colors.get(i).copied().unwrap_or(s.marker_color);
-                    marker(&mut fig, s.marker, p, s.size, st.show(c), s.width);
+                    marker(&mut fig, s.marker, p, s.size, st.show(c), s.width, s.alpha);
                 }
             }
         } else if s.marker != Marker::None {
             for part in to_screen(s) {
                 for p in part {
                     if p[0] >= l - 0.01 && p[0] <= r + 0.01 && p[1] >= t - 0.01 && p[1] <= b + 0.01 {
-                        marker(&mut fig, s.marker, p, s.size, st.show(s.marker_color), s.width);
+                        marker(&mut fig, s.marker, p, s.size, st.show(s.marker_color), s.width, s.alpha);
                     }
                 }
             }
@@ -1085,11 +1088,11 @@ fn legend_handle(fig: &mut Figure, e: &Entry, x0: f32, handle: f32, cy: f32, fsl
     match e {
         Entry::S(s) => {
             if s.line != LineKind::None && s.width > 0.0 {
-                fig.path(vec![[x0, cy], [x1, cy]], false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None);
+                fig.path_alpha(vec![[x0, cy], [x1, cy]], false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None, s.alpha.max(0.25));
             }
             if s.marker != Marker::None {
                 let c = s.point_colors.first().copied().unwrap_or(s.marker_color);
-                marker(fig, s.marker, [(x0 + x1) / 2.0, cy], s.size, st.show(c), s.width);
+                marker(fig, s.marker, [(x0 + x1) / 2.0, cy], s.size, st.show(c), s.width, s.alpha.max(0.25));
             }
         }
         Entry::P(p) => {
@@ -1259,11 +1262,11 @@ fn render_frameless(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     for s in &spec.series {
         let p: Vec<[f32; 2]> = s.pts.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| map(*p)).collect();
         if s.line != LineKind::None && s.width > 0.0 && p.len() >= 2 {
-            fig.path(p.clone(), false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None);
+            fig.path_alpha(p.clone(), false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None, s.alpha);
         }
         if s.marker != Marker::None {
             for q in p {
-                marker(&mut fig, s.marker, q, s.size, st.show(s.marker_color), s.width);
+                marker(&mut fig, s.marker, q, s.size, st.show(s.marker_color), s.width, s.alpha);
             }
         }
     }
@@ -1306,6 +1309,21 @@ pub fn mm_to_pt(mm: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn series_opacity_reaches_the_figure() {
+        let mut s = SeriesSpec::line(vec![[0.0, 0.0], [1.0, 1.0], [2.0, 0.5]], [200, 0, 0], 1.0);
+        s.marker = Marker::Circle;
+        s.size = 2.0;
+        s.alpha = 0.4;
+        let spec = PlotSpec { series: vec![s], ..Default::default() };
+        let fig = render(&spec, &PlotStyle::default(), 240.0, 180.0);
+        let svg = crate::figure::to_svg(&fig);
+        // the line and every marker are drawn at 40 %
+        assert!(svg.matches("opacity=\"0.400\"").count() >= 4, "{svg}");
+        let py = crate::chartpy::python("t", &spec, &PlotStyle::default());
+        assert!(py.contains("alpha=0.400"), "{py}");
+    }
 
     #[test]
     fn nice_ticks_like_matplotlib() {

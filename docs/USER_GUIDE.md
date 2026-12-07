@@ -693,6 +693,17 @@ To free a variable for a study it must be an input: if it is *calculated*
 
 The Plots tab holds any number of plots, saved with the project.
 
+**Colours.** A colour button opens a picker with a hex field and **Copy**
+and **Paste**: copy a colour in one picker and paste it in another (Paste
+also takes `#rrggbb`, `#rrggbbaa` or `r, g, b` text copied elsewhere).
+Where the element can be translucent (series lines and markers, bars,
+slices, waterfall steps, histogram, box and violin fills, composite and
+VLE curves, psychrometric processes, Sankey nodes and bands) the picker
+also has an **opacity** slider; the button then shows the colour over a
+checkerboard. Opacity is kept in every export (PNG, SVG and PDF; EMF, which
+has no transparency, mixes the colour with the background) and in the
+Python script (`alpha=`).
+
 * **XY**: columns of a parametric table, arrays by index, or the
   optimisation history. Per series: line colour, line style and width;
   marker colour, shape and size (the marker colour follows the line colour

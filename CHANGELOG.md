@@ -11,6 +11,11 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   and Copy and Paste buttons: copy a colour in one picker and paste it in
   another. Paste also reads `#rrggbb` or `r, g, b` text from the system
   clipboard.
+- **Opacity in colour pickers.** Series lines and markers, bars, pie slices,
+  waterfall steps, distribution fills, composite and VLE curves,
+  psychrometric processes and Sankey nodes and bands have an opacity,
+  set in their colour picker and kept on screen, in every export and in
+  the Python script. Older projects open fully opaque.
 
 ### Fixed
 - **Pinch marker on T-Q composite curves.** The Pinch option now always

@@ -307,6 +307,10 @@ pub struct Series {
     /// ranges, such as "1, 3, 5-8".
     #[serde(default)]
     pub label_points: String,
+    /// Opacity of the line and markers, bars, boxes or areas (1: opaque;
+    /// absent before 1.9).
+    #[serde(default = "crate::colour_ui::opaque")]
+    pub alpha: f32,
 }
 
 /// Which points of a series show their value.
@@ -373,6 +377,7 @@ impl Series {
             y2: false,
             data_labels: DataLabels::Off,
             label_points: String::new(),
+            alpha: 1.0,
         };
         s.restyle(k, st);
         s
@@ -1555,7 +1560,7 @@ impl PlotsUi {
                     }
                 });
                 ui.horizontal(|ui| {
-                    crate::colour_ui::edit_srgb(ui, &mut s.color).on_hover_text("Line colour");
+                    crate::colour_ui::edit_srgba(ui, &mut s.color, &mut s.alpha).on_hover_text("Line colour and opacity (also the markers')");
                     egui::ComboBox::from_id_salt("line").width(70.0).selected_text(s.line.label()).show_ui(ui, |ui| {
                         for l in LineKind::ALL {
                             ui.selectable_value(&mut s.line, l, l.label());
@@ -1701,7 +1706,8 @@ impl PlotsUi {
                 if hidden.contains(&name) {
                     continue;
                 }
-                let (lc, mc) = (c32(style.show(s.color)), c32(style.show(s.marker_rgb())));
+                let a = s.alpha.clamp(0.0, 1.0);
+                let (lc, mc) = (c32(style.show(s.color)).gamma_multiply(a), c32(style.show(s.marker_rgb())).gamma_multiply(a));
                 if s.line != LineKind::None {
                     pu.line(Line::new(name.clone(), p.clone()).allow_band(false).color(lc).width(s.width * SCREEN_PX_PER_PT).style(s.line.egui()));
                 }
@@ -2147,6 +2153,7 @@ impl PlotsUi {
                 marker: s.marker,
                 marker_color: s.marker_rgb(),
                 size: s.size,
+                alpha: s.alpha,
                 y2: s.y2,
                 legend: true,
                 point_labels: s.point_labels(&yc.values),
@@ -2262,7 +2269,7 @@ impl PlotsUi {
                         let _ = writeln!(s, "y{k} = np.array({})", py_list(&yc.values));
                         let _ = writeln!(
                             s,
-                            "{}.plot(x, y{k}, color='{}', mfc='{m}', mec='{m}', lw={}, ls='{}', marker={}, ms={}, label={})",
+                            "{}.plot(x, y{k}, color='{}', mfc='{m}', mec='{m}', lw={}, ls='{}', marker={}, ms={}{a}, label={})",
                             if se.y2 { "ax2" } else { "ax" },
                             hex(se.color),
                             se.width,
@@ -2271,6 +2278,7 @@ impl PlotsUi {
                             2.0 * se.size,
                             q(&label),
                             m = hex(se.marker_rgb()),
+                            a = if se.alpha < 1.0 { format!(", alpha={:.3}", se.alpha.max(0.0)) } else { String::new() },
                         );
                     }
                     let xl = if def.x_label.is_empty() { xc.header() } else { def.x_label.clone() };

@@ -40,6 +40,8 @@ pub struct VleOpts {
     pub points: usize,
     pub bubble: [u8; 3],
     pub dew: [u8; 3],
+    /// Opacities of the bubble and dew curves.
+    pub alpha: [f32; 2],
     /// Envelope: vapour-pressure curves of the pure fluids.
     pub pure: bool,
     /// Points of the model drawn over the diagram: (label, x, y)
@@ -49,7 +51,18 @@ pub struct VleOpts {
 
 impl Default for VleOpts {
     fn default() -> Self {
-        VleOpts { a: "CO2".into(), b: "Propane".into(), mode: VleMode::Txy, at: String::new(), points: 40, bubble: [0, 114, 178], dew: [213, 94, 0], pure: true, marks: Vec::new() }
+        VleOpts {
+            a: "CO2".into(),
+            b: "Propane".into(),
+            mode: VleMode::Txy,
+            at: String::new(),
+            points: 40,
+            bubble: [0, 114, 178],
+            dew: [213, 94, 0],
+            alpha: [1.0; 2],
+            pure: true,
+            marks: Vec::new(),
+        }
     }
 }
 
@@ -164,9 +177,10 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             })
             .collect()
     };
-    for (c, color, name) in [(&bub, o.bubble, "Bubble curve (liquid)"), (&dew, o.dew, "Dew curve (vapour)")] {
+    for (c, color, alpha, name) in [(&bub, o.bubble, o.alpha[0], "Bubble curve (liquid)"), (&dew, o.dew, o.alpha[1], "Dew curve (vapour)")] {
         let pts = conv(c);
         let mut s = SeriesSpec::line(pts.clone(), color, st.line_pt * 1.3);
+        s.alpha = alpha;
         s.label = vec![Lbl::Text(name.into())];
         s.legend = true;
         s.tips = pts.iter().map(|p| format!("{name}\n{}, {}", fmt_val(p[0], -1), fmt_val(p[1], -1))).collect();
@@ -245,8 +259,8 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
     });
     ui.horizontal(|ui| {
         ui.add(egui::DragValue::new(&mut o.points).range(4..=200).prefix("points "));
-        crate::colour_ui::edit_srgb(ui, &mut o.bubble).on_hover_text("Bubble curve");
-        crate::colour_ui::edit_srgb(ui, &mut o.dew).on_hover_text("Dew curve");
+        crate::colour_ui::edit_srgba(ui, &mut o.bubble, &mut o.alpha[0]).on_hover_text("Bubble curve");
+        crate::colour_ui::edit_srgba(ui, &mut o.dew, &mut o.alpha[1]).on_hover_text("Dew curve");
         if o.mode == VleMode::Envelope {
             ui.checkbox(&mut o.pure, "pure fluids");
         }

@@ -94,6 +94,8 @@ pub struct CompositeOpts {
     pub view: View,
     pub hot: [u8; 3],
     pub cold: [u8; 3],
+    /// Opacities of the hot and cold curves.
+    pub alpha: [f32; 2],
     /// Shade the heat recovered between the curves.
     pub shade: bool,
     pub show_pinch: bool,
@@ -112,6 +114,7 @@ impl Default for CompositeOpts {
             view: View::Composite,
             hot: [213, 94, 0],
             cold: [0, 114, 178],
+            alpha: [1.0; 2],
             shade: true,
             show_pinch: true,
             targets: true,
@@ -386,10 +389,12 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                 }
             }
             let mut h = SeriesSpec::line(hc.clone(), o.hot, st.line_pt * 1.4);
+            h.alpha = o.alpha[0];
             h.label = vec![Lbl::Text("Hot composite".into())];
             h.legend = true;
             h.tips = hc.iter().map(|p| format!("Hot composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
             let mut c = SeriesSpec::line(cc.clone(), o.cold, st.line_pt * 1.4);
+            c.alpha = o.alpha[1];
             c.label = vec![Lbl::Text("Cold composite".into())];
             c.legend = true;
             c.tips = cc.iter().map(|p| format!("Cold composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
@@ -552,8 +557,8 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, _inp: &PlotInputs, scope: &Sco
     ui.separator();
     ui.horizontal(|ui| {
         ui.label("Colours");
-        crate::colour_ui::edit_srgb(ui, &mut o.hot).on_hover_text("Hot composite");
-        crate::colour_ui::edit_srgb(ui, &mut o.cold).on_hover_text("Cold composite");
+        crate::colour_ui::edit_srgba(ui, &mut o.hot, &mut o.alpha[0]).on_hover_text("Hot composite");
+        crate::colour_ui::edit_srgba(ui, &mut o.cold, &mut o.alpha[1]).on_hover_text("Cold composite");
     });
     ui.horizontal(|ui| {
         ui.checkbox(&mut o.shade, "Shade recovery");

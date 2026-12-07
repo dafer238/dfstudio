@@ -59,6 +59,8 @@ pub struct Flow {
     /// Text on the band (empty: none).
     pub label: String,
     pub color: Option<[u8; 3]>,
+    /// Opacity of the band; `None`: the chart's band opacity.
+    pub alpha: Option<f32>,
     pub end: End,
 }
 
@@ -73,6 +75,8 @@ impl Flow {
 pub struct NodeStyle {
     pub name: String,
     pub color: Option<[u8; 3]>,
+    /// Opacity of the node; `None`: opaque.
+    pub alpha: Option<f32>,
     /// Column set by hand (counted from 0); `None`: automatic.
     pub column: Option<u32>,
     /// Text shown for the node (empty: its name).
@@ -585,7 +589,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             }
         };
         let mut p = PatchSpec::filled(poly, color);
-        p.alpha = o.alpha;
+        p.alpha = f.alpha.unwrap_or(o.alpha);
         p.tip = tip;
         spec.patches.push(p);
         // texts of the exits: their name and value
@@ -606,6 +610,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     for (u, n) in nodes.iter().enumerate() {
         let x = xcol(n.col);
         let mut p = PatchSpec::rect(x, n.y0, x + nw, n.y1, node_color(u));
+        p.alpha = style_of(&n.name).and_then(|s| s.alpha).unwrap_or(1.0);
         p.tip = format!("{}\nin {}\nout {}", n.name, val(n.inflow), val(n.outflow));
         spec.patches.push(p);
         let shown = style_of(&n.name).map(|s| s.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| n.name.clone());
@@ -655,12 +660,15 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle)
                 ui.label("to");
                 ui.add(egui::TextEdit::singleline(&mut f.to).hint_text(if f.end == End::Node { "to" } else { "name" }).desired_width(80.0));
                 let mut c = f.color.unwrap_or(o.band_color);
-                let r = crate::colour_ui::edit_srgb(ui, &mut c).on_hover_text("Band colour (right-click: automatic)");
+                let mut a = f.alpha.unwrap_or(o.alpha);
+                let r = crate::colour_ui::edit_srgba(ui, &mut c, &mut a).on_hover_text("Band colour and opacity (right-click: automatic)");
                 if r.changed() {
                     f.color = Some(c);
+                    f.alpha = (a != o.alpha).then_some(a);
                 }
                 if r.secondary_clicked() {
                     f.color = None;
+                    f.alpha = None;
                 }
                 if i > 0 && ui.small_button("up").clicked() {
                     up = Some(i);
@@ -717,12 +725,15 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle)
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&n.name).strong());
                     let mut c = n.color.unwrap_or(st.cat_color(i, n_nodes));
-                    let r = crate::colour_ui::edit_srgb(ui, &mut c).on_hover_text("Node colour (right-click: automatic)");
+                    let mut a = n.alpha.unwrap_or(1.0);
+                    let r = crate::colour_ui::edit_srgba(ui, &mut c, &mut a).on_hover_text("Node colour and opacity (right-click: automatic)");
                     if r.changed() {
                         n.color = Some(c);
+                        n.alpha = (a < 1.0).then_some(a);
                     }
                     if r.secondary_clicked() {
                         n.color = None;
+                        n.alpha = None;
                     }
                     let mut auto = n.column.is_none();
                     if ui.checkbox(&mut auto, "auto column").changed() {
@@ -745,7 +756,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle)
             ui.selectable_value(&mut o.color_by, ColorBy::Single, "one colour");
         }
         if o.grassmann || o.color_by == ColorBy::Single {
-            crate::colour_ui::edit_srgb(ui, &mut o.band_color);
+            crate::colour_ui::edit_srgba(ui, &mut o.band_color, &mut o.alpha);
         }
     });
     ui.horizontal(|ui| {
