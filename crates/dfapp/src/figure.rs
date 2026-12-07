@@ -365,9 +365,6 @@ impl Figure {
         let ts = varname::typeset(segs, size, varname::Fmt::now(), &|t, s| text_width(fam, false, t, s));
         self.place(at, ts, false, align, true, color)
     }
-    pub fn text(&mut self, at: [f32; 2], size: f32, s: &str, bold: bool, align: HAlign, color: Rgb) -> f32 {
-        self.rich(at, size, &[Seg::Text(s)], bold, align, color)
-    }
     /// Text made of pieces (text, rise and size as fractions of `size`),
     /// e.g. a power of ten with its exponent raised.
     pub fn pieces(&mut self, at: [f32; 2], size: f32, pieces: &[(String, f32, f32)], align: HAlign, rot: bool, color: Rgb) -> f32 {

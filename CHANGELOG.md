@@ -6,6 +6,28 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **New plot menu**: *+ New plot…* in the Plots tab lists every kind in
+  groups (charts, distributions, maps and flows, thermodynamics), replacing
+  the separate XY / property / 3D buttons.
+- **Charts** that read any data (table columns, arrays, the optimisation
+  history, or typed expressions of the solution's variables), drawn on
+  screen as exported and following the plot style presets: bar charts
+  (grouped, stacked, 100 %), waterfall (cascade) charts, pie and donut
+  charts, scatter plots coloured by a variable, histograms, box plots,
+  violin plots, contour maps and heat maps, Sankey and Grassmann diagrams.
+- **Thermodynamic charts**: composite and grand composite curves (T-Q,
+  pinch analysis), T-x-y / P-x-y diagrams and phase envelopes of binary
+  mixtures, and the psychrometric chart.
+- **P-T phase diagram**, and on every property diagram the supercritical
+  region and the Widom line (maximum of c_p along supercritical isobars).
+
+### Fixed
+- Exporting a figure no longer stops when an axis label starts with a
+  character of several bytes, such as `°C`.
+- The Python export of plots writes names with accents or combining
+  characters (`Q̇`) as valid Python strings.
+
 ## [1.7.3] - 2026-12-06
 
 ### Added

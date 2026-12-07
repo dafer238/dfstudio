@@ -5,14 +5,14 @@
 
 use crate::analysis::Analysis;
 use crate::editor::fmt_num;
-use crate::figplot::{owned, Lbl, PlotSpec, SeriesSpec, TextSpec};
+use crate::figplot::{owned, Lbl, PatchSpec, PlotSpec, SeriesSpec, TextSpec};
 use crate::plotstyle::{PlotStyle, SCREEN_PX_PER_PT};
 use crate::studies_ui::{conv, ParamTable, StudiesUi};
 use crate::varname::{self, Seg};
 use dfcore::diagrams;
 use dfcore::props::{backend, coolprop_fluid, Key, PROPERTY_FUNCTIONS};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
-use egui_plot::{AxisHints, GridMark, HPlacement, HoverPosition, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotUi, Points, VLine};
+use egui_plot::{AxisHints, GridMark, HPlacement, HoverPosition, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotUi, Points, Polygon, VLine};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
@@ -25,6 +25,92 @@ pub enum PlotKind {
     XY,
     Property,
     Surface,
+    Bar,
+    Waterfall,
+    Pie,
+    Scatter,
+    Histogram,
+    BoxPlot,
+    Violin,
+    Contour,
+    Sankey,
+    /// Composite curves (pinch analysis).
+    Composite,
+    Psychro,
+    /// Phase equilibrium of binary mixtures.
+    Vle,
+}
+
+impl PlotKind {
+    /// Entries of the new-plot menu, by section.
+    pub const MENU: [(&'static str, &'static [PlotKind]); 4] = [
+        ("Charts", &[PlotKind::XY, PlotKind::Bar, PlotKind::Waterfall, PlotKind::Pie, PlotKind::Scatter]),
+        ("Distributions", &[PlotKind::Histogram, PlotKind::BoxPlot, PlotKind::Violin]),
+        ("Maps and flows", &[PlotKind::Contour, PlotKind::Surface, PlotKind::Sankey]),
+        ("Thermodynamics", &[PlotKind::Property, PlotKind::Composite, PlotKind::Vle, PlotKind::Psychro]),
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            PlotKind::XY => "XY plot",
+            PlotKind::Property => "Property diagram (T-s, P-h, P-T…)",
+            PlotKind::Surface => "3D surface / scatter",
+            PlotKind::Bar => "Bar chart",
+            PlotKind::Waterfall => "Waterfall (cascade)",
+            PlotKind::Pie => "Pie / donut",
+            PlotKind::Scatter => "Scatter coloured by a variable",
+            PlotKind::Histogram => "Histogram",
+            PlotKind::BoxPlot => "Box plot",
+            PlotKind::Violin => "Violin plot",
+            PlotKind::Contour => "Contour map / heat map",
+            PlotKind::Sankey => "Sankey / Grassmann diagram",
+            PlotKind::Composite => "Composite curves (T-Q, pinch)",
+            PlotKind::Psychro => "Psychrometric chart",
+            PlotKind::Vle => "Mixture phase diagram (T-x-y, P-x-y)",
+        }
+    }
+    /// Short tag in the list of plots.
+    fn tag(self) -> &'static str {
+        match self {
+            PlotKind::XY => "XY",
+            PlotKind::Property => "",
+            PlotKind::Surface => "3D",
+            PlotKind::Bar => "bars",
+            PlotKind::Waterfall => "waterfall",
+            PlotKind::Pie => "pie",
+            PlotKind::Scatter => "scatter",
+            PlotKind::Histogram => "histogram",
+            PlotKind::BoxPlot => "box",
+            PlotKind::Violin => "violin",
+            PlotKind::Contour => "contour",
+            PlotKind::Sankey => "Sankey",
+            PlotKind::Composite => "T-Q",
+            PlotKind::Psychro => "psychro",
+            PlotKind::Vle => "VLE",
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            PlotKind::XY => "Lines and markers of table columns or arrays, with a right axis",
+            PlotKind::Property => "Saturation dome, isobars and the cycle's states and processes; P-T with the supercritical region and the Widom line",
+            PlotKind::Surface => "z over an x-y grid, rotatable",
+            PlotKind::Bar => "Grouped, stacked or 100 % bars of typed values or table rows",
+            PlotKind::Waterfall => "A total built step by step: inputs, losses, result",
+            PlotKind::Pie => "Shares of a total",
+            PlotKind::Scatter => "y against x, the colour (and size) set by other columns",
+            PlotKind::Histogram => "Distribution of one or more columns",
+            PlotKind::BoxPlot => "Quartiles, whiskers and outliers of columns",
+            PlotKind::Violin => "Density of columns (kernel estimate)",
+            PlotKind::Contour => "z over a two-input table as contours or cells",
+            PlotKind::Sankey => "Flows between nodes as bands (energy, exergy, mass, cost…)",
+            PlotKind::Composite => "Hot and cold composite curves, grand composite, pinch targets",
+            PlotKind::Psychro => "Humidity ratio against temperature with RH, wet-bulb, enthalpy and volume lines (CoolProp humid air)",
+            PlotKind::Vle => "Bubble and dew curves of a binary mixture (CoolProp)",
+        }
+    }
+    /// Drawn by [`crate::charts`] and [`crate::chartview`].
+    pub fn is_chart(self) -> bool {
+        !matches!(self, PlotKind::XY | PlotKind::Property | PlotKind::Surface)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -35,8 +121,8 @@ pub enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 3] = [Source::Parametric, Source::Arrays, Source::OptHistory];
-    fn label(self) -> &'static str {
+    pub const ALL: [Source; 3] = [Source::Parametric, Source::Arrays, Source::OptHistory];
+    pub fn label(self) -> &'static str {
         match self {
             Source::Parametric => "Parametric table",
             Source::Arrays => "Arrays (by index)",
@@ -136,10 +222,12 @@ pub enum Diagram {
     Pv,
     Hs,
     Th,
+    /// Phase diagram: the vapour-pressure curve up to the critical point.
+    Pt,
 }
 
 impl Diagram {
-    const ALL: [Diagram; 5] = [Diagram::Ts, Diagram::Ph, Diagram::Pv, Diagram::Hs, Diagram::Th];
+    const ALL: [Diagram; 6] = [Diagram::Ts, Diagram::Ph, Diagram::Pv, Diagram::Hs, Diagram::Th, Diagram::Pt];
     fn label(self) -> &'static str {
         match self {
             Diagram::Ts => "T-s",
@@ -147,6 +235,7 @@ impl Diagram {
             Diagram::Pv => "P-v",
             Diagram::Hs => "h-s (Mollier)",
             Diagram::Th => "T-h",
+            Diagram::Pt => "P-T (phase diagram)",
         }
     }
     /// (x, y) properties.
@@ -157,6 +246,7 @@ impl Diagram {
             Diagram::Pv => (Key::V, Key::P),
             Diagram::Hs => (Key::S, Key::H),
             Diagram::Th => (Key::H, Key::T),
+            Diagram::Pt => (Key::T, Key::P),
         }
     }
     /// Conventional logarithmic axes (x, y).
@@ -164,6 +254,7 @@ impl Diagram {
         match self {
             Diagram::Ph => (false, true),
             Diagram::Pv => (true, true),
+            Diagram::Pt => (false, true),
             _ => (false, false),
         }
     }
@@ -503,6 +594,16 @@ pub struct PlotDef {
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
+    /// Property diagrams: the Widom (pseudo-critical) line, where c_p peaks
+    /// along each supercritical isobar (absent before 1.8).
+    #[serde(default)]
+    pub widom: bool,
+    /// Property diagrams: the supercritical region shaded.
+    #[serde(default)]
+    pub supercritical: bool,
+    /// Options of the other chart types (absent before 1.8).
+    #[serde(default)]
+    pub ch: crate::charts::ChartOpts,
 }
 
 impl PlotDef {
@@ -536,6 +637,9 @@ impl PlotDef {
             yaw: 0.6,
             pitch: 0.45,
             zoom: 1.0,
+            widom: false,
+            supercritical: false,
+            ch: Default::default(),
         }
     }
 }
@@ -608,7 +712,7 @@ pub struct PlotInputs<'a> {
     pub script: &'a str,
 }
 
-fn columns(src: Source, table: usize, inp: &PlotInputs) -> Vec<Column> {
+pub(crate) fn columns(src: Source, table: usize, inp: &PlotInputs) -> Vec<Column> {
     let m = &inp.analysis.model;
     let du = inp.display_units;
     let unit_of = |name: &str| m.var(name).map(|v| conv(m, du, v).1.symbol).unwrap_or_default();
@@ -719,7 +823,106 @@ pub struct PropData {
     /// With computed processes: a label at the middle of each segment.
     process_labels: Vec<([f64; 2], String)>,
     states: Vec<(i64, [f64; 2])>,
+    /// The Widom line (c_p maximum along supercritical isobars).
+    widom: Vec<[f64; 2]>,
+    /// Outline of the supercritical region (T > T_c and P > P_c).
+    supercritical: Vec<[f64; 2]>,
     warnings: Vec<String>,
+}
+
+/// Fill of the supercritical region and colour of the Widom line.
+const SUPERCRIT: [u8; 3] = [235, 150, 60];
+const WIDOM: [u8; 3] = [190, 60, 50];
+
+fn pick5(st: &[f64; 5], key: Key) -> f64 {
+    match key {
+        Key::T => st[0],
+        Key::P => st[1],
+        Key::H => st[2],
+        Key::S => st[3],
+        _ => st[4],
+    }
+}
+
+/// Temperature of the c_p maximum on the isobar `p` (SI), searched between
+/// T_c and `t_hi`: a grid search refined by golden sections.
+fn cp_peak(fluid: &str, p: f64, tc: f64, t_hi: f64) -> Option<f64> {
+    let cp = |t: f64| backend::state_point(fluid, [Key::P, Key::T], [p, t], &[Key::Cp]).ok().map(|r| r[0]).filter(|c| c.is_finite());
+    let n = 120;
+    let (mut best, mut bt) = (f64::MIN, f64::NAN);
+    let dt = (t_hi - tc) / n as f64;
+    for i in 0..=n {
+        let t = tc + 1e-3 + i as f64 * dt;
+        if let Some(c) = cp(t) {
+            if c > best {
+                best = c;
+                bt = t;
+            }
+        }
+    }
+    if !bt.is_finite() || bt >= t_hi - dt {
+        // the maximum lies at the end of the range: no peak in it
+        return None;
+    }
+    let (mut a, mut b) = ((bt - dt).max(tc + 1e-3), bt + dt);
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    for _ in 0..40 {
+        let (c, d) = (b - g * (b - a), a + g * (b - a));
+        if cp(c).unwrap_or(f64::MIN) > cp(d).unwrap_or(f64::MIN) {
+            b = d;
+        } else {
+            a = c;
+        }
+    }
+    Some(0.5 * (a + b))
+}
+
+/// The Widom line and the supercritical region of a pure fluid, in the SI
+/// (T, P) of their points, up to `t_hi` and `p_hi`.
+fn supercritical_curves(def: &PlotDef, fluid: &str, xk: Key, yk: Key, t_hi: f64, p_hi: f64, out: &mut PropData, to_disp: &dyn Fn(&[f64; 2]) -> [f64; 2]) {
+    if !def.widom && !def.supercritical {
+        return;
+    }
+    let Ok((_, tc, pc, tmax, pmax)) = backend::limits(fluid) else {
+        return;
+    };
+    if !(tc.is_finite() && pc.is_finite() && tc > 0.0 && pc > 0.0) {
+        out.warnings.push("Supercritical region: the fluid has no critical point.".into());
+        return;
+    }
+    let t_hi = t_hi.min(tmax).max(tc * 1.05);
+    let p_hi = p_hi.min(pmax).max(pc * 1.2);
+    let at = |t: f64, p: f64| -> Option<[f64; 2]> {
+        if xk == Key::T && yk == Key::P {
+            return Some(to_disp(&[t, p]));
+        }
+        let r = backend::state_point(fluid, [Key::P, Key::T], [p, t], &[Key::T, Key::P, Key::H, Key::S, Key::V]).ok()?;
+        let st = [r[0], r[1], r[2], r[3], r[4]];
+        st.iter().all(|v| v.is_finite()).then(|| to_disp(&[pick5(&st, xk), pick5(&st, yk)]))
+    };
+    let n = 60;
+    let lin = |a: f64, b: f64, i: usize| a + (b - a) * i as f64 / n as f64;
+    let geo = |a: f64, b: f64, i: usize| a * (b / a).powf(i as f64 / n as f64);
+    if def.supercritical {
+        // T_c up to p_hi, p_hi across to t_hi, t_hi down to P_c, P_c back to T_c
+        let (t0, p0) = (tc * (1.0 + 1e-5), pc * (1.0 + 1e-5));
+        let mut poly = Vec::new();
+        poly.extend((0..=n).filter_map(|i| at(t0, geo(p0, p_hi, i))));
+        poly.extend((1..=n).filter_map(|i| at(lin(t0, t_hi, i), p_hi)));
+        poly.extend((1..=n).filter_map(|i| at(t_hi, geo(p_hi, p0, i))));
+        poly.extend((1..n).filter_map(|i| at(lin(t_hi, t0, i), p0)));
+        out.supercritical = poly;
+    }
+    if def.widom {
+        // the c_p maximum fades out a few times P_c above the critical point
+        let p_top = p_hi.min(3.0 * pc);
+        let t_top = (2.0 * tc).min(tmax);
+        out.widom = (0..=n).map(|i| geo(pc * 1.002, p_top, i)).filter_map(|p| cp_peak(fluid, p, tc, t_top).and_then(|t| at(t, p))).collect();
+        if out.widom.len() < 2 {
+            out.warnings.push("Widom line: no c_p maximum found above the critical pressure.".into());
+            out.widom.clear();
+        }
+    }
 }
 
 /// SI state of one array index: (T, P, h, s, v).
@@ -742,7 +945,7 @@ fn state_si(fluid: &str, known: &[(Key, f64)]) -> Option<[f64; 5]> {
     None
 }
 
-fn parse_order(order: &str, available: &[i64]) -> Vec<Vec<i64>> {
+pub(crate) fn parse_order(order: &str, available: &[i64]) -> Vec<Vec<i64>> {
     let chains: Vec<Vec<i64>> =
         order.split([';', '\n']).map(|c| c.split([',', '-', ' ', '>']).filter_map(|t| t.trim().parse::<i64>().ok()).collect::<Vec<_>>()).filter(|c| c.len() >= 2).collect();
     if !chains.is_empty() {
@@ -786,8 +989,10 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
     }
 
     // states from arrays (model units -> SI)
+    let crit = backend::limits(&fluid).map(|l| (l.1, l.2)).unwrap_or((f64::NAN, f64::NAN));
     let Some(sol) = &inp.analysis.solution else {
         out.warnings.push("No solution: solve the model to overlay states.".into());
+        supercritical_curves(def, &fluid, xk, yk, crit.0 * 1.5, crit.1 * 3.0, &mut out, &to_disp);
         return out;
     };
     let mut idx: Vec<i64> = m.vars.iter().filter(|v| v.index.len() == 1).map(|v| v.index[0]).collect();
@@ -845,9 +1050,14 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
         let pu = shown(Key::P.dim());
         for p in distinct.into_iter().take(12) {
             let c = diagrams::isoline(&fluid, Key::P, p, xk, yk, tmin + 0.01, t1, 90);
-            out.isobars.push((format!("{} {}", fmt_num(pu.from_si(p)), pu.symbol), c.iter().map(to_disp).collect()));
+            out.isobars.push((format!("{} {}", crate::charts::auto_num(pu.from_si(p)), pu.symbol), c.iter().map(to_disp).collect()));
         }
     }
+
+    // supercritical region and Widom line, to just past the cycle's states
+    let t_top = states.values().map(|s| s[0]).fold(crit.0 * 1.5, f64::max) * 1.12;
+    let p_top = states.values().map(|s| s[1]).fold(crit.1 * 1.5, f64::max) * 1.3;
+    supercritical_curves(def, &fluid, xk, yk, t_top, p_top, &mut out, &to_disp);
 
     // process paths: isobaric when the pressures agree within 0.5 %, else straight
     for chain in parse_order(&def.order, &avail) {
@@ -908,6 +1118,8 @@ pub struct PlotsUi {
     views: HashMap<String, ([f64; 4], Option<[f64; 2]>)>,
     /// Export or copy asked for by the buttons above the plot.
     pub request: Option<crate::export_ui::Request>,
+    /// Charts built from their definition and inputs, by plot name.
+    charts: HashMap<String, (String, Arc<PlotSpec>)>,
 }
 
 fn c32(c: [u8; 3]) -> Color32 {
@@ -935,7 +1147,7 @@ fn pts(c: &[[f64; 2]], lx: bool, ly: bool) -> Vec<[f64; 2]> {
 /// `.df` project keeps the results of the last run; a `.dfs` script does
 /// not).
 fn parametric_hint(def: &PlotDef, inp: &PlotInputs) -> Option<&'static str> {
-    if def.source != Source::Parametric {
+    if def.source != Source::Parametric || !reads_columns(def) {
         return None;
     }
     let Some(t) = inp.tables.get(def.table).or(inp.tables.first()) else {
@@ -953,8 +1165,44 @@ fn parametric_hint(def: &PlotDef, inp: &PlotInputs) -> Option<&'static str> {
     None
 }
 
+/// The plot reads table columns (else typed values or the solution).
+fn reads_columns(def: &PlotDef) -> bool {
+    use crate::charts::DataMode;
+    match def.kind {
+        PlotKind::XY | PlotKind::Surface | PlotKind::Scatter | PlotKind::Histogram | PlotKind::BoxPlot | PlotKind::Violin | PlotKind::Contour => true,
+        PlotKind::Bar | PlotKind::Pie => def.ch.data == DataMode::Columns,
+        _ => false,
+    }
+}
+
+/// Fingerprint of everything a chart may read besides its definition and
+/// the solution: the tables' results, the optimisation history and units.
+fn inputs_sig(inp: &PlotInputs) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in inp.tables {
+        t.inputs.hash(&mut h);
+        t.outputs.hash(&mut h);
+        t.cells.hash(&mut h);
+        for r in &t.results {
+            match r {
+                Some(v) => v.iter().for_each(|x| x.to_bits().hash(&mut h)),
+                None => 0u8.hash(&mut h),
+            }
+        }
+    }
+    if let Some(r) = &inp.studies.opt_result {
+        r.history.iter().for_each(|x| x.to_bits().hash(&mut h));
+    }
+    let mut du: Vec<(&String, &String)> = inp.display_units.iter().collect();
+    du.sort();
+    du.hash(&mut h);
+    serde_json::to_string(&inp.unit_prefs).unwrap_or_default().hash(&mut h);
+    h.finish()
+}
+
 /// Which parametric table a plot reads, when there are several.
-fn table_combo(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
+pub(crate) fn table_combo(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
     if def.source != Source::Parametric || inp.tables.len() < 2 {
         return;
     }
@@ -1057,7 +1305,7 @@ fn with_log_grids(mut p: Plot<'_>, lx: bool, ly: bool) -> Plot<'_> {
     p
 }
 
-fn combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, value: &mut String, options: &[String], allow_empty: bool) -> bool {
+pub(crate) fn combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, value: &mut String, options: &[String], allow_empty: bool) -> bool {
     let before = value.clone();
     egui::ComboBox::from_id_salt(id).width(150.0).selected_text(if value.is_empty() { "—".to_string() } else { value.clone() }).show_ui(ui, |ui| {
         if allow_empty {
@@ -1122,37 +1370,74 @@ impl PlotsUi {
                     PlotKind::XY => self.xy(ui, def, inp, style),
                     PlotKind::Property => self.property(ui, def, inp, style),
                     PlotKind::Surface => self.surface(ui, def, inp),
+                    _ => self.chart(ui, def, inp, style),
                 });
             });
         });
     }
 
-    /// New-plot buttons (first row of the sidebar).
+    /// New-plot menu (first row of the sidebar): every plot type, by section.
     fn add_buttons(ui: &mut egui::Ui, st: &mut PlotsState, inp: &PlotInputs) {
-        {
-            let n = st.plots.len() + 1;
-            if ui.button("+ XY plot").clicked() {
-                let mut d = PlotDef::new(format!("Plot {n}"), PlotKind::XY);
-                d.grid = st.style.grid;
-                if inp.tables.iter().all(|t| t.rows() == 0) {
-                    d.source = Source::Arrays;
+        ui.menu_button(RichText::new("+ New plot…").strong(), |ui| {
+            ui.set_min_width(280.0);
+            for (k, (section, kinds)) in PlotKind::MENU.iter().enumerate() {
+                if k > 0 {
+                    ui.separator();
                 }
-                st.plots.push(d);
-                st.sel = st.plots.len() - 1;
+                ui.label(RichText::new(*section).small().weak());
+                for kind in kinds.iter() {
+                    if ui.button(kind.label()).on_hover_text(kind.hint()).clicked() {
+                        let d = Self::new_plot(*kind, st, inp);
+                        st.plots.push(d);
+                        st.sel = st.plots.len() - 1;
+                        ui.close();
+                    }
+                }
             }
-            if ui.button("+ Property diagram").clicked() {
-                let mut d = PlotDef::new(format!("Diagram {n}"), PlotKind::Property);
-                d.grid = st.style.grid;
+        });
+    }
+
+    /// A new plot of a kind, with defaults that fit the project.
+    pub(crate) fn new_plot(kind: PlotKind, st: &PlotsState, inp: &PlotInputs) -> PlotDef {
+        let n = st.plots.len() + 1;
+        let name = match kind {
+            PlotKind::XY => format!("Plot {n}"),
+            PlotKind::Property => format!("Diagram {n}"),
+            PlotKind::Surface => format!("Surface {n}"),
+            k => {
+                let t = k.tag().split_whitespace().next().unwrap_or("Chart").replace("VLE", "Mixture").replace("psychro", "Psychrometric");
+                let mut c = t.chars();
+                let t = c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default();
+                format!("{t} {n}")
+            }
+        };
+        let mut d = PlotDef::new(name, kind);
+        d.grid = st.style.grid;
+        let no_rows = inp.tables.iter().all(|t| t.rows() == 0);
+        match kind {
+            PlotKind::XY | PlotKind::Scatter | PlotKind::Histogram | PlotKind::BoxPlot | PlotKind::Violin if no_rows => d.source = Source::Arrays,
+            PlotKind::Property => {
                 d.fluid = detect_fluid(inp.script).unwrap_or_else(|| "Water".into());
                 d.map = auto_map(inp);
-                st.plots.push(d);
-                st.sel = st.plots.len() - 1;
             }
-            if ui.button("+ 3D plot").clicked() {
-                st.plots.push(PlotDef::new(format!("Surface {n}"), PlotKind::Surface));
-                st.sel = st.plots.len() - 1;
+            PlotKind::Vle => {
+                let m = &inp.analysis.model;
+                let pu = crate::units_ui::dim_unit(inp.unit_prefs, dfcore::units::Dim::PRESSURE, crate::units_ui::Kind::Plain, &m.unit_system);
+                d.ch.vle.at = fmt_num(pu.from_si(5.0e6));
             }
+            PlotKind::Psychro => {
+                d.legend = false;
+                d.title = "Psychrometric chart".into();
+            }
+            PlotKind::Composite => {
+                d.title = String::new();
+            }
+            _ => {}
         }
+        if kind.is_chart() {
+            crate::charts::init(&mut d, inp, &st.style);
+        }
+        d
     }
 
     fn side(&mut self, ui: &mut egui::Ui, st: &mut PlotsState, inp: &PlotInputs) {
@@ -1161,9 +1446,8 @@ impl PlotsUi {
         for (i, p) in st.plots.iter().enumerate() {
             ui.horizontal(|ui| {
                 let kind = match p.kind {
-                    PlotKind::XY => "XY",
                     PlotKind::Property => p.diagram.label(),
-                    PlotKind::Surface => "3D",
+                    k => k.tag(),
                 };
                 ui.selectable_value(&mut st.sel, i, format!("{}  ({kind})", p.name));
                 if ui.small_button("copy").on_hover_text("Duplicate").clicked() {
@@ -1196,20 +1480,30 @@ impl PlotsUi {
             ui.label("Title");
             ui.text_edit_singleline(&mut def.title);
             ui.end_row();
-            ui.label("x label");
-            ui.add(egui::TextEdit::singleline(&mut def.x_label).hint_text("auto"));
-            ui.end_row();
-            ui.label("y label");
-            ui.add(egui::TextEdit::singleline(&mut def.y_label).hint_text("auto"));
-            ui.end_row();
+            if !matches!(def.kind, PlotKind::Pie | PlotKind::Sankey) {
+                ui.label("x label");
+                ui.add(egui::TextEdit::singleline(&mut def.x_label).hint_text("auto"));
+                ui.end_row();
+                ui.label("y label");
+                ui.add(egui::TextEdit::singleline(&mut def.y_label).hint_text("auto"));
+                ui.end_row();
+            }
             if def.kind == PlotKind::XY && def.series.iter().any(|s| s.y2) {
                 ui.label("y2 label");
                 ui.add(egui::TextEdit::singleline(&mut def.y2_label).hint_text("auto (right axis)"));
                 ui.end_row();
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            if def.kind != PlotKind::Surface {
+        ui.horizontal_wrapped(|ui| match def.kind {
+            PlotKind::Surface => {}
+            PlotKind::Pie | PlotKind::Sankey => {
+                ui.checkbox(&mut def.legend, "Legend");
+            }
+            PlotKind::Bar | PlotKind::Waterfall | PlotKind::BoxPlot | PlotKind::Violin | PlotKind::Contour | PlotKind::Psychro | PlotKind::Composite => {
+                ui.checkbox(&mut def.grid, "Grid");
+                ui.checkbox(&mut def.legend, "Legend");
+            }
+            _ => {
                 ui.checkbox(&mut def.grid, "Grid");
                 ui.checkbox(&mut def.legend, "Legend");
                 ui.checkbox(&mut def.log_x, "log x");
@@ -1221,6 +1515,7 @@ impl PlotsUi {
             PlotKind::XY => self.xy_side(ui, def, inp, &style),
             PlotKind::Property => self.property_side(ui, def, inp),
             PlotKind::Surface => self.surface_side(ui, def, inp),
+            _ => crate::charts::side(ui, def, inp, &style),
         }
         if !self.message.is_empty() {
             ui.label(RichText::new(&self.message).weak());
@@ -1538,6 +1833,9 @@ impl PlotsUi {
             ui.indent("isobar_labels", |ui| ui.checkbox(&mut def.isobar_labels, "Isobar labels").on_hover_text("The pressure of each isobar at its end"));
         });
         ui.checkbox(&mut def.labels, "State numbers");
+        ui.checkbox(&mut def.widom, "Widom line (pseudo-critical)")
+            .on_hover_text("Where c_p peaks along each supercritical isobar: the crossover between liquid-like and gas-like fluid (Simeoni et al., 2010, Nature Physics 6, 503)");
+        ui.checkbox(&mut def.supercritical, "Supercritical region").on_hover_text("Shade T > T_c and P > P_c");
         ui.add_enabled(def.processes, egui::Checkbox::new(&mut def.process_labels, "Process labels"))
             .on_hover_text("The kind of each computed process and its isentropic efficiency (with Compute processes)");
     }
@@ -1547,8 +1845,10 @@ impl PlotsUi {
         let (xk, yk) = def.diagram.axes();
         let shown = |d| crate::units_ui::dim_unit(inp.unit_prefs, d, crate::units_ui::Kind::Plain, &inp.analysis.model.unit_system).symbol;
         let key = format!(
-            "{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             inp.analysis.gen,
+            def.widom,
+            def.supercritical,
             def.fluid,
             def.diagram,
             def.map.t,
@@ -1620,6 +1920,9 @@ impl PlotsUi {
         scene.curves.push(pts(&data.vapor, lx, ly));
         scene.curves.extend(data.isobars.iter().map(|(_, c)| pts(c, lx, ly)));
         scene.curves.extend(data.paths.iter().map(|p| pts(p, lx, ly)));
+        if !data.widom.is_empty() {
+            scene.curves.push(pts(&data.widom, lx, ly));
+        }
         scene.dots.extend(pts(&data.states.iter().map(|s| s.1).collect::<Vec<_>>(), lx, ly).into_iter().map(|p| (p, state_r)));
         if let Some(c) = data.critical {
             scene.dots.extend(pts(&[c], lx, ly).into_iter().map(|p| (p, 3.5)));
@@ -1630,6 +1933,12 @@ impl PlotsUi {
                 n.push("Critical point".into());
             }
             n.extend(data.isobars.iter().map(|(l, _)| format!("P = {l}")));
+            if !data.supercritical.is_empty() {
+                n.push("Supercritical region".into());
+            }
+            if !data.widom.is_empty() {
+                n.push("Widom line".into());
+            }
             n.extend((0..data.paths.len()).map(|k| if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }));
             n.push("States".into());
             n
@@ -1654,6 +1963,14 @@ impl PlotsUi {
                 let p = pts(c, lx, ly);
                 let col = c32(ISOBAR);
                 pu.line(Line::new(format!("P = {label}"), p).color(col).width(0.9).style(LineStyle::Dashed { length: 6.0 }));
+            }
+            // the region itself is painted over the frame afterwards (egui_plot
+            // fills only convex polygons); this zero-area item gives its legend key
+            if let Some(c) = pts(&data.supercritical, lx, ly).first() {
+                pu.polygon(Polygon::new("Supercritical region", vec![*c, *c, *c]).fill_color(c32(SUPERCRIT).gamma_multiply(0.35)).stroke(egui::Stroke::NONE));
+            }
+            if !data.widom.is_empty() {
+                pu.line(Line::new("Widom line", pts(&data.widom, lx, ly)).color(c32(WIDOM)).width(style.line_pt * SCREEN_PX_PER_PT).style(LineKind::DashDot.egui()));
             }
             let cyc_w = style.line_pt * 1.2 * SCREEN_PX_PER_PT;
             for (k, p) in data.paths.iter().enumerate() {
@@ -1686,6 +2003,10 @@ impl PlotsUi {
         let bd = r.transform.bounds();
         let back = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
         self.views.insert(def.name.clone(), ([back(bd.min()[0], lx), back(bd.max()[0], lx), back(bd.min()[1], ly), back(bd.max()[1], ly)], None));
+        if data.supercritical.len() >= 3 {
+            let poly: Vec<egui::Pos2> = pts(&data.supercritical, lx, ly).iter().map(|p| r.transform.position_from_point(&PlotPoint::new(p[0], p[1]))).collect();
+            crate::chartview::fill_polygon(&ui.painter().with_clip_rect(*r.transform.frame()), &poly, c32(SUPERCRIT).gamma_multiply(0.16));
+        }
         scene.legend = plot_legend_rect(ui, *r.transform.frame(), &legend_names);
         draw_labels(ui, &r.transform, style, &labs, &scene);
         if let Some((head, rows)) = r.inner {
@@ -1756,6 +2077,33 @@ impl PlotsUi {
         draw3d(ui.painter_at(rect), rect, &data, &labels, def, ui.visuals().text_color());
     }
 
+    // ---------------------------------------------------------- other charts
+
+    /// The chart's description, rebuilt only when its definition, the
+    /// solution, the tables, the units or the style change (charts that
+    /// call CoolProp are costly to build every frame).
+    fn chart_spec(&mut self, def: &PlotDef, inp: &PlotInputs, style: &PlotStyle) -> Arc<PlotSpec> {
+        let key = format!("{}|{}|{}|{}", inp.analysis.gen, serde_json::to_string(def).unwrap_or_default(), serde_json::to_string(style).unwrap_or_default(), inputs_sig(inp));
+        if let Some((k, s)) = self.charts.get(&def.name) {
+            if *k == key {
+                return s.clone();
+            }
+        }
+        let s = Arc::new(crate::charts::spec(def, inp, style));
+        if self.charts.len() > 64 {
+            self.charts.clear();
+        }
+        self.charts.insert(def.name.clone(), (key, s.clone()));
+        s
+    }
+
+    fn chart(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, style: &PlotStyle) {
+        let spec = self.chart_spec(def, inp, style);
+        if let Some(v) = crate::chartview::show(ui, &def.name, &spec, style) {
+            self.views.insert(def.name.clone(), (v, None));
+        }
+    }
+
     // ---------------------------------------------------------- figure export
 
     /// The plot as a figure description for export; `zoomed`: the region
@@ -1765,8 +2113,9 @@ impl PlotsUi {
             PlotKind::XY => self.xy_spec(def, inp),
             PlotKind::Property => self.property_spec(def, inp, style),
             PlotKind::Surface => return None,
+            _ => (*self.chart_spec(def, inp, style)).clone(),
         };
-        if zoomed {
+        if zoomed && !spec.frameless {
             if let Some((v, v2)) = self.views.get(&def.name) {
                 spec.view = Some(*v);
                 spec.view_y2 = *v2;
@@ -1801,6 +2150,8 @@ impl PlotsUi {
                 y2: s.y2,
                 legend: true,
                 point_labels: s.point_labels(&yc.values),
+                point_colors: Vec::new(),
+                tips: Vec::new(),
             });
         }
         spec
@@ -1828,13 +2179,26 @@ impl PlotsUi {
             cp.size = style.marker_pt;
             spec.series.push(cp);
         }
+        if data.supercritical.len() >= 3 {
+            let mut p = PatchSpec::filled(data.supercritical.clone(), SUPERCRIT);
+            p.alpha = 0.22;
+            p.label = vec![Lbl::Text("Supercritical region".into())];
+            spec.patches.push(p);
+        }
+        if !data.widom.is_empty() {
+            let mut w = SeriesSpec::line(data.widom.clone(), WIDOM, style.line_pt);
+            w.line = LineKind::DashDot;
+            w.label = vec![Lbl::Text("Widom line".into())];
+            w.legend = true;
+            spec.series.push(w);
+        }
         for (label, c) in &data.isobars {
             let mut s = SeriesSpec::line(c.clone(), ISOBAR, (style.line_pt * 0.6).max(0.4));
             s.line = LineKind::Dashed;
             spec.series.push(s);
             let finite = |p: &&[f64; 2]| tx(p[0], def.log_x).is_finite() && tx(p[1], def.log_y).is_finite();
             if let Some(last) = c.iter().rev().find(finite).filter(|_| def.isobar_labels) {
-                spec.texts.push(TextSpec { at: *last, text: label.clone(), color: Some(ISOBAR), above: true, bold: false, rel: 0.75 });
+                spec.texts.push(TextSpec { at: *last, text: label.clone(), color: Some(ISOBAR), above: true, bold: false, rel: 0.75, pin: None });
             }
         }
         let cyc = style.color(0);
@@ -1857,12 +2221,12 @@ impl PlotsUi {
         spec.series.push(st);
         if def.process_labels {
             for (m, t) in &data.process_labels {
-                spec.texts.push(TextSpec { at: *m, text: t.clone(), color: Some(cyc), above: false, bold: false, rel: 0.75 });
+                spec.texts.push(TextSpec { at: *m, text: t.clone(), color: Some(cyc), above: false, bold: false, rel: 0.75, pin: None });
             }
         }
         if def.labels {
             for (k, s) in &data.states {
-                spec.texts.push(TextSpec { at: *s, text: k.to_string(), color: None, above: true, bold: true, rel: 0.9 });
+                spec.texts.push(TextSpec { at: *s, text: k.to_string(), color: None, above: true, bold: true, rel: 0.9, pin: None });
             }
         }
         spec
@@ -1871,10 +2235,14 @@ impl PlotsUi {
     // ---------------------------------------------------------- Python export
 
     pub fn python(&mut self, def: &PlotDef, inp: &PlotInputs, style: &PlotStyle) -> String {
+        if def.kind.is_chart() {
+            let spec = self.chart_spec(def, inp, style);
+            return crate::chartpy::python(&def.name, &spec, style);
+        }
         let mut s = String::new();
         let _ = writeln!(s, "# Generated by DeltaF Studio: plot '{}'", def.name);
         s += &py_header(style);
-        let q = |t: &str| format!("tex({:?})", t);
+        let q = |t: &str| format!("tex({})", py_str(t));
         match def.kind {
             PlotKind::XY => {
                 let cols = columns(def.source, def.table, inp);
@@ -1938,6 +2306,14 @@ impl PlotsUi {
                 if let Some(c) = d.critical {
                     let _ = writeln!(s, "ax.plot([{}], [{}], 'D', color='0.35', ms=5)", c[0], c[1]);
                 }
+                if d.supercritical.len() >= 3 {
+                    let _ = writeln!(s, "sc = np.array({})", py_pts(&d.supercritical));
+                    s += "ax.fill(sc[:, 0], sc[:, 1], color='#eb963c', alpha=0.22, lw=0, label='Supercritical region', zorder=0)\n";
+                }
+                if !d.widom.is_empty() {
+                    let _ = writeln!(s, "widom = np.array({})", py_pts(&d.widom));
+                    s += "ax.plot(widom[:, 0], widom[:, 1], color='#be3c32', lw=1.2, ls='-.', label='Widom line')\n";
+                }
                 for (k, (label, c)) in d.isobars.iter().enumerate() {
                     if c.len() < 2 {
                         continue;
@@ -1990,6 +2366,7 @@ impl PlotsUi {
                 }
                 s += "plt.tight_layout()\nplt.show()\n";
             }
+            _ => {}
         }
         s
     }
@@ -2064,7 +2441,29 @@ fn y2_map(prim: Option<(f64, f64)>, sec: (f64, f64)) -> (f64, f64) {
 /// https://github.com/garrettj403/SciencePlots) when installed, with LaTeX
 /// text only when a LaTeX installation is found; `tex()` escapes the
 /// characters LaTeX treats specially in labels.
-fn py_header(st: &PlotStyle) -> String {
+/// A Python string literal: quotes, backslashes and control characters
+/// escaped, any other character (Greek, combining accents) kept as is,
+/// which Python 3 source (UTF-8) accepts. Rust's `{:?}` writes some
+/// characters as `\u{307}`, which Python does not read.
+pub(crate) fn py_str(t: &str) -> String {
+    let mut o = String::with_capacity(t.len() + 2);
+    o.push('"');
+    for c in t.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\x{:02x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+pub(crate) fn py_header(st: &PlotStyle) -> String {
     use crate::plotstyle::Preset;
     let styles = match st.preset {
         Preset::Ieee => "['science', 'ieee']",
@@ -2163,7 +2562,7 @@ fn viridis(t: f32) -> Color32 {
     Color32::from_rgb(c(0), c(1), c(2))
 }
 
-fn nice_ticks(lo: f64, hi: f64) -> Vec<f64> {
+pub(crate) fn nice_ticks(lo: f64, hi: f64) -> Vec<f64> {
     if !(hi > lo) {
         return vec![lo];
     }

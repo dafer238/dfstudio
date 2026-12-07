@@ -56,6 +56,10 @@ pub struct SeriesSpec {
     pub legend: bool,
     /// Data labels: (index of the point, text).
     pub point_labels: Vec<(usize, String)>,
+    /// Colour of each marker (colour-coded scatter); empty: `marker_color`.
+    pub point_colors: Vec<Rgb>,
+    /// Hover text of each point on screen; empty: the coordinates.
+    pub tips: Vec<String>,
 }
 
 impl SeriesSpec {
@@ -72,8 +76,63 @@ impl SeriesSpec {
             y2: false,
             legend: false,
             point_labels: Vec::new(),
+            point_colors: Vec::new(),
+            tips: Vec::new(),
         }
     }
+}
+
+/// A filled polygon in data coordinates (bars, slices, contour bands,
+/// Sankey flows, shaded regions).
+#[derive(Clone, Debug, Default)]
+pub struct PatchSpec {
+    pub pts: Vec<[f64; 2]>,
+    pub fill: Option<Rgb>,
+    /// Opacity of the fill (1: opaque).
+    pub alpha: f32,
+    /// Outline: width (pt) and colour.
+    pub stroke: Option<(f32, Rgb)>,
+    /// Legend entry (empty: none).
+    pub label: Vec<Lbl>,
+    /// Hover text on screen.
+    pub tip: String,
+}
+
+impl PatchSpec {
+    pub fn filled(pts: Vec<[f64; 2]>, fill: Rgb) -> Self {
+        PatchSpec { pts, fill: Some(fill), alpha: 1.0, ..Default::default() }
+    }
+    /// Axis-aligned rectangle between two corners.
+    pub fn rect(x0: f64, y0: f64, x1: f64, y1: f64, fill: Rgb) -> Self {
+        PatchSpec::filled(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]], fill)
+    }
+}
+
+/// Colour scale next to the plot.
+#[derive(Clone, Debug)]
+pub struct ColorbarSpec {
+    pub cmap: crate::cmap::Cmap,
+    pub reverse: bool,
+    pub lo: f64,
+    pub hi: f64,
+    pub label: Vec<Lbl>,
+    /// Edges of discrete bands (filled contours); empty: continuous.
+    pub levels: Vec<f64>,
+}
+
+impl ColorbarSpec {
+    pub fn color(&self, v: f64) -> Rgb {
+        let t = if self.hi > self.lo { (v - self.lo) / (self.hi - self.lo) } else { 0.5 };
+        self.cmap.at(t, self.reverse)
+    }
+}
+
+/// How a text that is not placed automatically sits on its point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pin {
+    pub align: HAlign,
+    /// Vertical: -1 the text above the point, 0 centred on it, 1 below.
+    pub v: i8,
 }
 
 /// A text at a data point.
@@ -88,6 +147,16 @@ pub struct TextSpec {
     pub bold: bool,
     /// Size relative to the font size.
     pub rel: f32,
+    /// Drawn exactly at the point, aligned so (else placed clear of the
+    /// rest, near the point).
+    pub pin: Option<Pin>,
+}
+
+impl TextSpec {
+    /// A text drawn at a point, aligned as given.
+    pub fn pinned(at: [f64; 2], text: impl Into<String>, align: HAlign, v: i8, rel: f32) -> Self {
+        TextSpec { at, text: text.into(), color: None, above: true, bold: false, rel, pin: Some(Pin { align, v }) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +192,20 @@ pub struct PlotSpec {
     pub limits: [Option<f64>; 6],
     /// Major tick steps set by hand (x, y, y2); `None`: automatic.
     pub steps: [Option<f64>; 3],
+    /// Filled polygons, drawn under the series.
+    pub patches: Vec<PatchSpec>,
+    /// Categorical axes: the ticks are these labels at these positions.
+    pub x_cats: Vec<(f64, String)>,
+    pub y_cats: Vec<(f64, String)>,
+    pub colorbar: Option<ColorbarSpec>,
+    /// No axes: the drawing alone at equal scales (pie, Sankey).
+    pub frameless: bool,
+    /// Axes (x, y) whose range stops at zero when the data start or end
+    /// there (bars, histograms), as matplotlib's sticky edges.
+    pub sticky: [bool; 2],
+    /// Messages about the data (points that could not be computed...),
+    /// shown above the chart in the app and never exported.
+    pub notes: Vec<String>,
 }
 
 /// Apply hand-set limits to a range (in the axis' own scale); a pair that
@@ -471,6 +554,9 @@ pub fn marker(fig: &mut Figure, m: Marker, c: [f32; 2], r: f32, color: Rgb, lw: 
 
 /// Lay out and draw a plot on a figure of `w` × `h` points.
 pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
+    if spec.frameless {
+        return render_frameless(spec, st, w, h);
+    }
     let ink = st.ink();
     let mut fig = Figure::new(w, h, st.family, Some(ink.bg));
     let fs = st.font_pt;
@@ -480,19 +566,27 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     let (lx, ly) = (spec.log_x, spec.log_y);
     let bars = !spec.bars.is_empty();
     let has_y2 = spec.series.iter().any(|s| s.y2);
+    // categorical x axis: the component bar charts or the chart's categories
+    let cats_x: Vec<(f64, String)> = if bars { spec.bars.iter().enumerate().map(|(i, b)| (i as f64, b.0.clone())).collect() } else { spec.x_cats.clone() };
+    let catx = !cats_x.is_empty();
+    let caty = !spec.y_cats.is_empty();
+    let patch_x = || spec.patches.iter().flat_map(|p| p.pts.iter().map(|q| q[0]));
+    let patch_y = || spec.patches.iter().flat_map(|p| p.pts.iter().map(|q| q[1]));
 
     // data ranges
     let xr = match spec.view {
         Some(v) => Some((tx(v[0], lx), tx(v[1], lx))),
         None if bars => Some((-0.6, spec.bars.len() as f64 - 0.4)),
-        None => range(spec.series.iter().flat_map(|s| s.pts.iter().map(|p| p[0])).chain(spec.vlines.iter().map(|v| v.x)), lx),
+        None => range(spec.series.iter().flat_map(|s| s.pts.iter().map(|p| p[0])).chain(spec.vlines.iter().map(|v| v.x)).chain(patch_x()), lx),
     };
+    let xr = if spec.view.is_none() && spec.sticky[0] && !lx { xr.map(|r| sticky(r, patch_x())) } else { xr };
     let xr = limit(xr, spec.limits[0], spec.limits[1], lx).unwrap_or((0.0, 1.0));
     let yr = match spec.view {
         Some(v) => Some((tx(v[2], ly), tx(v[3], ly))),
         None if bars => range(spec.bars.iter().map(|b| b.1).chain([0.0]), ly).map(|(a, b)| (if a < 0.0 { a } else { 0.0 }, b)),
-        None => range(spec.series.iter().filter(|s| !s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), ly),
+        None => range(spec.series.iter().filter(|s| !s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])).chain(patch_y()), ly),
     };
+    let yr = if spec.view.is_none() && spec.sticky[1] && !ly { yr.map(|r| sticky(r, patch_y())) } else { yr };
     let yr = limit(yr, spec.limits[2], spec.limits[3], ly).unwrap_or((0.0, 1.0));
     let y2_data = range(spec.series.iter().filter(|s| s.y2).flat_map(|s| s.pts.iter().map(|p| p[1])), false).map(|(a, b)| {
         // without range()'s margins
@@ -510,21 +604,20 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     let tick_h = fs * 0.75;
     let fam = st.family;
     let pw = |p: &Pieces| -> f32 { p.iter().map(|(t, _, rel)| crate::figure::text_width(fam, false, t, fs * rel)).sum() };
-    let legend_items: Vec<&SeriesSpec> = if spec.legend { spec.series.iter().filter(|s| s.legend && !s.label.is_empty()).collect() } else { Vec::new() };
+    let legend_items = legend_entries(spec);
     let fsl = fs * 0.9;
     let handle = 2.0 * fsl;
     let leg_w =
-        if legend_items.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + handle + 0.8 * fsl + legend_items.iter().map(|s| fig.width(&segs(&s.label), fsl, false)).fold(0.0, f32::max) };
+        if legend_items.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + handle + 0.8 * fsl + legend_items.iter().map(|s| fig.width(&segs(s.label()), fsl, false)).fold(0.0, f32::max) };
     let leg_h = if legend_items.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + legend_items.len() as f32 * fsl + (legend_items.len() as f32 - 1.0) * 0.5 * fsl };
     let outside = st.legend_loc == LegendLoc::Outside && !legend_items.is_empty();
 
     // bar categories: words wrapped to the width of a slot
     let bar_fs = fs * 0.85;
-    let slot = (w * 0.8) / spec.bars.len().max(1) as f32;
-    let bar_lines: Vec<Vec<String>> = spec
-        .bars
+    let slot = (w * 0.8) / cats_x.len().max(1) as f32;
+    let bar_lines: Vec<Vec<String>> = cats_x
         .iter()
-        .map(|(c, _, _)| {
+        .map(|(_, c)| {
             let mut lines: Vec<String> = Vec::new();
             for word in c.split_whitespace() {
                 match lines.last_mut() {
@@ -539,14 +632,22 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         })
         .collect();
     let bar_extra = bar_lines.iter().map(|l| l.len()).max().unwrap_or(1).saturating_sub(1) as f32 * bar_fs * 1.15;
+    let ycat_w = spec.y_cats.iter().map(|(_, c)| crate::figure::text_width(fam, false, c, bar_fs)).fold(0.0, f32::max);
+    // colour bar: gap, bar, ticks, tick labels and its label
+    let cb_axis = spec.colorbar.as_ref().map(|c| make_axis((c.lo.min(c.hi), c.hi.max(c.lo + 1e-12)), false, 6, false, None));
+    let cb_bar = 0.9 * fs;
+    let cb_w = match (&spec.colorbar, &cb_axis) {
+        (Some(c), Some(a)) => 0.9 * fs + cb_bar + 0.42 * fs + pad + a.labels.iter().map(&pw).fold(0.0, f32::max) + if c.label.is_empty() { 0.0 } else { pad + label_h },
+        _ => 0.0,
+    };
     // two passes: the tick labels set the margins, the margins the axis lengths
     let (mut l, mut r, mut t, mut b) = (0.15 * w, w - 0.05 * w, 0.06 * h, h - 0.15 * h);
     let mut axes = None;
     for _ in 0..2 {
-        let nx = if bars { 1 } else { ((r - l) / (fs * 3.0)).floor().clamp(2.0, 9.0) as usize };
+        let nx = if catx { 1 } else { ((r - l) / (fs * 3.0)).floor().clamp(2.0, 9.0) as usize };
         let ny = ((b - t) / (fs * 2.0)).floor().clamp(2.0, 9.0) as usize;
-        let ax = make_axis(xr, lx, nx, st.minor_ticks && !bars, spec.steps[0]);
-        let ay = make_axis(yr, ly, ny, st.minor_ticks, spec.steps[1]);
+        let ax = make_axis(xr, lx, nx, st.minor_ticks && !catx, spec.steps[0]);
+        let ay = make_axis(yr, ly, ny, st.minor_ticks && !caty, spec.steps[1]);
         // the right axis lines up with the left one (each left major tick on
         // a round right value), as on screen, unless its limits are set by
         // hand or the left axis is logarithmic
@@ -561,14 +662,17 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             };
             aligned.unwrap_or_else(|| make_axis(r2, false, ny, st.minor_ticks, spec.steps[2]))
         });
-        let yw = ay.labels.iter().map(&pw).fold(0.0, f32::max);
+        let yw = if caty { ycat_w } else { ay.labels.iter().map(&pw).fold(0.0, f32::max) };
         let y2w = ay2.as_ref().map(|a| a.labels.iter().map(&pw).fold(0.0, f32::max)).unwrap_or(0.0);
         let has_ylabel = !spec.y_label.is_empty();
         let has_xlabel = !spec.x_label.is_empty();
         l = pad + if has_ylabel { label_h + pad } else { 0.0 } + yw + pad + tick;
         b = h - (pad + if has_xlabel { label_h + pad * 0.5 } else { 0.0 } + tick_h + pad + tick + fs * 0.25 + bar_extra);
-        let last_x = if bars { 0.0 } else { ax.labels.last().map(&pw).unwrap_or(0.0) / 2.0 };
+        let last_x = if catx { 0.0 } else { ax.labels.last().map(&pw).unwrap_or(0.0) / 2.0 };
         r = w - if has_y2 { pad + if spec.y2_label.is_empty() { 0.0 } else { label_h + pad } + y2w + pad + tick } else { (pad * 2.0).max(last_x + pad * 0.5) };
+        if spec.colorbar.is_some() {
+            r -= cb_w - if has_y2 { 0.0 } else { (pad * 2.0).max(last_x + pad * 0.5) - pad };
+        }
         if outside {
             r -= leg_w + pad;
         }
@@ -606,11 +710,11 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         let gs = Some(Stroke::solid((st.axes_pt * 0.8).max(0.3), st.grid_rgb()));
         let ga = st.grid_alpha.clamp(0.0, 1.0);
         if ga > 0.0 {
-            for v in &ax.major {
+            for v in ax.major.iter().filter(|_| !catx) {
                 let x = fx(*v);
                 fig.path_alpha(vec![[x, t], [x, b]], false, gs.clone(), None, ga);
             }
-            for v in &ay.major {
+            for v in ay.major.iter().filter(|_| !caty) {
                 let y = fy(*v);
                 fig.path_alpha(vec![[l, y], [r, y]], false, gs.clone(), None, ga);
             }
@@ -622,6 +726,17 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             let (x0, x1) = (fx(i as f64 - 0.32), fx(i as f64 + 0.32));
             let (y0, y1) = (fy(tx(0.0f64.max(if ly { 1e-300 } else { 0.0 }), ly)).min(b), fy(tx(*v, ly)));
             fig.rect(x0, y1.min(y0), x1 - x0, (y0 - y1).abs(), None, Some(st.show(*c)));
+        }
+    }
+    // filled regions under everything else
+    for pa in &spec.patches {
+        let poly: Vec<[f32; 2]> = pa.pts.iter().map(|p| [fx(tx(p[0], lx)), fy(tx(p[1], ly))]).collect();
+        if poly.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            continue;
+        }
+        let poly = clip_polygon(&poly, rect);
+        if poly.len() >= 3 {
+            fig.path_alpha(poly, true, pa.stroke.map(|(w, c)| Stroke::solid(w, st.show(c))), pa.fill.map(|c| st.show(c)), pa.alpha.clamp(0.0, 1.0));
         }
     }
     // reference lines first, then the series in order
@@ -641,7 +756,16 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
                 }
             }
         }
-        if s.marker != Marker::None {
+        if s.marker != Marker::None && !s.point_colors.is_empty() {
+            for (i, q) in s.pts.iter().enumerate() {
+                let (x, y) = (tx(q[0], lx), if s.y2 { q[1] } else { tx(q[1], ly) });
+                let p = [fx(x), if s.y2 { fy2(y) } else { fy(y) }];
+                if p[0].is_finite() && p[1].is_finite() && p[0] >= l - 0.01 && p[0] <= r + 0.01 && p[1] >= t - 0.01 && p[1] <= b + 0.01 {
+                    let c = s.point_colors.get(i).copied().unwrap_or(s.marker_color);
+                    marker(&mut fig, s.marker, p, s.size, st.show(c), s.width);
+                }
+            }
+        } else if s.marker != Marker::None {
             for part in to_screen(s) {
                 for p in part {
                     if p[0] >= l - 0.01 && p[0] <= r + 0.01 && p[1] >= t - 0.01 && p[1] <= b + 0.01 {
@@ -661,10 +785,11 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             LegendLoc::UpperLeft => corners[1],
             LegendLoc::LowerLeft => corners[2],
             LegendLoc::LowerRight => corners[3],
-            LegendLoc::Outside => [r + pad + if has_y2 { 0.0 } else { tick }, t],
+            LegendLoc::Outside => [r + cb_w + pad + if has_y2 { 0.0 } else { tick }, t],
             LegendLoc::Best => {
                 // the corner covering the fewest points (vertices of every series)
-                let pts: Vec<[f32; 2]> = spec.series.iter().flat_map(|s| to_screen(s).into_iter().flatten()).collect();
+                let mut pts: Vec<[f32; 2]> = spec.series.iter().flat_map(|s| to_screen(s).into_iter().flatten()).collect();
+                pts.extend(spec.patches.iter().flat_map(|pa| pa.pts.iter().map(|p| [fx(tx(p[0], lx)), fy(tx(p[1], ly))])));
                 let count = |c: &[f32; 2]| pts.iter().filter(|p| p[0] >= c[0] && p[0] <= c[0] + lw && p[1] >= c[1] && p[1] <= c[1] + lh).count();
                 *corners.iter().min_by_key(|c| count(c)).unwrap()
             }
@@ -690,7 +815,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     };
     let mut items: Vec<Item> = Vec::new();
     let mut later: Vec<Item> = Vec::new();
-    for tsp in &spec.texts {
+    for tsp in spec.texts.iter().filter(|t| t.pin.is_none()) {
         let p = [fx(tx(tsp.at[0], lx)), fy(tx(tsp.at[1], ly))];
         if !inside(p) {
             continue;
@@ -765,6 +890,13 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         }
     }
 
+    // texts at fixed places (values on bars, contour levels)
+    for tsp in spec.texts.iter().filter(|t| t.pin.is_some()) {
+        let p = [fx(tx(tsp.at[0], lx)), fy(tx(tsp.at[1], ly))];
+        if inside(p) {
+            pinned_text(&mut fig, p, tsp, fs, tsp.color.map(|c| st.show(c)).unwrap_or(fg));
+        }
+    }
     // frame and ticks
     let aw = st.axes_pt;
     fig.path(vec![[l, t], [r, t], [r, b], [l, b]], true, Some(Stroke::solid(aw, fg)), None);
@@ -783,11 +915,13 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             }
         }
     };
-    if !bars {
+    if !catx {
         xt(&mut fig, &ax.major, maj);
         xt(&mut fig, &ax.minor, min);
     }
-    for (vals, len) in [(&ay.major, maj), (&ay.minor, min)] {
+    let no_y: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    let (ymaj, ymin) = if caty { (&no_y.0, &no_y.1) } else { (&ay.major, &ay.minor) };
+    for (vals, len) in [(ymaj, maj), (ymin, min)] {
         for v in vals {
             let y = fy(*v);
             fig.path(vec![[l, y], [l - dir * len, y]], false, ts.clone(), None);
@@ -806,10 +940,14 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     }
     // tick labels
     let xly = b + tick + pad + tick_h;
-    if bars {
-        for (i, lines) in bar_lines.iter().enumerate() {
+    if catx {
+        for ((pos, _), lines) in cats_x.iter().zip(&bar_lines) {
+            let x = fx(tx(*pos, lx));
+            if !(x >= l - 0.5 && x <= r + 0.5) {
+                continue;
+            }
             for (k, line) in lines.iter().enumerate() {
-                fig.text([fx(i as f64), xly + k as f32 * bar_fs * 1.15], bar_fs, line, false, HAlign::Center, fg);
+                fig.rich([x, xly + k as f32 * bar_fs * 1.15], bar_fs, &crate::varname::label_segs(line), false, HAlign::Center, fg);
             }
         }
     } else {
@@ -817,8 +955,17 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             fig.pieces([fx(*v), xly], fs, p, HAlign::Center, false, fg);
         }
     }
-    for (v, p) in ay.major.iter().zip(&ay.labels) {
-        fig.pieces([l - tick - pad, fy(*v) + tick_h * 0.45], fs, p, HAlign::Right, false, fg);
+    if caty {
+        for (pos, c) in &spec.y_cats {
+            let y = fy(tx(*pos, ly));
+            if y >= t - 0.5 && y <= b + 0.5 {
+                fig.rich([l - tick - pad, y + bar_fs * 0.35], bar_fs, &crate::varname::label_segs(c), false, HAlign::Right, fg);
+            }
+        }
+    } else {
+        for (v, p) in ay.major.iter().zip(&ay.labels) {
+            fig.pieces([l - tick - pad, fy(*v) + tick_h * 0.45], fs, p, HAlign::Right, false, fg);
+        }
     }
     if let Some(a2) = &ay2 {
         for (v, p) in a2.major.iter().zip(&a2.labels) {
@@ -828,11 +975,45 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             fig.pieces([r, t - pad * 0.6], fs * 0.9, o, HAlign::Right, false, fg);
         }
     }
-    if let Some(o) = &ay.offset {
+    if let (Some(o), false) = (&ay.offset, caty) {
         fig.pieces([l, t - pad * 0.6], fs * 0.9, o, HAlign::Left, false, fg);
     }
-    if let Some(o) = &ax.offset {
+    if let (Some(o), false) = (&ax.offset, catx) {
         fig.pieces([r, xly + tick_h + pad], fs * 0.9, o, HAlign::Right, false, fg);
+    }
+    // colour bar
+    if let (Some(cb), Some(ca)) = (&spec.colorbar, &cb_axis) {
+        let x0 = r + if has_y2 { 0.0 } else { tick } + 0.9 * fs;
+        let x1 = x0 + cb_bar;
+        let fyc = |v: f64| b - ((v - ca.lo) / (ca.hi - ca.lo)) as f32 * (b - t);
+        if cb.levels.len() >= 2 {
+            for w in cb.levels.windows(2) {
+                let (a, z) = (w[0].max(ca.lo), w[1].min(ca.hi));
+                if z > a {
+                    fig.rect(x0, fyc(z), x1 - x0, fyc(a) - fyc(z), None, Some(cb.color(0.5 * (w[0] + w[1]))));
+                }
+            }
+        } else {
+            let n = 96;
+            for k in 0..n {
+                let (a, z) = (ca.lo + (ca.hi - ca.lo) * k as f64 / n as f64, ca.lo + (ca.hi - ca.lo) * (k + 1) as f64 / n as f64);
+                // slices overlap a little so that no seam shows
+                fig.rect(x0, fyc(z) - 0.15, x1 - x0, fyc(a) - fyc(z) + 0.3, None, Some(cb.color(0.5 * (a + z))));
+            }
+        }
+        fig.path(vec![[x0, t], [x1, t], [x1, b], [x0, b]], true, Some(Stroke::solid(aw, fg)), None);
+        for (v, p) in ca.major.iter().zip(&ca.labels) {
+            let y = fyc(*v);
+            fig.path(vec![[x1, y], [x1 + maj, y]], false, ts.clone(), None);
+            fig.pieces([x1 + maj + pad, y + tick_h * 0.45], fs, p, HAlign::Left, false, fg);
+        }
+        if let Some(o) = &ca.offset {
+            fig.pieces([x1, t - pad * 0.6], fs * 0.9, o, HAlign::Left, false, fg);
+        }
+        if !cb.label.is_empty() {
+            let lw = ca.labels.iter().map(&pw).fold(0.0, f32::max);
+            fig.rich_up([x1 + maj + pad + lw + pad + fs * 0.8, (t + b) / 2.0], fs, &segs(&cb.label), HAlign::Center, fg);
+        }
     }
     // axis labels and title
     if !spec.x_label.is_empty() {
@@ -863,16 +1044,255 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             fig.rect(pos[0], pos[1], lw, lh, Some(Stroke::solid(0.5, if st.dark { [90, 90, 90] } else { [204, 204, 204] })), None);
         }
         let bp = 0.4 * fsl;
-        for (i, s) in legend_items.iter().enumerate() {
+        for (i, e) in legend_items.iter().enumerate() {
             let cy = pos[1] + bp + fsl * 0.5 + i as f32 * 1.5 * fsl;
-            let (hx0, hx1) = (pos[0] + bp, pos[0] + bp + handle);
-            if s.line != LineKind::None {
-                fig.path(vec![[hx0, cy], [hx1, cy]], false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None);
+            legend_handle(&mut fig, e, pos[0] + bp, handle, cy, fsl, st);
+            fig.rich([pos[0] + bp + handle + 0.8 * fsl, cy + 0.35 * fsl], fsl, &segs(e.label()), false, HAlign::Left, fg);
+        }
+    }
+    fig
+}
+
+/// A legend entry: a series (line and marker) or a filled region.
+pub enum Entry<'a> {
+    S(&'a SeriesSpec),
+    P(&'a PatchSpec),
+}
+
+impl Entry<'_> {
+    pub fn label(&self) -> &[Lbl] {
+        match self {
+            Entry::S(s) => &s.label,
+            Entry::P(p) => &p.label,
+        }
+    }
+}
+
+/// Legend entries: filled regions first (the bars, slices or bands a chart
+/// is made of), then the series, each with a label.
+pub fn legend_entries(spec: &PlotSpec) -> Vec<Entry<'_>> {
+    if !spec.legend {
+        return Vec::new();
+    }
+    let mut v: Vec<Entry> = spec.patches.iter().filter(|p| !p.label.is_empty()).map(Entry::P).collect();
+    v.extend(spec.series.iter().filter(|s| s.legend && !s.label.is_empty()).map(Entry::S));
+    v
+}
+
+/// The handle of a legend entry, `handle` wide from `x0`, centred on `cy`.
+fn legend_handle(fig: &mut Figure, e: &Entry, x0: f32, handle: f32, cy: f32, fsl: f32, st: &PlotStyle) {
+    let x1 = x0 + handle;
+    match e {
+        Entry::S(s) => {
+            if s.line != LineKind::None && s.width > 0.0 {
+                fig.path(vec![[x0, cy], [x1, cy]], false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None);
             }
             if s.marker != Marker::None {
-                marker(&mut fig, s.marker, [(hx0 + hx1) / 2.0, cy], s.size, st.show(s.marker_color), s.width);
+                let c = s.point_colors.first().copied().unwrap_or(s.marker_color);
+                marker(fig, s.marker, [(x0 + x1) / 2.0, cy], s.size, st.show(c), s.width);
             }
-            fig.rich([hx1 + 0.8 * fsl, cy + 0.35 * fsl], fsl, &segs(&s.label), false, HAlign::Left, fg);
+        }
+        Entry::P(p) => {
+            let hh = 0.7 * fsl;
+            let (a, z) = (x0 + 0.15 * handle, x1 - 0.15 * handle);
+            let pts = vec![[a, cy - hh / 2.0], [z, cy - hh / 2.0], [z, cy + hh / 2.0], [a, cy + hh / 2.0]];
+            fig.path_alpha(pts, true, p.stroke.map(|(w, c)| Stroke::solid(w.min(1.0), st.show(c))), p.fill.map(|c| st.show(c)), p.alpha.clamp(0.0, 1.0).max(0.25));
+        }
+    }
+}
+
+/// A text at a fixed place: aligned horizontally as asked, its baseline
+/// set so that it sits above, on or below the point.
+fn pinned_text(fig: &mut Figure, p: [f32; 2], t: &TextSpec, fs: f32, color: Rgb) {
+    let Some(pin) = t.pin else { return };
+    let size = fs * t.rel;
+    let base = match pin.v {
+        i8::MIN..=-1 => p[1] - 0.3 * size,
+        0 => p[1] + 0.35 * size,
+        _ => p[1] + 0.95 * size,
+    };
+    let mut y = base;
+    for line in t.text.lines() {
+        fig.rich([p[0], y], size, &crate::varname::label_segs(line), t.bold, pin.align, color);
+        y += 1.15 * size;
+    }
+}
+
+/// Extent of a pinned text around its point: (left, top, right, bottom) in
+/// points, relative to the point.
+fn pinned_extent(fig: &Figure, t: &TextSpec, fs: f32) -> [f32; 4] {
+    let Some(pin) = t.pin else { return [0.0; 4] };
+    let size = fs * t.rel;
+    let lines: Vec<&str> = t.text.lines().collect();
+    let w = lines.iter().map(|l| fig.width(&crate::varname::label_segs(l), size, t.bold)).fold(0.0, f32::max);
+    let hgt = size * (0.95 + 1.15 * (lines.len().max(1) - 1) as f32);
+    let (x0, x1) = match pin.align {
+        HAlign::Left => (0.0, w),
+        HAlign::Center => (-w / 2.0, w / 2.0),
+        HAlign::Right => (-w, 0.0),
+    };
+    let top = match pin.v {
+        i8::MIN..=-1 => -0.3 * size - 0.75 * size,
+        0 => 0.35 * size - 0.75 * size,
+        _ => 0.95 * size - 0.75 * size,
+    };
+    [x0, top, x1, top + hgt]
+}
+
+/// A range that starts (or ends) at zero when the data do, without the
+/// margin beyond it: bars and histograms stand on the axis.
+fn sticky(r: (f64, f64), data: impl Iterator<Item = f64>) -> (f64, f64) {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for v in data.filter(|v| v.is_finite()) {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    let (mut a, mut b) = r;
+    if lo == 0.0 {
+        a = 0.0;
+    }
+    if hi == 0.0 {
+        b = 0.0;
+    }
+    (a, b)
+}
+
+/// Sutherland–Hodgman clipping of a polygon to a rectangle (x0, y0, x1, y1).
+fn clip_polygon(poly: &[[f32; 2]], r: [f32; 4]) -> Vec<[f32; 2]> {
+    let inside_all = poly.iter().all(|p| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3]);
+    if inside_all {
+        return poly.to_vec();
+    }
+    let mut out = poly.to_vec();
+    // edges: (axis, bound, keep >=)
+    for (axis, bound, ge) in [(0usize, r[0], true), (0, r[2], false), (1, r[1], true), (1, r[3], false)] {
+        let input = std::mem::take(&mut out);
+        if input.is_empty() {
+            break;
+        }
+        let inside = |p: &[f32; 2]| if ge { p[axis] >= bound } else { p[axis] <= bound };
+        for i in 0..input.len() {
+            let (a, b) = (input[i], input[(i + 1) % input.len()]);
+            let cut = |a: [f32; 2], b: [f32; 2]| {
+                let t = (bound - a[axis]) / (b[axis] - a[axis]);
+                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+            };
+            match (inside(&a), inside(&b)) {
+                (true, true) => out.push(b),
+                (true, false) => out.push(cut(a, b)),
+                (false, true) => {
+                    out.push(cut(a, b));
+                    out.push(b);
+                }
+                (false, false) => {}
+            }
+        }
+    }
+    out
+}
+
+/// A drawing without axes (pie and donut charts, Sankey diagrams): the
+/// shapes at equal scales, fitted with their texts into the figure, the
+/// title above and the legend on the right.
+fn render_frameless(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
+    let ink = st.ink();
+    let mut fig = Figure::new(w, h, st.family, Some(ink.bg));
+    let fs = st.font_pt;
+    let fg = ink.fg;
+    let pad = 0.5 * fs;
+    let entries = legend_entries(spec);
+    let fsl = fs * 0.9;
+    let handle = 2.0 * fsl;
+    let leg_w = if entries.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + handle + 0.8 * fsl + entries.iter().map(|e| fig.width(&segs(e.label()), fsl, false)).fold(0.0, f32::max) };
+    let leg_h = if entries.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + entries.len() as f32 * fsl + (entries.len() as f32 - 1.0) * 0.5 * fsl };
+    let top = pad + if spec.title.is_empty() { 0.0 } else { fs * 1.1 * 1.4 };
+    let area = [pad, top, w - pad - if entries.is_empty() { 0.0 } else { leg_w + pad }, h - pad];
+    // data extent
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let pts = spec.patches.iter().flat_map(|p| p.pts.iter()).chain(spec.series.iter().flat_map(|s| s.pts.iter())).chain(spec.texts.iter().map(|t| &t.at));
+    for p in pts.filter(|p| p[0].is_finite() && p[1].is_finite()) {
+        x0 = x0.min(p[0]);
+        x1 = x1.max(p[0]);
+        y0 = y0.min(p[1]);
+        y1 = y1.max(p[1]);
+    }
+    if !x0.is_finite() {
+        return fig;
+    }
+    let (bw, bh) = ((x1 - x0).max(1e-12), (y1 - y0).max(1e-12));
+    // two passes: the texts' extents (fixed in points) take room from the drawing
+    let (mut ml, mut mt, mut mr, mut mb) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let fit = |ml: f32, mt: f32, mr: f32, mb: f32| {
+        let (aw, ah) = ((area[2] - area[0] - ml - mr).max(10.0), (area[3] - area[1] - mt - mb).max(10.0));
+        let scale = (aw / bw as f32).min(ah / bh as f32);
+        let (dw, dh) = (bw as f32 * scale, bh as f32 * scale);
+        (scale, [area[0] + ml + (aw - dw) / 2.0, area[1] + mt + (ah - dh) / 2.0])
+    };
+    for _ in 0..8 {
+        let (scale, off) = fit(ml, mt, mr, mb);
+        let map = |p: [f64; 2]| [off[0] + (p[0] - x0) as f32 * scale, off[1] + (y1 - p[1]) as f32 * scale];
+        let (mut l2, mut t2, mut r2, mut b2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for t in spec.texts.iter().filter(|t| t.pin.is_some()) {
+            let e = pinned_extent(&fig, t, fs);
+            let p = map(t.at);
+            l2 = l2.max(area[0] - (p[0] + e[0]));
+            r2 = r2.max(p[0] + e[2] - area[2]);
+            t2 = t2.max(area[1] - (p[1] + e[1]));
+            b2 = b2.max(p[1] + e[3] - area[3]);
+        }
+        if l2 <= 0.5 && r2 <= 0.5 && t2 <= 0.5 && b2 <= 0.5 {
+            break;
+        }
+        ml += l2.max(0.0);
+        mr += r2.max(0.0);
+        mt += t2.max(0.0);
+        mb += b2.max(0.0);
+    }
+    let (scale, off) = fit(ml, mt, mr, mb);
+    let map = |p: [f64; 2]| [off[0] + (p[0] - x0) as f32 * scale, off[1] + (y1 - p[1]) as f32 * scale];
+    for pa in &spec.patches {
+        let poly: Vec<[f32; 2]> = pa.pts.iter().map(|p| map(*p)).collect();
+        if poly.len() >= 3 {
+            fig.path_alpha(poly, true, pa.stroke.map(|(w, c)| Stroke::solid(w, st.show(c))), pa.fill.map(|c| st.show(c)), pa.alpha.clamp(0.0, 1.0));
+        }
+    }
+    for s in &spec.series {
+        let p: Vec<[f32; 2]> = s.pts.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| map(*p)).collect();
+        if s.line != LineKind::None && s.width > 0.0 && p.len() >= 2 {
+            fig.path(p.clone(), false, Some(Stroke { width: s.width, color: st.show(s.color), dash: dash(s.line, s.width) }), None);
+        }
+        if s.marker != Marker::None {
+            for q in p {
+                marker(&mut fig, s.marker, q, s.size, st.show(s.marker_color), s.width);
+            }
+        }
+    }
+    for t in &spec.texts {
+        let p = map(t.at);
+        let color = t.color.map(|c| st.show(c)).unwrap_or(fg);
+        if t.pin.is_some() {
+            pinned_text(&mut fig, p, t, fs, color);
+        } else {
+            fig.rich([p[0] + 0.2 * fs, p[1] - 0.2 * fs], fs * t.rel, &crate::varname::label_segs(&t.text), t.bold, HAlign::Left, color);
+        }
+    }
+    if !spec.title.is_empty() {
+        fig.rich([(area[0] + area[2]) / 2.0, pad + fs * 1.1 * 0.85], fs * 1.1, &crate::varname::label_segs(&spec.title), false, HAlign::Center, fg);
+    }
+    if !entries.is_empty() {
+        let pos = [w - pad - leg_w, ((area[1] + area[3]) / 2.0 - leg_h / 2.0).max(area[1])];
+        let la = st.legend_alpha.clamp(0.0, 1.0);
+        if la > 0.0 {
+            fig.path_alpha(vec![pos, [pos[0] + leg_w, pos[1]], [pos[0] + leg_w, pos[1] + leg_h], [pos[0], pos[1] + leg_h]], true, None, Some(st.legend_rgb()), la);
+        }
+        if st.legend_frame {
+            fig.rect(pos[0], pos[1], leg_w, leg_h, Some(Stroke::solid(0.5, if st.dark { [90, 90, 90] } else { [204, 204, 204] })), None);
+        }
+        let bp = 0.4 * fsl;
+        for (i, e) in entries.iter().enumerate() {
+            let cy = pos[1] + bp + fsl * 0.5 + i as f32 * 1.5 * fsl;
+            legend_handle(&mut fig, e, pos[0] + bp, handle, cy, fsl, st);
+            fig.rich([pos[0] + bp + handle + 0.8 * fsl, cy + 0.35 * fsl], fsl, &segs(e.label()), false, HAlign::Left, fg);
         }
     }
     fig
