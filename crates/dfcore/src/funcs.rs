@@ -395,6 +395,46 @@ impl ExtFn for UserFn {
     fn eval(&self, args: &[f64]) -> Result<f64, String> {
         Ok(call_func(&self.cell, args)?[self.index])
     }
+    /// A costly function (one with a loop, such as a search along an
+    /// exchanger) is differentiated by forward differences, one evaluation
+    /// per argument instead of two, the arguments in parallel.
+    fn eval_grad(&self, args: &[f64], grad: &mut [f64]) -> Result<f64, String> {
+        let y = self.eval(args)?;
+        if self.costly() {
+            fd_grad_forward(self, args, y, grad)?;
+        } else {
+            fd_grad(self, args, grad)?;
+        }
+        Ok(y)
+    }
+}
+
+/// Forward-difference gradient (relative step 1e-7, about the square root of
+/// the machine precision; Dennis & Schnabel 1996, §5.4), the arguments
+/// evaluated in parallel; a backward difference where the forward point
+/// cannot be evaluated.
+pub fn fd_grad_forward<F: ExtFn + ?Sized>(f: &F, args: &[f64], y: f64, grad: &mut [f64]) -> Result<(), String> {
+    use rayon::prelude::*;
+    let d: Vec<Result<f64, String>> = (0..args.len())
+        .into_par_iter()
+        .map(|k| {
+            let mut a = args.to_vec();
+            let x = args[k];
+            let h = 1e-7 * x.abs().max(1e-6);
+            a[k] = x + h;
+            match f.eval(&a) {
+                Ok(p) => Ok((p - y) / h),
+                Err(_) => {
+                    a[k] = x - h;
+                    f.eval(&a).map(|m| (y - m) / h)
+                }
+            }
+        })
+        .collect();
+    for (g, r) in grad.iter_mut().zip(d) {
+        *g = r?;
+    }
+    Ok(())
 }
 
 /// Helper used by tests and by the compiler for trivial tapes.

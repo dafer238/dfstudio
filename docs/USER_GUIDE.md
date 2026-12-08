@@ -668,8 +668,13 @@ The **Analysis** tab has two sub-tabs.
 
 * **Parametric table**: choose input columns (each row fixes them; their
   `x = constant` equations are disabled automatically) and output columns,
-  fill rows (linear spacing), run. Rows are solved in parallel with warm
-  starts. *Copy (TSV)* exports the table. A project holds any number of
+  fill rows (linear spacing), run. Rows are solved in parallel (one block
+  of consecutive rows per processor core), each starting from the row
+  before. While the table runs, rows appear as they are solved, and the line
+  next to the spinner gives the rows done and those being solved and, for a
+  row that takes longer than a second, its block, method and residual;
+  **Stop** ends the run (rows not started stay empty). *Copy (TSV)* exports
+  the table. A project holds any number of
   tables, each with its own inputs, outputs and rows: the bar above the
   table selects one, and *+ New table*, *Name*, *Duplicate* and *Delete*
   manage them. Plots choose their table in *Table* (shown when there is

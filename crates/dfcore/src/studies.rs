@@ -16,10 +16,12 @@
 //! finder of Brent (1973, ch. 4) for one-dimensional goal seek.
 
 use crate::compile::Model;
-use crate::solver::{initial_values, solve_with_plan, start_values, Plan, Solution, SolveOptions};
+use crate::solver::{initial_values, solve_with_plan, start_values, Plan, Progress, Solution, SolveOptions};
 use crate::tape::{Scratch, VarId};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Equations whose only variable is `v` (e.g. `x = 5 [bar]`).
 pub fn constant_eqs_of(model: &Model, v: VarId) -> Vec<u32> {
@@ -76,10 +78,15 @@ impl<'m> Study<'m> {
 
     /// Solve with `vals` for the inputs, starting from `x` (updated in place).
     pub fn eval_from(&self, vals: &[f64], x: &mut [f64]) -> Solution {
+        self.eval_with(vals, x, &self.opts)
+    }
+
+    /// As [`Study::eval_from`], with other solver options.
+    pub fn eval_with(&self, vals: &[f64], x: &mut [f64], opts: &SolveOptions) -> Solution {
         for (k, v) in self.inputs.iter().enumerate() {
             x[*v as usize] = vals[k];
         }
-        solve_with_plan(self.model, &self.plan, x, &self.opts)
+        solve_with_plan(self.model, &self.plan, x, opts)
     }
 
     pub fn eval(&self, vals: &[f64]) -> Solution {
@@ -90,24 +97,95 @@ impl<'m> Study<'m> {
 
 // ------------------------------------------------------------------ parametric
 
+/// Live state of a running parametric table ([`parametric_with`]).
+#[derive(Debug, Default)]
+pub struct ParamProgress {
+    /// Rows in the table, rows finished, and those of them not converged.
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+    /// Start of the table.
+    pub started: Option<Instant>,
+    /// Rows being solved now: row index (from 0), its start, and the live
+    /// state of its solver.
+    pub running: Vec<(usize, Instant, Progress)>,
+    /// Solutions of the rows finished so far, in row order.
+    pub finished: Vec<Option<Solution>>,
+}
+
+pub type ParamHandle = Arc<Mutex<ParamProgress>>;
+
 /// Solve one row per entry of `rows` (values of `inputs`, in model units).
-/// Rows are split into contiguous chunks solved in parallel; inside a chunk
-/// each row is warm-started from the previous one (continuation).
 pub fn parametric(model: &Model, inputs: &[VarId], rows: &[Vec<f64>], opts: &SolveOptions, warm: Option<&[f64]>) -> Result<Vec<Solution>, String> {
+    parametric_with(model, inputs, rows, opts, warm, None)
+}
+
+/// [`parametric`], reporting each row as it starts and finishes to
+/// `progress`. Rows are split into contiguous chunks solved in parallel, one
+/// per thread. Inside a chunk each row starts from the solution of the one
+/// before (continuation) or, after two converged rows, from the linear
+/// extrapolation of the last two (a first-order predictor, as in
+/// continuation methods; Allgower & Georg, *Introduction to Numerical
+/// Continuation Methods*, SIAM 2003, ch. 2), tried with a short Newton run
+/// only. A row that fails from there is solved again from the previous row,
+/// then from the base point. Once `opts.cancel` is set, the rows not yet
+/// started are returned unsolved.
+pub fn parametric_with(
+    model: &Model,
+    inputs: &[VarId],
+    rows: &[Vec<f64>],
+    opts: &SolveOptions,
+    warm: Option<&[f64]>,
+    progress: Option<&ParamHandle>,
+) -> Result<Vec<Solution>, String> {
     let study = Study::new(model, inputs, opts, warm)?;
+    let report = |f: &mut dyn FnMut(&mut ParamProgress)| {
+        if let Some(p) = progress {
+            if let Ok(mut g) = p.lock() {
+                f(&mut g);
+            }
+        }
+    };
+    report(&mut |p| {
+        p.total = rows.len();
+        p.started = Some(Instant::now());
+        p.finished = vec![None; rows.len()];
+    });
     let nthreads = rayon::current_num_threads().max(1);
     let chunk = rows.len().div_ceil(nthreads).max(1);
     let out: Vec<Vec<Solution>> = rows
         .par_chunks(chunk)
-        .map(|rs| {
+        .enumerate()
+        .map(|(ci, rs)| {
             let mut x = study.base.clone();
             let mut res = Vec::with_capacity(rs.len());
-            for r in rs {
-                let mut sol = study.eval_from(r, &mut x);
-                if !sol.converged {
+            // the last two converged rows of the chunk: (inputs, solution)
+            let mut last: Vec<(&[f64], Vec<f64>)> = Vec::new();
+            for (k, r) in rs.iter().enumerate() {
+                let row = ci * chunk + k;
+                if opts.cancelled() {
+                    res.push(study.eval_from(r, &mut x));
+                    continue;
+                }
+                let live: Progress = Default::default();
+                let ropts = SolveOptions { progress: Some(live.clone()), ..opts.clone() };
+                report(&mut |p| p.running.push((row, Instant::now(), live.clone())));
+                let mut sol = None;
+                if let [(ra, xa), (rb, xb)] = &last[..] {
+                    if let Some(mut xp) = predict(ra, xa, rb, xb, r) {
+                        let quick = SolveOptions { robust_seconds: 0.0, max_iter: 20, ..ropts.clone() };
+                        let s = study.eval_with(r, &mut xp, &quick);
+                        if s.converged {
+                            x = xp;
+                            sol = Some(s);
+                        }
+                    }
+                }
+                let mut sol = sol.unwrap_or_else(|| study.eval_with(r, &mut x, &ropts));
+                if !sol.converged && !opts.cancelled() {
                     // retry from the base point
                     let mut x2 = study.base.clone();
-                    let s2 = study.eval_from(r, &mut x2);
+                    let s2 = study.eval_with(r, &mut x2, &ropts);
                     if s2.converged {
                         x = x2;
                         sol = s2;
@@ -115,12 +193,45 @@ pub fn parametric(model: &Model, inputs: &[VarId], rows: &[Vec<f64>], opts: &Sol
                         x = study.base.clone();
                     }
                 }
+                if sol.converged {
+                    if last.len() == 2 {
+                        last.remove(0);
+                    }
+                    last.push((r.as_slice(), x.clone()));
+                } else {
+                    last.clear();
+                }
+                report(&mut |p| {
+                    p.running.retain(|(i, ..)| *i != row);
+                    p.done += 1;
+                    p.failed += usize::from(!sol.converged);
+                    p.finished[row] = Some(sol.clone());
+                });
                 res.push(sol);
             }
             res
         })
         .collect();
     Ok(out.into_iter().flatten().collect())
+}
+
+/// Linear extrapolation to the inputs `r` from two solved rows: the
+/// solution at `rb` plus `t` times its change from `ra`, with `t` the
+/// projection of `r - rb` on `rb - ra`; `None` unless `r` lies ahead of `rb`
+/// on that line within two steps (a predictor further out is not tried).
+fn predict(ra: &[f64], xa: &[f64], rb: &[f64], xb: &[f64], r: &[f64]) -> Option<Vec<f64>> {
+    let d: Vec<f64> = rb.iter().zip(ra).map(|(b, a)| b - a).collect();
+    let dd: f64 = d.iter().map(|v| v * v).sum();
+    if dd == 0.0 || !dd.is_finite() {
+        return None;
+    }
+    let t = r.iter().zip(rb).zip(&d).map(|((r, b), d)| (r - b) * d).sum::<f64>() / dd;
+    // the new row on the same line: the off-line part of r - rb is small
+    let off: f64 = r.iter().zip(rb).zip(&d).map(|((r, b), d)| (r - b - t * d).powi(2)).sum::<f64>();
+    if !(t > 0.0 && t <= 2.0) || off > 1e-12 * dd.max(1.0) {
+        return None;
+    }
+    Some(xb.iter().zip(xa).map(|(b, a)| if b.is_finite() && a.is_finite() { b + t * (b - a) } else { *b }).collect())
 }
 
 // ------------------------------------------------------------------ goal seek

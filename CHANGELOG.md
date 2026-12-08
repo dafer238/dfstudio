@@ -6,6 +6,21 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **Parametric table progress and Stop**: while a table runs, the rows
+  appear as they are solved, a line next to the spinner gives the rows done,
+  the rows being solved and, for a slow row, its block, method and residual,
+  and **Stop** ends the run.
+
+### Changed
+- **Faster parametric tables**: a function with a loop (such as an exchanger
+  pinch search) is differentiated by forward differences with its arguments
+  evaluated in parallel, and each row after the second of a block starts
+  from the extrapolation of the two before. The RC and MRC sCO2 models over
+  24 turbine inlet temperatures take 13-14 s instead of 28-30 s (4 cores).
+- Parametric tables use the project's time limit (*Solve > Time limit*)
+  for each row; they used the default.
+
 ## [1.8.0] - 2026-12-07
 
 ### Added
