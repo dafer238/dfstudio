@@ -34,7 +34,8 @@ pub struct SolveOptions {
     /// Newton's method cannot solve from their start values (see
     /// [`robust_solve`]), shared by all such blocks of one solve and counted
     /// from the start of the solve (a block reached later gets at least 3 s).
-    /// 0 turns it off.
+    /// The first Newton runs of each block stop at the same limit. 0 turns
+    /// the robust start-up and the limit off.
     #[serde(default = "default_robust_seconds")]
     pub robust_seconds: f64,
     /// Set from another thread to stop the solve: the block being solved
@@ -337,7 +338,8 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     /// Whether the current iteration must stop: the user cancelled, or the
-    /// robust start-up ran out of time.
+    /// solve ran out of time (the robust start-up's deadline, or the limit of
+    /// a Newton run, `short_until`).
     fn stop(&self, opts: &SolveOptions) -> bool {
         opts.cancelled() || (self.robust && self.deadline.is_some_and(|d| Instant::now() >= d)) || self.short_until.is_some_and(|d| Instant::now() >= d)
     }
@@ -564,7 +566,17 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
     fluid_start(ctx, b, x, opts, known);
     let start = get(x);
     ctx.natural = false;
+    // the short Newton runs stop at the solve's time limit too, so that a
+    // block whose iterations are slow (e.g. functions with loops) cannot
+    // hold an unsolvable model far beyond it; a block reached late still
+    // gets a short allowance, as in the robust start-up
+    let limit = robust_on.then(|| {
+        let budget = Duration::from_secs_f64(opts.robust_seconds);
+        (ctx.t0 + budget).max(Instant::now() + budget.min(Duration::from_secs(3)))
+    });
+    ctx.short_until = limit;
     let rep = newton(ctx, b, x, &short);
+    ctx.short_until = None;
     if rep.converged {
         return rep;
     }
@@ -586,9 +598,10 @@ fn solve_block(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, kn
     // (only when the usual form could not even start, i.e. the start
     // values are far from a solution; a block that Newton started on keeps
     // its natural-form run whole)
+    ctx.short_until = limit;
     if robust_on && rep.iterations == 0 {
-        let cap = (opts.robust_seconds * 0.05).max(0.5);
-        ctx.short_until = Some(Instant::now() + Duration::from_secs_f64(cap));
+        let cap = Instant::now() + Duration::from_secs_f64((opts.robust_seconds * 0.05).max(0.5));
+        ctx.short_until = limit.map(|l| l.min(cap));
     }
     opts.stage(|| "Newton (equations as written)".into());
     let rep2 = natural(ctx, x, &short);

@@ -212,7 +212,87 @@ pub fn parametric_with(
             res
         })
         .collect();
-    Ok(out.into_iter().flatten().collect())
+    let mut sols: Vec<Solution> = out.into_iter().flatten().collect();
+    retry_from_neighbours(&study, rows, opts, &mut sols, &report);
+    Ok(sols)
+}
+
+/// Passes of [`retry_from_neighbours`] at most.
+const RETRY_PASSES: usize = 3;
+
+/// Second pass of [`parametric_with`]: each row that did not converge is
+/// solved again from the solution of the nearest converged row (inputs
+/// scaled by their range over the table), in parallel, and again while a
+/// pass converges new rows. In a grid of two or more inputs the rows are
+/// solved in chunks that each begin far from the base point or from the
+/// last row of the chunk before; a row that fails there usually converges
+/// from a neighbour (natural-parameter continuation; Allgower & Georg,
+/// *Introduction to Numerical Continuation Methods*, SIAM 2003, ch. 1). A
+/// row is tried again only from a neighbour closer than the last one, and
+/// for at most [`RETRY_PASSES`] passes, so that rows that have no solution
+/// (an infeasible region) do not cost the table much more time.
+fn retry_from_neighbours(study: &Study, rows: &[Vec<f64>], opts: &SolveOptions, sols: &mut [Solution], report: &(dyn Fn(&mut dyn FnMut(&mut ParamProgress)) + Sync)) {
+    let nin = rows.first().map_or(0, |r| r.len());
+    let span: Vec<f64> = (0..nin)
+        .map(|k| {
+            let (lo, hi) = rows.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| (lo.min(r[k]), hi.max(r[k])));
+            if hi > lo && (hi - lo).is_finite() {
+                hi - lo
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let dist = |a: &[f64], b: &[f64]| a.iter().zip(b).zip(&span).map(|((a, b), s)| ((a - b) / s).powi(2)).sum::<f64>();
+    // distance of the neighbour each row was last tried from
+    let mut tried = vec![f64::INFINITY; rows.len()];
+    for _ in 0..RETRY_PASSES {
+        if opts.cancelled() {
+            return;
+        }
+        let jobs: Vec<(usize, usize)> = (0..rows.len())
+            .filter(|i| !sols[*i].converged)
+            .filter_map(|i| (0..rows.len()).filter(|j| sols[*j].converged).min_by(|a, b| dist(&rows[i], &rows[*a]).total_cmp(&dist(&rows[i], &rows[*b]))).map(|j| (i, j)))
+            .filter(|&(i, j)| {
+                let d = dist(&rows[i], &rows[j]);
+                let closer = d < tried[i] * (1.0 - 1e-9);
+                if closer {
+                    tried[i] = d;
+                }
+                closer
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let new: Vec<(usize, Solution)> = jobs
+            .par_iter()
+            .filter_map(|&(i, j)| {
+                if opts.cancelled() {
+                    return None;
+                }
+                let live: Progress = Default::default();
+                let ropts = SolveOptions { progress: Some(live.clone()), ..opts.clone() };
+                report(&mut |p| p.running.push((i, Instant::now(), live.clone())));
+                let mut x = sols[j].x.clone();
+                let s = study.eval_with(&rows[i], &mut x, &ropts);
+                report(&mut |p| {
+                    p.running.retain(|(r, ..)| *r != i);
+                    if s.converged {
+                        p.failed = p.failed.saturating_sub(1);
+                        p.finished[i] = Some(s.clone());
+                    }
+                });
+                s.converged.then_some((i, s))
+            })
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        for (i, s) in new {
+            sols[i] = s;
+        }
+    }
 }
 
 /// Linear extrapolation to the inputs `r` from two solved rows: the
