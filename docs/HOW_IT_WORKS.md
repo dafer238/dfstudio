@@ -387,7 +387,12 @@ External operations supply their own partial derivatives:
 * **User `Function`s and `Procedure`s**, liquid-metal and molten-salt
   correlations, humid air: central finite differences with a relative step
   of 10⁻⁶ (Dennis and Schnabel, 1996, §5.6); a one-sided difference is used
-  when one side lies outside the valid range.
+  when one side lies outside the valid range. A user function with a loop
+  (such as a search for the minimum temperature difference along an
+  exchanger), whose every evaluation is expensive, is differentiated by
+  forward differences with a relative step of 10⁻⁷ (Dennis and Schnabel,
+  1996, §5.4), one evaluation per argument instead of two, and the arguments
+  are evaluated in parallel.
 
 ### 5.4 Scaling and the convergence test
 
@@ -501,9 +506,17 @@ refused with a message naming the variables.
 ### 7.1 Parametric tables
 
 Each row is a set of input values. Rows are split into contiguous chunks
-that are solved **in parallel** (one thread per core, `rayon`); inside a
+that are solved **in parallel** (one chunk per core, `rayon`); inside a
 chunk, each row starts from the solution of the previous row (continuation),
-which makes sweeps robust and fast.
+which makes sweeps robust and fast. After two converged rows, the next row
+first starts from the linear extrapolation of their solutions along the
+line of their inputs (a first-order predictor; Allgower and Georg, 2003,
+ch. 2), with Newton's method only and at most 20 iterations; if that fails
+it is solved from the previous row as usual, then from the model's
+solution. Each row is reported as it finishes (the app fills the table row
+by row and shows the rows being solved, the state of the slowest one's
+solver, and a *Stop* button); once stopped, the rows not started are left
+unsolved. Each row's robust start-up has the project's time limit.
 
 ### 7.2 Goal seek and parameter matching
 

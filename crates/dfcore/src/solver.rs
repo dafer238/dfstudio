@@ -108,7 +108,7 @@ impl Default for SolveOptions {
 }
 
 impl SolveOptions {
-    fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
     fn report(&self, f: impl FnOnce(&mut SolveProgress)) {

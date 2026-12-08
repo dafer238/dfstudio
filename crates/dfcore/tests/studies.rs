@@ -17,6 +17,35 @@ fn parametric_rows_in_parallel() {
     assert!(sols[39].x[eta] > sols[0].x[eta]);
 }
 
+/// The rows are reported as they finish (live table and status line), the
+/// predictor and continuation give the same results as solving each row on
+/// its own, and a stopped table leaves the rows not started unsolved.
+#[test]
+fn parametric_progress_predictor_and_stop() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let m = compile(RANKINE, &CompileOptions::default());
+    let p2 = m.var("P[2]").unwrap();
+    let rows: Vec<Vec<f64>> = (0..24).map(|i| vec![20.0 + 10.0 * i as f64]).collect();
+    let prog: ParamHandle = Default::default();
+    let sols = parametric_with(&m, &[p2], &rows, &SolveOptions::default(), None, Some(&prog)).unwrap();
+    let g = prog.lock().unwrap();
+    assert_eq!((g.total, g.done, g.failed), (24, 24, 0));
+    assert!(g.running.is_empty() && g.finished.iter().all(|s| s.is_some()));
+    // same as each row solved alone
+    let eta = m.var("eta_th").unwrap() as usize;
+    let study = Study::new(&m, &[p2], &SolveOptions::default(), None).unwrap();
+    for (r, s) in rows.iter().zip(&sols) {
+        let alone = study.eval(r);
+        assert!((alone.x[eta] - s.x[eta]).abs() < 1e-9);
+    }
+    // stopped before it starts: nothing is solved
+    let stop = SolveOptions { cancel: Some(Arc::new(AtomicBool::new(true))), ..SolveOptions::default() };
+    let sols = parametric(&m, &[p2], &rows, &stop, None).unwrap();
+    assert_eq!(sols.len(), 24);
+    assert!(sols.iter().all(|s| !s.converged));
+}
+
 #[test]
 fn goal_seek_turbine_exit_quality() {
     let m = compile(RANKINE, &CompileOptions::default());

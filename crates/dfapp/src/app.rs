@@ -3026,6 +3026,7 @@ impl eframe::App for DfApp {
                 if let Some(a) = self.analysis.clone() {
                     match self.ana_view {
                         AnaView::Parametric => {
+                            self.studies.time_limit = self.s.solve_time_limit;
                             if let Some(k) = self.studies.parametric_tab(ui, &a, &mut self.s.tables, &mut self.s.table_sel, &self.units) {
                                 // plots of a deleted table fall back to the first one
                                 for p in &mut self.s.plots.plots {

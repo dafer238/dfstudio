@@ -4,12 +4,13 @@ use crate::analysis::Analysis;
 use crate::app::natord;
 use crate::editor::fmt_num;
 use crate::varname;
-use dfcore::studies::{goal_seek_multi, optimize, parametric, GoalMultiResult, OptMethod, OptResult, OptSpec};
+use dfcore::studies::{goal_seek_multi, optimize, parametric, parametric_with, GoalMultiResult, OptMethod, OptResult, OptSpec};
 use dfcore::units::{parse_unit, Unit};
-use dfcore::{Model, SolveOptions};
+use dfcore::{Model, Solution, SolveOptions};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
@@ -236,6 +237,36 @@ pub struct StudiesUi {
     pub opt_result: Option<OptOutcome>,
     pub opt_units: Vec<String>,
     new_rows: usize,
+    /// Time limit of the robust start-up for each solve of a study
+    /// (*Solve > Time limit*), set by the app.
+    pub time_limit: f64,
+    /// Live state and stop flag of the parametric table being solved, and
+    /// the output variables with their unit conversions, to fill the table
+    /// row by row.
+    param_progress: Option<dfcore::studies::ParamHandle>,
+    param_cancel: Option<Arc<AtomicBool>>,
+    param_out: Option<ParamOut>,
+    /// The table's previous results are to be cleared when the new run
+    /// reports its first state.
+    param_reset: bool,
+}
+
+fn rayon_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+type ParamOut = (Vec<Option<u32>>, Vec<Option<(Unit, Unit)>>);
+
+/// Output values of a solved row, in display units (NaN where not known).
+fn row_values(s: &Solution, outputs: &[Option<u32>], conv: &[Option<(Unit, Unit)>]) -> Vec<f64> {
+    outputs
+        .iter()
+        .zip(conv)
+        .map(|(o, c)| match (o, c) {
+            (Some(v), Some((mu, du))) if s.known[*v as usize] => mu.convert(s.x[*v as usize], du),
+            _ => f64::NAN,
+        })
+        .collect()
 }
 
 fn var_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, model: &Model, value: &mut String, filter: impl Fn(usize) -> bool) {
@@ -295,14 +326,33 @@ impl StudiesUi {
     }
 
     pub fn poll(&mut self, tables: &mut [ParamTable]) {
+        // rows finished so far go into the table while the others are solved
+        if let (Some(p), Some((outputs, conv))) = (&self.param_progress, &self.param_out) {
+            if let (Ok(g), Some(table)) = (p.lock(), tables.get_mut(self.param_table)) {
+                let n = g.total;
+                if n > 0 && (std::mem::take(&mut self.param_reset) || table.results.len() != n || table.converged.len() != n) {
+                    table.results = vec![None; n];
+                    table.converged = vec![false; n];
+                }
+                for (i, s) in g.finished.iter().enumerate() {
+                    if let (Some(s), None) = (s, &table.results[i]) {
+                        table.results[i] = Some(row_values(s, outputs, conv));
+                        table.converged[i] = s.converged;
+                    }
+                }
+            }
+        }
         let Some(rx) = &self.rx else { return };
         if let Ok(r) = rx.try_recv() {
             self.running = None;
             self.rx = None;
+            let stopped = self.param_cancel.take().is_some_and(|c| c.load(Ordering::Relaxed));
+            self.param_progress = None;
+            self.param_out = None;
             match r {
                 JobResult::Param(Ok((vals, conv)), ms) => {
                     let n_ok = conv.iter().filter(|c| **c).count();
-                    self.param_msg = format!("{} rows solved ({} converged) in {:.0} ms", conv.len(), n_ok, ms);
+                    self.param_msg = format!("{} rows solved ({} converged) in {:.0} ms{}", conv.len(), n_ok, ms, if stopped { ", stopped by the user" } else { "" });
                     if let Some(table) = tables.get_mut(self.param_table) {
                         table.results = vals.into_iter().map(Some).collect();
                         table.converged = conv;
@@ -471,6 +521,19 @@ impl StudiesUi {
             }
             if self.running == Some("param") {
                 ui.spinner();
+                if let Some(c) = &self.param_cancel {
+                    if ui
+                        .small_button("Stop")
+                        .on_hover_text("Stop the table: the rows being solved finish their current solve as not converged, the rows not started are left empty")
+                        .clicked()
+                    {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                }
+                if let Some((line, hover)) = self.param_status() {
+                    ui.label(RichText::new(line).weak().small()).on_hover_text(hover);
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
             }
             if ui.button("Copy (TSV)").clicked() {
                 let mut s = t.inputs.iter().chain(&t.outputs).cloned().collect::<Vec<_>>().join("\t") + "\n";
@@ -578,6 +641,49 @@ impl StudiesUi {
         }
     }
 
+    /// One line on the table being solved (rows done, rows running and the
+    /// state of the slowest), and a longer hover text.
+    fn param_status(&self) -> Option<(String, String)> {
+        let g = self.param_progress.as_ref()?.lock().ok()?;
+        let mut line = format!("Row {}/{} done", g.done, g.total);
+        if g.failed > 0 {
+            line += &format!(" ({} not converged)", g.failed);
+        }
+        let mut running: Vec<&(usize, Instant, dfcore::solver::Progress)> = g.running.iter().collect();
+        running.sort_by_key(|(i, ..)| *i);
+        if !running.is_empty() {
+            let rows: Vec<String> = running.iter().map(|(i, ..)| (i + 1).to_string()).collect();
+            line += &format!(" · solving row{} {}", if rows.len() > 1 { "s" } else { "" }, rows.join(", "));
+        }
+        // the row solved longest: what it is doing
+        let slow = running.iter().min_by_key(|(_, t, _)| *t);
+        if let Some((i, t, p)) = slow {
+            if let Ok(p) = p.lock() {
+                if p.block > 0 && t.elapsed().as_secs_f64() > 1.0 {
+                    line += &format!(" · row {}: block {}/{} {}", i + 1, p.block, p.blocks, p.stage);
+                    if let Some(l) = p.lambda {
+                        line += &format!(", λ = {l:.3}");
+                    } else if p.residual.is_finite() {
+                        line += &format!(", residual {:.1e} {}", p.residual, if p.falling() { "falling" } else { "not falling" });
+                    }
+                }
+            }
+        }
+        if let Some(t0) = g.started {
+            line += &format!(" · {:.1} s", t0.elapsed().as_secs_f64());
+        }
+        let hover = format!(
+            "Rows are solved in parallel on {} threads: the table is split into one block of consecutive rows per thread, and each row \
+             starts from the solution of the row before it (after two rows, from their linear extrapolation). A row that does not \
+             converge is tried again from the model's solution. Finished rows appear in the table as they are solved.\n\
+             The line shows the row solved longest: its block, method and residual. Each row's robust start-up is limited to {:.0} s \
+             (Solve > Time limit).",
+            rayon_threads(),
+            self.time_limit
+        );
+        Some((line, hover))
+    }
+
     fn run_param(&mut self, a: &Arc<Analysis>, t: &ParamTable, index: usize, du: &HashMap<String, String>) {
         self.param_table = index;
         let m = a.model.clone();
@@ -610,22 +716,17 @@ impl StudiesUi {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.running = Some("param");
+        let progress: dfcore::studies::ParamHandle = Default::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.param_progress = Some(progress.clone());
+        self.param_cancel = Some(cancel.clone());
+        self.param_out = Some((outputs.clone(), out_conv.clone()));
+        self.param_reset = true;
+        let opts = SolveOptions { robust_seconds: self.time_limit, cancel: Some(cancel), ..SolveOptions::default() };
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let r = parametric(&m, &inputs, &rows, &SolveOptions::default(), warm.as_deref()).map(|sols| {
-                let vals = sols
-                    .iter()
-                    .map(|s| {
-                        outputs
-                            .iter()
-                            .zip(&out_conv)
-                            .map(|(o, c)| match (o, c) {
-                                (Some(v), Some((mu, du))) if s.known[*v as usize] => mu.convert(s.x[*v as usize], du),
-                                _ => f64::NAN,
-                            })
-                            .collect()
-                    })
-                    .collect();
+            let r = parametric_with(&m, &inputs, &rows, &opts, warm.as_deref(), Some(&progress)).map(|sols| {
+                let vals = sols.iter().map(|s| row_values(s, &outputs, &out_conv)).collect();
                 (vals, sols.iter().map(|s| s.converged).collect())
             });
             let _ = tx.send(JobResult::Param(r, t0.elapsed().as_secs_f64() * 1e3));
