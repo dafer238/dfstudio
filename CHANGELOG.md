@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-08
+
 ### Added
 - **Parametric table progress and Stop**: while a table runs, the rows
   appear as they are solved, a line next to the spinner gives the rows done,
@@ -787,7 +789,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.8.1...HEAD
+[1.8.1]: https://github.com/dafer238/dfstudio/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/dafer238/dfstudio/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/dafer238/dfstudio/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/dafer238/dfstudio/compare/v1.7.1...v1.7.2
