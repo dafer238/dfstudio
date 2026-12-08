@@ -344,9 +344,10 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let tx = |t: f64| tu.from_si(t);
     let qx = |q: f64| pu.from_si(q);
     let us = format!(" {}", pu.symbol);
+    let (tsym, dsym) = (crate::varname::unit_shown(&tu.symbol), crate::varname::unit_shown(&du.symbol));
     match o.view {
         View::Streams => {
-            spec.x_label = if def.x_label.is_empty() { ql("Q̇") } else { owned(&crate::varname::label_segs(&def.x_label)) };
+            spec.x_label = if def.x_label.is_empty() { ql("Q_dot") } else { owned(&crate::varname::label_segs(&def.x_label)) };
             spec.y_label = if def.y_label.is_empty() { tl("T") } else { owned(&crate::varname::label_segs(&def.y_label)) };
             for (k, c) in cs.iter().enumerate() {
                 let mut s = SeriesSpec::line(c.pts.iter().map(|p| [qx(p[1]), tx(p[0])]).collect(), st.color(k), st.line_pt * 1.2);
@@ -362,7 +363,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             let (hs, ct) = (if o.shifted { -dt / 2.0 } else { 0.0 }, if o.shifted { dt / 2.0 } else { 0.0 });
             let hc: Vec<[f64; 2]> = composite(&hot).into_iter().map(|p| [qx(p[1]), tx(p[0] + hs)]).collect();
             let cc: Vec<[f64; 2]> = composite(&cold).into_iter().map(|p| [qx(p[1] + tg.qc), tx(p[0] + ct)]).collect();
-            spec.x_label = if def.x_label.is_empty() { ql("Q̇") } else { owned(&crate::varname::label_segs(&def.x_label)) };
+            spec.x_label = if def.x_label.is_empty() { ql("Q_dot") } else { owned(&crate::varname::label_segs(&def.x_label)) };
             spec.y_label = if def.y_label.is_empty() { tl(if o.shifted { "T*" } else { "T" }) } else { owned(&crate::varname::label_segs(&def.y_label)) };
             // heat recovered: between the curves where both exist
             if o.shade && hc.len() >= 2 && cc.len() >= 2 {
@@ -392,12 +393,12 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             h.alpha = o.alpha[0];
             h.label = vec![Lbl::Text("Hot composite".into())];
             h.legend = true;
-            h.tips = hc.iter().map(|p| format!("Hot composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
+            h.tips = hc.iter().map(|p| format!("Hot composite\nT = {} {tsym}\nQ̇ = {}{us}", fmt_val(p[1], -1), fmt_val(p[0], -1))).collect();
             let mut c = SeriesSpec::line(cc.clone(), o.cold, st.line_pt * 1.4);
             c.alpha = o.alpha[1];
             c.label = vec![Lbl::Text("Cold composite".into())];
             c.legend = true;
-            c.tips = cc.iter().map(|p| format!("Cold composite\nT = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
+            c.tips = cc.iter().map(|p| format!("Cold composite\nT = {} {tsym}\nQ̇ = {}{us}", fmt_val(p[1], -1), fmt_val(p[0], -1))).collect();
             spec.series.push(h);
             spec.series.push(c);
             if o.show_pinch {
@@ -412,22 +413,14 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                     s.size = st.marker_pt;
                     s.marker_color = st.ink().fg;
                     s.tips = vec![
-                        format!(
-                            "{name}\nhot {} {}, cold {} {}\nΔT = {} {}",
-                            fmt_val(tx(th), -1),
-                            tu.symbol,
-                            fmt_val(tx(tc), -1),
-                            tu.symbol,
-                            fmt_val(du.from_si(th - tc), -1),
-                            du.symbol
-                        );
+                        format!("{name}\nhot {} {}, cold {} {}\nΔT = {} {}", fmt_val(tx(th), -1), tsym, fmt_val(tx(tc), -1), tsym, fmt_val(du.from_si(th - tc), -1), dsym);
                         2
                     ];
                     spec.series.push(s);
                     let text = if tg.pinch.is_finite() {
-                        format!("  pinch, ΔT = {} {}", fmt_val(du.from_si(th - tc), -1), du.symbol)
+                        format!("  pinch, ΔT = {} {dsym}", fmt_val(du.from_si(th - tc), -1))
                     } else {
-                        format!("  closest approach, ΔT = {} {}\n  (threshold problem: no pinch)", fmt_val(du.from_si(th - tc), -1), du.symbol)
+                        format!("  closest approach, ΔT = {} {dsym}\n  (threshold problem: no pinch)", fmt_val(du.from_si(th - tc), -1))
                     };
                     spec.texts.push(TextSpec::pinned([qx(q), 0.5 * (yh + yc)], text, HAlign::Left, 0, 0.8));
                 }
@@ -448,13 +441,13 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
         }
         View::Grand => {
             let tg = targets(&cs, dt);
-            spec.x_label = if def.x_label.is_empty() { ql("Net heat flow Q̇") } else { owned(&crate::varname::label_segs(&def.x_label)) };
+            spec.x_label = if def.x_label.is_empty() { ql("Net heat flow Q_dot") } else { owned(&crate::varname::label_segs(&def.x_label)) };
             spec.y_label = if def.y_label.is_empty() { tl("Shifted temperature T*") } else { owned(&crate::varname::label_segs(&def.y_label)) };
             let pts: Vec<[f64; 2]> = tg.gcc.iter().map(|p| [qx(p[1]), tx(p[0])]).collect();
             let mut s = SeriesSpec::line(pts.clone(), st.color(0), st.line_pt * 1.4);
             s.label = vec![Lbl::Text("Grand composite curve".into())];
             s.legend = true;
-            s.tips = pts.iter().map(|p| format!("T* = {} {}\nQ̇ = {}{us}", fmt_val(p[1], -1), tu.symbol, fmt_val(p[0], -1))).collect();
+            s.tips = pts.iter().map(|p| format!("T* = {} {tsym}\nQ̇ = {}{us}", fmt_val(p[1], -1), fmt_val(p[0], -1))).collect();
             spec.series.push(s);
             spec.vlines.push(VLineSpec { x: 0.0, y: f64::NAN, label: String::new(), color: [150, 150, 150] });
             if o.targets {
@@ -475,9 +468,9 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                     m.marker_color = st.ink().fg;
                     spec.series.push(m);
                     let text = if tg.pinch.is_finite() {
-                        format!(" pinch, T* = {} {}", fmt_val(tx(p[0]), -1), tu.symbol)
+                        format!(" pinch, T* = {} {tsym}", fmt_val(tx(p[0]), -1))
                     } else {
-                        format!(" no pinch (threshold problem)\n least at T* = {} {}", fmt_val(tx(p[0]), -1), tu.symbol)
+                        format!(" no pinch (threshold problem)\n least at T* = {} {tsym}", fmt_val(tx(p[0]), -1))
                     };
                     spec.texts.push(TextSpec::pinned([qx(p[1]), tx(p[0])], text, HAlign::Left, 0, 0.8));
                 }

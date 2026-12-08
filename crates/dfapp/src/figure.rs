@@ -151,8 +151,14 @@ fn face(family: Family, bold: bool) -> &'static ttf_parser::Face<'static> {
 pub fn text_width(family: Family, bold: bool, s: &str, size: f32) -> f32 {
     let face = face(family, bold);
     let upem = face.units_per_em() as f32;
-    let w: f32 = s.chars().map(|c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).map(|a| a as f32 / upem).unwrap_or(0.5)).sum();
+    let w: f32 = s.chars().filter(|c| !combining(*c)).map(|c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).map(|a| a as f32 / upem).unwrap_or(0.5)).sum();
     w * size
+}
+
+/// A combining diacritical mark (`Q\u{307}` = Q̇), drawn over the glyph
+/// before it, taking no room of its own.
+fn combining(c: char) -> bool {
+    matches!(c as u32, 0x300..=0x36F | 0x20D0..=0x20FF)
 }
 
 /// A piece of a glyph outline in figure coordinates (points, y down).
@@ -200,12 +206,31 @@ pub fn text_outline(at: [f32; 2], rot: bool, runs: &[Run], family: Family, bold:
     for r in runs {
         let k = r.size / upem;
         let mut u = r.dx;
+        // the last glyph drawn and its pen: a combining mark goes over it
+        let mut base: Option<(ttf_parser::GlyphId, f32)> = None;
         for ch in r.text.chars() {
             let Some(g) = face.glyph_index(ch) else {
-                u += 0.5 * r.size;
+                if !combining(ch) {
+                    u += 0.5 * r.size;
+                }
                 continue;
             };
-            let (pen, rise) = (u, r.rise);
+            let (mut pen, mut rise) = (u, r.rise);
+            if combining(ch) {
+                // centred over the base glyph, clear of its top (the font's
+                // marks sit at lowercase height: a capital lifts them)
+                let Some((bg, bpen)) = base else { continue };
+                if let (Some(b), Some(m)) = (face.glyph_bounding_box(bg), face.glyph_bounding_box(g)) {
+                    let mid = |r: ttf_parser::Rect| (r.x_min as f32 + r.x_max as f32) / 2.0;
+                    pen = bpen + (mid(b) - mid(m)) * k;
+                    let gap = 0.06 * upem;
+                    rise += (b.y_max as f32 + gap - m.y_min as f32).max(0.0) * k;
+                } else {
+                    pen = bpen;
+                }
+            } else {
+                base = Some((g, u));
+            }
             // along the baseline x, up y; turned text reads upwards
             let map = |gx: f32, gy: f32| {
                 let (x, y) = (pen + gx * k, rise + gy * k);
@@ -216,6 +241,9 @@ pub fn text_outline(at: [f32; 2], rot: bool, runs: &[Run], family: Family, bold:
                 }
             };
             face.outline_glyph(g, &mut Outline { out: &mut out, map });
+            if combining(ch) {
+                continue;
+            }
             u += face.glyph_hor_advance(g).map(|a| a as f32 * k).unwrap_or(0.5 * r.size);
         }
     }
@@ -1148,6 +1176,32 @@ mod tests {
         f.rich([100.0, 115.0], 8.0, &[Seg::Name("eta_th"), Seg::Text(" [-]")], false, HAlign::Center, [0, 0, 0]);
         f.rich_up([10.0, 60.0], 8.0, &[Seg::Text("T [°C]")], HAlign::Center, [0, 0, 0]);
         f
+    }
+
+    /// A combining accent (`Q\u{307}`) takes no room and sits centred
+    /// over its letter, above the letter's top.
+    #[test]
+    fn combining_accent_over_letter() {
+        let run = |t: &str| vec![Run { text: t.into(), rise: 0.0, size: 10.0, dx: 0.0 }];
+        let bounds = |c: &[Cmd]| {
+            c.iter()
+                .filter_map(|c| match c {
+                    Cmd::M(p) | Cmd::L(p) | Cmd::Q(_, p) => Some(*p),
+                    Cmd::Z => None,
+                })
+                .fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]))
+        };
+        for fam in [Family::Serif, Family::Sans] {
+            assert_eq!(text_width(fam, false, "Q\u{307}", 10.0), text_width(fam, false, "Q", 10.0));
+            let q = text_outline([0.0, 0.0], false, &run("Q"), fam, false);
+            let all = text_outline([0.0, 0.0], false, &run("Q\u{307}"), fam, false);
+            assert!(all.len() > q.len(), "the font draws the dot");
+            let (ql, qh) = bounds(&q);
+            let (dl, dh) = bounds(&all[q.len()..]);
+            let (qm, dm) = ((ql[0] + qh[0]) / 2.0, (dl[0] + dh[0]) / 2.0);
+            assert!((qm - dm).abs() < 0.3, "{fam:?}: centred, {qm} vs {dm}");
+            assert!(dh[1] < ql[1], "{fam:?}: above the letter (y down)");
+        }
     }
 
     #[test]

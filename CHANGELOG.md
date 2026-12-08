@@ -6,6 +6,19 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Fixed
+- **Symbols in exported figures**: the Q̇ of the heat-integration (pinch)
+  axes is typeset like any other dotted name, so its dot sits centred over
+  the letter in every format; an accent typed as a Unicode combining mark
+  (`Q̇`) is also drawn over its letter in PDF, SVG, PNG and JPEG.
+- **Degree sign**: temperature units on degree scales show as °C, °F and °R
+  (also inside compound units such as kJ kg⁻¹ °C⁻¹), on screen and in every
+  export, whenever *View > Units > With exponents* is on (the default);
+  values in plot labels and tooltips (pinch, wet-bulb lines, component
+  charts) too.
+- Names with a superscript (`h|o_f` → h°f) are typeset in free text such as
+  titles, axis labels and plot annotations.
+
 ## [1.8.1] - 2026-12-08
 
 ### Added

@@ -173,8 +173,11 @@ CSV files always use the names as written.
 
 Compound units are shown with exponents instead of `/`, with a thin space
 between factors (as in the SI Brochure): `kJ/kg` as kJ kg⁻¹, `kJ/kg-K` as
-kJ kg⁻¹ K⁻¹, `W/(m^2*K)` as W m⁻² K⁻¹, `m^3/kg` as m³ kg⁻¹. Simple units
-(`kW`, `bar`, `C`) do not change. This applies wherever a unit is shown:
+kJ kg⁻¹ K⁻¹, `W/(m^2*K)` as W m⁻² K⁻¹, `m^3/kg` as m³ kg⁻¹. Degree
+scales get their sign: `C` as °C, `F` as °F, `R` as °R, and the differences
+`dC`, `dF` as °C, °F (a temperature difference is written in the scale's
+unit, SI Brochure §2.3.1); `kJ/kg-C` is kJ kg⁻¹ °C⁻¹. Other simple units
+(`kW`, `bar`, `K`) do not change. This applies wherever a unit is shown:
 unit columns and the closed unit drop-downs, column headers, value labels
 of the cycle diagram and the PDF report, plot axes, legends and read-outs.
 Open drop-down lists, text boxes, copied tables, CSV and Python exports keep

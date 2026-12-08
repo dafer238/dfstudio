@@ -1524,7 +1524,7 @@ pub fn derived_lines(d: &CycleDiagram, inp: &CycleInputs, l: &Link) -> Vec<Strin
                 return None;
             }
             let u = inp.unit_of(key.dim());
-            Some(format!("{n} = {} {}", fmt_sig(u.from_si(v)), u.symbol).trim_end().to_string())
+            Some(format!("{n} = {} {}", fmt_sig(u.from_si(v)), crate::varname::unit_shown(&u.symbol)).trim_end().to_string())
         })
         .collect()
 }
