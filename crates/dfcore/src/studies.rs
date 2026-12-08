@@ -217,6 +217,9 @@ pub fn parametric_with(
     Ok(sols)
 }
 
+/// Applies an update to the live progress of a table, if any.
+type Report<'a> = dyn Fn(&mut dyn FnMut(&mut ParamProgress)) + Sync + 'a;
+
 /// Passes of [`retry_from_neighbours`] at most.
 const RETRY_PASSES: usize = 3;
 
@@ -231,7 +234,7 @@ const RETRY_PASSES: usize = 3;
 /// row is tried again only from a neighbour closer than the last one, and
 /// for at most [`RETRY_PASSES`] passes, so that rows that have no solution
 /// (an infeasible region) do not cost the table much more time.
-fn retry_from_neighbours(study: &Study, rows: &[Vec<f64>], opts: &SolveOptions, sols: &mut [Solution], report: &(dyn Fn(&mut dyn FnMut(&mut ParamProgress)) + Sync)) {
+fn retry_from_neighbours(study: &Study, rows: &[Vec<f64>], opts: &SolveOptions, sols: &mut [Solution], report: &Report) {
     let nin = rows.first().map_or(0, |r| r.len());
     let span: Vec<f64> = (0..nin)
         .map(|k| {
