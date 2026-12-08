@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-08
+
 ### Fixed
 - **Symbols in exported figures**: the Q̇ of the heat-integration (pinch)
   axes is typeset like any other dotted name, so its dot sits centred over
@@ -802,7 +804,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.8.1...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/dafer238/dfstudio/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/dafer238/dfstudio/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/dafer238/dfstudio/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/dafer238/dfstudio/compare/v1.7.2...v1.7.3
