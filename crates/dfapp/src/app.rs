@@ -2823,7 +2823,7 @@ impl eframe::App for DfApp {
                     {
                         use crate::varname::UnitStyle;
                         ui.radio_value(&mut self.s.unit_style, UnitStyle::Exponents, "With exponents (kJ kg^-1)")
-                            .on_hover_text("kJ/kg-K is shown as kJ kg^-1 K^-1 with the exponents as superscripts, everywhere except text boxes, lists and exported files");
+                            .on_hover_text("kJ/kg-K is shown as kJ kg^-1 K^-1 with the exponents as superscripts, and C, F, R as °C, °F, °R, everywhere except text boxes, lists and exported data files");
                         ui.radio_value(&mut self.s.unit_style, UnitStyle::Raw, "As written (kJ/kg)");
                     }
                     ui.separator();

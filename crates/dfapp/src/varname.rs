@@ -358,12 +358,35 @@ pub fn unit_factors(unit: &str) -> Option<Vec<(String, i32)>> {
     (structured && !out.is_empty()).then_some(out)
 }
 
+/// A degree scale written as the unit parser takes it (`C`, `F`, `R`, and
+/// their differences `dC`, `dF`, `dR`), shown with its degree sign: `°C`.
+/// A difference keeps the scale's symbol, as in "ΔT = 5 °C" (BIPM, SI
+/// Brochure, 9th ed., 2019, §2.3.1). `None` for any other unit.
+pub fn degree(unit: &str) -> Option<&'static str> {
+    match unit.trim() {
+        "C" | "dC" => Some("°C"),
+        "F" | "dF" => Some("°F"),
+        "R" | "dR" => Some("°R"),
+        _ => None,
+    }
+}
+
+/// A unit symbol after a value in plain text (`25 °C`): with its degree
+/// sign when units are formatted, else as written.
+pub fn unit_shown(unit: &str) -> &str {
+    if Fmt::now().units {
+        degree(unit).unwrap_or(unit)
+    } else {
+        unit
+    }
+}
+
 /// The segments change when typeset with `fmt` (else the plain text is
 /// shown, exactly as before formatting existed).
 pub fn needs(segs: &[Seg], fmt: Fmt) -> bool {
     segs.iter().any(|s| match s {
         Seg::Name(n) => fmt.names && parse(n).is_some_and(|p| !p.is_plain() || p.text != *n),
-        Seg::Unit(u) => fmt.units && unit_factors(u).is_some(),
+        Seg::Unit(u) => fmt.units && (unit_factors(u).is_some() || degree(u).is_some()),
         Seg::Text(_) => false,
     })
 }
@@ -447,10 +470,11 @@ pub fn typeset(segs: &[Seg], size: f32, fmt: Fmt, w: &dyn Fn(&str, f32) -> f32) 
                             x += 0.18 * size;
                         }
                         let sup = if *e == 1 { Vec::new() } else { vec![Sym::leaf(e.to_string().replace('-', "\u{2212}"))] };
-                        x = set_sym(&Sym { text: base.clone(), sup, ..Default::default() }, x, 0.0, size, size, w, &mut out);
+                        let text = degree(base).map_or_else(|| base.clone(), str::to_string);
+                        x = set_sym(&Sym { text, sup, ..Default::default() }, x, 0.0, size, size, w, &mut out);
                     }
                 }
-                None => plain.push_str(u),
+                None => plain.push_str(degree(u).unwrap_or(u)),
             },
             Seg::Name(n) if fmt.names => match parse(n) {
                 Some(sym) if !sym.is_plain() => {
@@ -787,8 +811,10 @@ pub fn text_segs(s: &str) -> Vec<Seg<'_>> {
             }
         }
         if c.is_alphabetic() && !prev.is_some_and(ident) {
-            let end = s[i..].find(|c: char| !ident(c)).map_or(s.len(), |k| i + k);
-            let w = &s[i..end];
+            // `|` joins a name's superscript (`h|o_f`)
+            let end = s[i..].find(|c: char| !ident(c) && c != '|').map_or(s.len(), |k| i + k);
+            let w = s[i..end].trim_end_matches('|');
+            let end = i + w.len();
             if is_name(w) {
                 v.push(Seg::Text(&s[from..i]));
                 v.push(Seg::Name(w));
@@ -1103,6 +1129,33 @@ mod tests {
         assert_eq!(t.runs[0].text, "kJ/kg");
         assert!(!needs(&[Seg::Unit("kW")], both));
         assert!(needs(&[Seg::Unit("kW/K")], both));
+    }
+
+    /// Degree scales get their sign, alone and inside compound units, only
+    /// when units are formatted; kelvin and other units do not.
+    #[test]
+    fn degree_units() {
+        let w = |t: &str, s: f32| t.chars().count() as f32 * s * 0.5;
+        let both = Fmt { names: true, units: true };
+        let text = |u: &str, f: Fmt| typeset(&[Seg::Unit(u)], 10.0, f, &w).runs.iter().map(|r| r.text.clone()).collect::<Vec<_>>().join(" ");
+        for (u, d) in [("C", "°C"), ("F", "°F"), ("R", "°R"), ("dC", "°C"), ("dF", "°F")] {
+            assert_eq!(degree(u), Some(d));
+            assert!(needs(&[Seg::Unit(u)], both));
+            assert_eq!(text(u, both), d);
+        }
+        for u in ["K", "dK", "kW", "°C", "c"] {
+            assert_eq!(degree(u), None, "{u}");
+        }
+        assert_eq!(text("kJ/kg-C", both), "kJ kg \u{2212}1 °C \u{2212}1");
+        assert_eq!(text("C", Fmt { names: true, units: false }), "C");
+        assert!(!needs(&[Seg::Unit("C")], Fmt { names: true, units: false }));
+    }
+
+    /// A name with a `|` superscript is typeset in free text too.
+    #[test]
+    fn bar_names_in_text() {
+        assert_eq!(text_segs("h|o_f = 25"), vec![Seg::Name("h|o_f"), Seg::Text(" = 25")]);
+        assert_eq!(text_segs("a|b or c|"), vec![Seg::Text("a|b or c|")]);
     }
 }
 

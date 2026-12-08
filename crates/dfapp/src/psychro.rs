@@ -242,7 +242,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                 continue;
             }
             let c: Vec<[f64; 2]> = (0..=10).map(|k| w_top * (1.0 - k as f64 / 10.0)).filter_map(|w| ha("T", "B", twb, "P", p, "W", w).ok().map(|t| [t, w])).collect();
-            cs.push((format!("{} {}", fmt_val(tu.from_si(twb), 0), tu.symbol), c));
+            cs.push((format!("{} {}", fmt_val(tu.from_si(twb), 0), crate::varname::unit_shown(&tu.symbol)), c));
         }
         line_set(&mut spec, cs, LineKind::Dashed, [0, 114, 178], true);
     }

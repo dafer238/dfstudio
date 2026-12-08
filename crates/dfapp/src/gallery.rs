@@ -166,6 +166,49 @@ mod tests {
         }
     }
 
+    /// Every kind of typeset name and unit in every format, written to
+    /// `$DF_GALLERY` when set: accents (Q_dot, m_ddot, T_bar, h_hat,
+    /// x_tilde, v_vec), Greek letters, sub- and superscripts, primes,
+    /// degrees, unit exponents, in a plot title, axes, legend and labels.
+    #[test]
+    fn symbols_gallery() {
+        use crate::figplot::{owned, Lbl, PlotSpec, SeriesSpec, TextSpec};
+        use crate::plots::Marker;
+        let dir = std::env::var("DF_GALLERY").ok();
+        if let Some(d) = &dir {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let names = ["Q_dot", "m_ddot", "T_bar", "h_hat", "x_tilde", "v_vec", "eta_is_t", "Delta T", "h|o_f", "s_prime", "Q\u{307} (combining)", "W_dot_net"];
+        for preset in [Preset::Ieee, Preset::Nature] {
+            let st = PlotStyle::preset(preset);
+            let mut spec = PlotSpec { title: "Q_dot_in and eta_th against T_bar".into(), legend: true, grid: true, ..Default::default() };
+            spec.x_label = owned(&crate::varname::head_segs("T_bar [C]"));
+            spec.y_label = owned(&crate::varname::head_segs("Q_dot [kW]"));
+            spec.y2_label = vec![Lbl::Name("eta_th".into()), Lbl::Text(" [".into()), Lbl::Unit("-".into()), Lbl::Text("]".into())];
+            for (k, n) in names.iter().enumerate().take(6) {
+                let mut s = SeriesSpec::line((0..6).map(|i| [i as f64 * 20.0, (k * 10 + i * i) as f64]).collect(), st.color(k), st.line_pt);
+                s.label = owned(&crate::varname::label_segs(&format!("{n} [{}]", if k % 2 == 0 { "kJ/kg-K" } else { "kJ/kg-C" })));
+                s.legend = true;
+                s.marker = Marker::Circle;
+                s.size = st.marker_pt;
+                spec.series.push(s);
+            }
+            for (k, n) in names.iter().enumerate().skip(6) {
+                spec.texts.push(TextSpec {
+                    at: [10.0 + 15.0 * (k - 6) as f64, 40.0 + 3.0 * k as f64],
+                    text: format!("{n} = 25 C"),
+                    color: None,
+                    above: true,
+                    bold: false,
+                    rel: 0.85,
+                    pin: None,
+                });
+            }
+            let fig = render(&spec, &st, mm_to_pt(st.width_mm), mm_to_pt(st.height_mm));
+            out(&dir, &format!("symbols_{preset:?}"), &fig, &Format::ALL);
+        }
+    }
+
     /// A full report of every template, portrait and landscape, written to
     /// `$DF_GALLERY` when set.
     #[test]
