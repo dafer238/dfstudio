@@ -7,6 +7,17 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 ## [Unreleased]
 
 ### Changed
+- **Cold start no longer depends on the order of the equations**: the
+  robust start-up's tearing sweep visits a block's equations and unknowns in
+  an order of their own (equation text, variable name), so any arrangement
+  of the script tears the same variables and follows the same path. When
+  the first start fails, the sampled starts are screened by their leftover
+  residual and iterated from the best one, instead of in sequence. On the
+  multiple-recompression sCO2 model, six arrangements of each of two
+  versions of the script now all solve in 9-11 s from a cold start (before:
+  7 s to over 60 s, two of twelve not solved within 60 s). The
+  `order_bench` example (`cargo run --release -p dfcore --example
+  order_bench -- model.df`) times a model under shuffled equation orders.
 - **Export settings per plot**: changes in a plot's export window (size,
   fonts, label and legend sizes, colours, lines, markers, ticks, grid,
   preset) apply to that plot only. The plot keeps its own style, on screen,

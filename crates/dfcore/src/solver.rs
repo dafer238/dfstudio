@@ -789,7 +789,10 @@ const SHORT_NEWTON: usize = 60;
 ///    (enthalpies, entropies, flows, duties) follow from them. A torn
 ///    temperature or pressure starts from the mean of the absolute states
 ///    near it in the equation graph (first start) or from a Halton sample of
-///    the range of the states already known (later starts).
+///    the range of the states already known (later starts). The sweep
+///    visits equations and unknowns in an order independent of the script
+///    ([`canonical_order`]); the later starts are tried from the smallest
+///    leftover residual up.
 /// 2. Newton's method from that point.
 /// 3. A Newton homotopy `F(x) - (1 - λ) F(x₀)`, then a fixed-point homotopy
 ///    `λ F(x) + (1 - λ)(x - x₀)`, each followed from λ = 0 to 1 by
@@ -840,22 +843,56 @@ fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, k
     // the tears alone (cheap: a few unknowns, every iterate consistent),
     // so many starts can be tried; a start whose tear iteration converges
     // is polished by Newton on the whole block.
-    let mut starts: Vec<Vec<f64>> = Vec::new();
+    //
+    // The first start takes its tears from the values nearby; the others
+    // sample the range of the known states. When the first fails, the
+    // samples are screened (one sweep each, far cheaper than a tear
+    // iteration) and iterated from the smallest leftover residual up, so
+    // that the time goes to the starts nearest a solution rather than to
+    // the first ones of the sequence.
+    // (leftover residual norm, attempt, start point, causal order)
+    let mut cands: Vec<(f64, usize, Vec<f64>, SweepOrder)> = Vec::new();
+    {
+        put(x, &start);
+        let mut order = SweepOrder::default();
+        tearing_sweep(ctx, b, x, known, 0, &span, &mut order);
+        cands.push((0.0, 0, get(x), order));
+    }
+    let mut screened = false;
     let mut done = false;
-    'tears: for attempt in 0..TEAR_STARTS {
+    let mut ci = 0;
+    'tears: loop {
         if ctx.stop(opts) {
             break;
         }
-        put(x, &start);
-        let mut order = SweepOrder::default();
-        let torn = tearing_sweep(ctx, b, x, known, attempt, &span, &mut order);
-        if attempt > 0 && torn == 0 {
-            break; // nothing to vary: further starts would repeat the first
+        if ci == cands.len() {
+            if screened {
+                break;
+            }
+            screened = true;
+            for attempt in 1..TEAR_STARTS {
+                if ctx.stop(opts) {
+                    break;
+                }
+                opts.stage(|| format!("robust start-up: screening start {}/{TEAR_STARTS}", attempt + 1));
+                put(x, &start);
+                let mut order = SweepOrder::default();
+                if tearing_sweep(ctx, b, x, known, attempt, &span, &mut order) == 0 {
+                    break; // nothing to vary: further starts would repeat the first
+                }
+                let f = left_residuals(ctx, b, x, &order).map(|g| norm2(&g)).filter(|f| f.is_finite()).unwrap_or(f64::INFINITY);
+                cands.push((f, attempt, get(x), order));
+            }
+            cands[1..].sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+            continue;
         }
-        if starts.len() < ROBUST_STARTS {
-            starts.push(get(x));
+        let (f, attempt, x0, order) = cands[ci].clone();
+        ci += 1;
+        if !f.is_finite() {
+            break; // the remaining samples cannot be evaluated
         }
-        opts.stage(|| format!("robust start-up: tear iteration on {} unknowns, start {}/{TEAR_STARTS}", order.tears.len(), attempt + 1));
+        put(x, &x0);
+        opts.stage(|| format!("robust start-up: tear iteration on {} unknowns, start {ci}/{}", order.tears.len(), cands.len()));
         let solved = tear_newton(ctx, b, x, &order, opts)
             || (attempt == 0 && {
                 opts.stage(|| "robust start-up: scan of the tear range".into());
@@ -879,6 +916,7 @@ fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, k
             }
         }
     }
+    let starts: Vec<Vec<f64>> = cands.iter().take(ROBUST_STARTS).map(|c| c.2.clone()).collect();
     // 2. Newton on the whole block from the sweep starts
     if !done {
         'starts: for (si, x0) in starts.iter().enumerate() {
@@ -1151,10 +1189,11 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
         let eq = &model.eqs[b.eqs[i] as usize];
         [(eq.lhs, eq.rhs), (eq.rhs, eq.lhs)].iter().any(|&(side, other)| matches!(eq.tape.ops[side as usize], Op::Var(u) if u == v) && !eq.tape.vars_of(other).contains(&v))
     };
+    let (eq_ord, var_ord) = canonical_order(model, b);
     loop {
         // an equation with exactly one unassigned unknown: solve it for that unknown
         let mut progress = false;
-        for i in 0..b.eqs.len() {
+        for &i in &eq_ord {
             if used[i] {
                 continue;
             }
@@ -1208,7 +1247,7 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
         // tear: the unassigned variable with a meaningful start that unlocks
         // the most equations (those left with two unknowns)
         let mut best: Option<(usize, (u32, usize, usize))> = None;
-        for k in 0..n {
+        for &k in &var_ord {
             if assigned[k] {
                 continue;
             }
@@ -1260,6 +1299,25 @@ fn tearing_sweep(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], known: &[bool], attem
         }
     }
     torn
+}
+
+/// Orders of a block's equations and unknowns (block positions) that do not
+/// depend on the order in which they were written: equations by their text
+/// (with loop indices), unknowns by name. A tearing sweep that visits them in
+/// these orders, and breaks ties by them, finds the same causal order, tears
+/// and start points however the script is arranged.
+fn canonical_order(model: &Model, b: &PBlock) -> (Vec<usize>, Vec<usize>) {
+    let mut eq_ord: Vec<usize> = (0..b.eqs.len()).collect();
+    let eq_key = |i: usize| {
+        let eq = &model.eqs[b.eqs[i] as usize];
+        let mut names: Vec<&str> = eq.vars.iter().map(|&v| model.vars[v as usize].name.as_str()).collect();
+        names.sort_unstable();
+        (eq.label.as_str(), eq.text.as_str(), names)
+    };
+    eq_ord.sort_by(|&p, &q| eq_key(p).cmp(&eq_key(q)).then(p.cmp(&q)));
+    let mut var_ord: Vec<usize> = (0..b.vars.len()).collect();
+    var_ord.sort_by(|&p, &q| model.vars[b.vars[p] as usize].name.cmp(&model.vars[b.vars[q] as usize].name).then(p.cmp(&q)));
+    (eq_ord, var_ord)
 }
 
 /// Recompute the block from the tears in the causal order of a sweep
@@ -2153,6 +2211,80 @@ fn lm_step(jac: &[f64], r: &[f64], dx: &mut [f64], n: usize, lambda: f64) {
     if !lu_solve(&a, &g, dx, n) {
         for i in 0..n {
             dx[i] = -g[i] / (a[i * n + i].max(1e-300));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compile, CompileOptions};
+
+    /// The tearing sweep of every block (causal order, tears, leftover
+    /// equations, by equation text and variable name) for the equations of
+    /// `src` arranged in the order `perm`.
+    fn sweeps(src: &str, perm: &[usize]) -> Vec<(Vec<(String, String)>, Vec<String>, Vec<String>)> {
+        let mut model = compile(src, &CompileOptions::default());
+        assert!(!model.has_errors(), "{:?}", model.diagnostics);
+        let mut slots: Vec<Option<_>> = std::mem::take(&mut model.eqs).into_iter().map(Some).collect();
+        model.eqs = perm.iter().map(|&i| slots[i].take().unwrap()).collect();
+        let opts = SolveOptions::default();
+        let plan = Plan::new(&model, &[]);
+        let mut ctx = Ctx {
+            model: &model,
+            sc: Scratch::default(),
+            grad: Vec::new(),
+            natural: false,
+            deflate: Vec::new(),
+            deadline: None,
+            robust: false,
+            t0: Instant::now(),
+            tears: Vec::new(),
+            timed_out: false,
+            short_until: None,
+        };
+        let known = vec![false; model.vars.len()];
+        let mut out = Vec::new();
+        for b in plan.blocks.iter().filter(|b| b.eqs.len() > 1) {
+            let mut x = initial_values(&model, &opts);
+            let span = state_span(&model, &x, &known);
+            let mut rec = SweepOrder::default();
+            tearing_sweep(&mut ctx, b, &mut x, &known, 0, &span, &mut rec);
+            let eq = |i: usize| model.eqs[b.eqs[i] as usize].label.clone();
+            let var = |k: usize| model.vars[b.vars[k] as usize].name.clone();
+            out.push((rec.steps.iter().map(|&(i, k)| (eq(i), var(k))).collect(), rec.tears.iter().map(|&k| var(k)).collect(), rec.left.iter().map(|&i| eq(i)).collect()));
+        }
+        out.sort();
+        out
+    }
+
+    /// The robust start-up does not depend on the order in which the
+    /// equations are written: every arrangement of the script tears the same
+    /// variables and solves the same equation for the same unknown.
+    #[test]
+    fn tearing_sweep_does_not_depend_on_equation_order() {
+        // a ring of equations with three unknowns each: structurally
+        // symmetric, so every tear is a tie between equals; plus a
+        // temperature-pressure pair, where the kind of quantity decides
+        let src = "a*b = 1 + c\nb*c = 2 + d\nc*d = 3 + e\nd*e = 4 + f\ne*f = 5 + a\nf*a = 6 + b\n\
+                   T = 300 [K] + P/(1 [bar])*1 [K] + y; y*y = P/(1 [bar]) + 1; P = y*1 [bar] + 2 [bar]\n";
+        let n = compile(src, &CompileOptions::default()).eqs.len();
+        let orders: Vec<Vec<usize>> = vec![
+            (0..n).collect(),
+            (0..n).rev().collect(),
+            (0..n).filter(|i| i % 2 == 1).chain((0..n).filter(|i| i % 2 == 0)).collect(),
+            (0..n).map(|i| (i * 7 + 3) % n).collect::<Vec<_>>(),
+        ];
+        let first = sweeps(src, &orders[0]);
+        assert!(first.iter().any(|s| !s.1.is_empty()), "the example has no torn block");
+        for p in &orders[1..] {
+            let mut q = p.clone();
+            q.sort_unstable();
+            q.dedup();
+            if q.len() != n {
+                continue; // not a permutation for this n
+            }
+            assert_eq!(sweeps(src, p), first);
         }
     }
 }
