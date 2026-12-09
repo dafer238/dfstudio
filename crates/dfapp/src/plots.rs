@@ -102,7 +102,7 @@ impl PlotKind {
             PlotKind::Violin => "Density of columns (kernel estimate)",
             PlotKind::Contour => "z over a two-input table as contours or cells",
             PlotKind::Sankey => "Flows between nodes as bands (energy, exergy, mass, cost…)",
-            PlotKind::Composite => "Hot and cold composite curves, grand composite, pinch targets",
+            PlotKind::Composite => "Hot and cold composite curves, grand composite, pinch targets, and the chain of the cycle's heat exchangers",
             PlotKind::Psychro => "Humidity ratio against temperature with RH, wet-bulb, enthalpy and volume lines (CoolProp humid air)",
             PlotKind::Vle => "Bubble and dew curves of a binary mixture (CoolProp)",
         }
@@ -715,6 +715,8 @@ pub struct PlotInputs<'a> {
     /// `None`: the model units.
     pub unit_prefs: Option<&'a crate::units_ui::UnitPrefs>,
     pub script: &'a str,
+    /// Cycle diagram of the project (the heat exchangers of the T-Q chain).
+    pub cycle: Option<&'a crate::cycle::CycleDiagram>,
 }
 
 pub(crate) fn columns(src: Source, table: usize, inp: &PlotInputs) -> Vec<Column> {
@@ -1203,6 +1205,10 @@ fn inputs_sig(inp: &PlotInputs) -> u64 {
     du.sort();
     du.hash(&mut h);
     serde_json::to_string(&inp.unit_prefs).unwrap_or_default().hash(&mut h);
+    if let Some(d) = inp.cycle {
+        // the components and streams, not the view (pan, zoom)
+        serde_json::to_string(&(&d.comps, &d.links)).unwrap_or_default().hash(&mut h);
+    }
     h.finish()
 }
 
@@ -2752,7 +2758,7 @@ mod tests {
         let studies = StudiesUi::default();
         let du = HashMap::new();
         let hint = |tables: &[ParamTable], def: &PlotDef| {
-            let inp = PlotInputs { analysis: &a, tables, studies: &studies, display_units: &du, unit_prefs: None, script: "" };
+            let inp = PlotInputs { analysis: &a, tables, studies: &studies, display_units: &du, unit_prefs: None, script: "", cycle: None };
             parametric_hint(def, &inp)
         };
         let mut def = PlotDef::new("xy".into(), PlotKind::XY);
@@ -2781,7 +2787,7 @@ mod tests {
         let studies = StudiesUi::default();
         let du = HashMap::new();
         let script = include_str!("../../../examples/rankine.dfs");
-        let inp = PlotInputs { analysis: &a, tables: std::slice::from_ref(&table), studies: &studies, display_units: &du, unit_prefs: None, script };
+        let inp = PlotInputs { analysis: &a, tables: std::slice::from_ref(&table), studies: &studies, display_units: &du, unit_prefs: None, script, cycle: None };
         assert_eq!(detect_fluid(script).as_deref(), Some("Water"));
         let mut ui = PlotsUi::default();
 

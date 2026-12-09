@@ -47,7 +47,8 @@ mod tests {
             }
             let stem = t.name.replace(' ', "_");
             let studies = crate::studies_ui::StudiesUi::default();
-            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
+            let inp =
+                PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text, cycle: Some(&s.cycle) };
             let mut ui = PlotsUi::default();
             for (i, def) in s.plots.plots.iter().enumerate() {
                 if def.kind == PlotKind::Surface {
@@ -113,7 +114,8 @@ mod tests {
             }
             let stem = t.name.replace(' ', "_");
             let studies = crate::studies_ui::StudiesUi::default();
-            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
+            let inp =
+                PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text, cycle: Some(&s.cycle) };
             let mut ui = PlotsUi::default();
             let base = PlotStyle::preset(Preset::Ieee);
             let mut ps = s.plots.clone();
@@ -253,7 +255,8 @@ mod tests {
                 role: &role,
             };
             let book = crate::tables::collect(&src, opts.include());
-            let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
+            let inp =
+                PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text, cycle: Some(&s.cycle) };
             let mut ui = PlotsUi::default();
             let mut ps = s.plots.clone();
             ps.apply_style(st.clone(), true);
@@ -315,7 +318,7 @@ mod tests {
             let _ = table.solve_now(&a, &du);
         }
         let studies = crate::studies_ui::StudiesUi::default();
-        let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
+        let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text, cycle: Some(&s.cycle) };
         let mut ui = PlotsUi::default();
         for (_, kinds) in PlotKind::MENU {
             for &kind in kinds.iter().filter(|k| **k != PlotKind::Surface) {
