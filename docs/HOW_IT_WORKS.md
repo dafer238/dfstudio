@@ -349,7 +349,9 @@ start-up on, the first Newton runs of a block are limited to 60 iterations,
 so that a block that cannot be solved from its start values reaches it
 quickly; when the start values cannot even be evaluated, the run on the
 equations as written is also limited to 5 % of the time budget (at least
-0.5 s), since each of its iterations may be slow. Full-length Newton runs
+0.5 s), since each of its iterations may be slow. Both runs also stop when
+the time budget below is spent, since a block whose iterations are slow
+(functions with loops) would otherwise exceed it. Full-length Newton runs
 are tried last. The whole fallback has a time budget
 (`SolveOptions::robust_seconds`, 15 s, counted from the start of the solve;
 a block reached later gets at least 3 s): a model that cannot be solved
@@ -517,6 +519,14 @@ solution. Each row is reported as it finishes (the app fills the table row
 by row and shows the rows being solved, the state of the slowest one's
 solver, and a *Stop* button); once stopped, the rows not started are left
 unsolved. Each row's robust start-up has the project's time limit.
+
+When all rows are done, each row that did not converge is solved again
+from the solution of the nearest converged row (distance over the inputs,
+each scaled by its range in the table), in parallel, and the pass repeats
+while it converges new rows, three passes at most; a row is tried again only from a closer neighbour, so an infeasible region costs little more time. This
+matters for grids of two or more inputs: a chunk may begin far from the
+base point, or the row after a jump in the outer input may start far from
+the one before, while a neighbour across the grid is close.
 
 ### 7.2 Goal seek and parameter matching
 

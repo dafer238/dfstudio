@@ -6,6 +6,22 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Fixed
+- **Solve time limit honoured by Newton**: the first Newton runs of a block
+  now stop at the solve's time limit as the robust start-up does, so a model
+  (or a parametric row) that cannot be solved fails within about that limit.
+  A block with slow iterations (functions with loops, such as a pinch check
+  over a heat exchanger) could before run its 60 short Newton iterations
+  regardless: a failing row of a recompression cycle took 92 s with a 2 s
+  limit, and now takes 9 s.
+
+### Changed
+- **Parametric tables retry failed rows from their neighbours**: after all
+  rows are solved, each row that did not converge is solved again from the
+  solution of the nearest converged row (inputs scaled by their range), and
+  again (at most three passes, each from a closer neighbour) while this converges new rows. Two-input grids, whose parallel chunks
+  begin far from the base point, converge in regions they missed before.
+
 ## [1.8.2] - 2026-12-08
 
 ### Fixed
