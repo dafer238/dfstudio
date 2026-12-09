@@ -1111,6 +1111,14 @@ impl DfApp {
                 self.s.plots.apply_style(st, true);
             }
             Action::Restyle(part) => self.s.plots.apply_part(part),
+            Action::DiagramWidth(mm) => {
+                if let Some(a) = self.analysis.clone() {
+                    let inp = CycleInputs { analysis: &a, display_units: &self.units, unit_prefs: Some(&self.s.unit_prefs), script: &self.s.text };
+                    if let Some(s) = crate::cycle::diagram_scale_for_width(&self.s.cycle, &inp, crate::figplot::mm_to_pt(mm)) {
+                        self.s.export.diagram_scale = s;
+                    }
+                }
+            }
             Action::None => {}
         }
         if before != (self.s.plots.style.clone(), self.s.export.clone()) || action != Action::None {

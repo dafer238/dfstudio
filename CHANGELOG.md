@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-09
+
 ### Added
 - **Exchanger chain (T-Q)**: a view of the composite-curves plot that draws
   every heat exchanger of the cycle diagram on one duty axis, each in its
@@ -34,6 +36,18 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   each of labels and legend, pan, zoom, and the plot's data and settings,
   so that a finished plot is not changed by mistake; exporting and copying
   stay available. Locks are saved with the project.
+- **1.5-column figure width** in the export window for every journal
+  preset (IEEE and SciencePlots had only one and two columns), and the
+  one, one-and-a-half and two-column buttons for the cycle diagram too,
+  which set the scale that makes the figure that wide.
+
+### Changed
+- **Parametric tables retry failed rows from their neighbours**: after all
+  rows are solved, each row that did not converge is solved again from the
+  solution of the nearest converged row (inputs scaled by their range), and
+  again (at most three passes, each from a closer neighbour) while this
+  converges new rows. Two-input grids, whose parallel chunks begin far
+  from the base point, converge in regions they missed before.
 
 ### Fixed
 - **Exchanger chain no longer lags**: its profiles (a few hundred property
@@ -43,10 +57,6 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   does not recompute the chart.
 - **Decimals of the exchanger chain**: the *Decimals* setting applies to
   its labels (it had no effect in that view).
-- **Python scripts follow the legend position**: `ax.legend` gets the
-  style's position (it was always matplotlib's `best`).
-- **Screen legend of property diagrams** lists the same entries as the
-  exported figure.
 - **Solve time limit honoured by Newton**: the first Newton runs of a block
   now stop at the solve's time limit as the robust start-up does, so a model
   (or a parametric row) that cannot be solved fails within about that limit.
@@ -54,13 +64,12 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   over a heat exchanger) could before run its 60 short Newton iterations
   regardless: a failing row of a recompression cycle took 92 s with a 2 s
   limit, and now takes 9 s.
-
-### Changed
-- **Parametric tables retry failed rows from their neighbours**: after all
-  rows are solved, each row that did not converge is solved again from the
-  solution of the nearest converged row (inputs scaled by their range), and
-  again (at most three passes, each from a closer neighbour) while this converges new rows. Two-input grids, whose parallel chunks
-  begin far from the base point, converge in regions they missed before.
+- **Python scripts follow the legend position**: `ax.legend` gets the
+  style's position (it was always matplotlib's `best`).
+- **Screen legend of property diagrams** lists the same entries as the
+  exported figure.
+- **IEEE two-column width**: 181.9 mm (7.16 in, IEEE's page width), not
+  181 mm.
 
 ## [1.8.2] - 2026-12-08
 
@@ -860,7 +869,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.8.2...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/dafer238/dfstudio/compare/v1.8.2...v1.9.0
 [1.8.2]: https://github.com/dafer238/dfstudio/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/dafer238/dfstudio/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/dafer238/dfstudio/compare/v1.7.3...v1.8.0

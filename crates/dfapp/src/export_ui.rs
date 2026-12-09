@@ -88,6 +88,8 @@ pub enum Action {
     Preset(Preset),
     /// An aspect of the style changed: apply it to every series.
     Restyle(crate::plots::StylePart),
+    /// Scale the cycle diagram so that the figure is this wide (mm).
+    DiagramWidth(f32),
 }
 
 /// Plot settings shown in the window (per plot, not part of the style).
@@ -141,14 +143,33 @@ pub fn save(fig: &Figure, name: &str, format: Format, opts: &mut ExportOpts) -> 
     })
 }
 
-/// Size buttons of the style's publisher (widths in mm).
-fn widths(p: Preset) -> &'static [(&'static str, f32)] {
+/// IEEE figure widths: one column 3.5 in, two columns 7.16 in (IEEE Author
+/// Center, "Resolution and Size"); IEEE defines no 1.5-column width, so
+/// the one offered is midway between the two.
+const IEEE_1: f32 = 3.5 * 25.4;
+const IEEE_2: f32 = 7.16 * 25.4;
+
+/// Size buttons of the style's publisher: (label, width in mm, note).
+/// Elsevier "Artwork sizing": 90, 140 and 190 mm; Nature "Final
+/// submission": 89 mm, 120–136 mm (1.5 columns, where necessary) and 183
+/// mm; IEEE as above (the SciencePlots preset is sized as IEEE).
+fn widths(p: Preset) -> &'static [(&'static str, f32, &'static str)] {
     match p {
-        Preset::Ieee | Preset::Science => &[("1 column", 88.9), ("2 columns", 181.0)],
-        Preset::Nature => &[("1 column", 89.0), ("1.5 columns", 120.0), ("2 columns", 183.0)],
-        Preset::Elsevier => &[("1 column", 90.0), ("1.5 columns", 140.0), ("2 columns", 190.0)],
-        Preset::Presentation => &[("Half slide", 160.0), ("Full slide", 300.0)],
-        Preset::Classic => &[("Small", 90.0), ("Medium", 120.0), ("Large", 180.0)],
+        Preset::Ieee | Preset::Science => &[
+            ("1 column", IEEE_1, "IEEE one column, 3.5 in"),
+            ("1.5 columns", 0.5 * (IEEE_1 + IEEE_2), "IEEE defines only one and two columns: this is midway (5.33 in), for a figure set across the page"),
+            ("2 columns", IEEE_2, "IEEE two columns (page width), 7.16 in"),
+        ],
+        Preset::Nature => &[
+            ("1 column", 89.0, "Nature single column"),
+            ("1.5 columns", 120.0, "Nature column-and-a-half, where necessary (120 to 136 mm)"),
+            ("2 columns", 183.0, "Nature double column"),
+        ],
+        Preset::Elsevier => {
+            &[("1 column", 90.0, "Elsevier single column"), ("1.5 columns", 140.0, "Elsevier 1.5 column"), ("2 columns", 190.0, "Elsevier double column (full width)")]
+        }
+        Preset::Presentation => &[("Half slide", 160.0, ""), ("Full slide", 300.0, "")],
+        Preset::Classic => &[("Small", 90.0, ""), ("Medium", 120.0, ""), ("Large", 180.0, "")],
     }
 }
 
@@ -231,8 +252,9 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
             ui.end_row();
             ui.label("");
             ui.horizontal_wrapped(|ui| {
-                for (label, mm) in widths(style.preset) {
-                    if ui.small_button(*label).on_hover_text(format!("{mm} mm wide, height 3/4 of the width")).clicked() {
+                for (label, mm, note) in widths(style.preset) {
+                    let sep = if note.is_empty() { "" } else { ": " };
+                    if ui.small_button(*label).on_hover_text(format!("{mm:.1} mm wide, height 3/4 of the width{sep}{note}")).clicked() {
                         style.width_mm = *mm;
                         style.height_mm = (mm * 0.75 * 10.0).round() / 10.0;
                     }
@@ -251,6 +273,18 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
             {
                 opts.diagram_scale = pct / 100.0;
             }
+            ui.end_row();
+            // the column widths of the style's journal: the scale that
+            // makes the figure that wide (text scales with it)
+            ui.label("");
+            ui.horizontal_wrapped(|ui| {
+                for (label, mm, note) in widths(style.preset) {
+                    let sep = if note.is_empty() { "" } else { ": " };
+                    if ui.small_button(*label).on_hover_text(format!("Scale the diagram to {mm:.1} mm wide{sep}{note}")).clicked() {
+                        action = Action::DiagramWidth(*mm);
+                    }
+                }
+            });
             ui.end_row();
         }
         if matches!(w.target, Target::Plot(_)) {
@@ -531,6 +565,22 @@ fn preview(ui: &mut egui::Ui, w: &mut ExportWindow, fig: Option<&Figure>) {
 #[cfg(test)]
 mod tests {
     use super::parse_limit;
+
+    /// Every journal preset offers one, one and a half and two columns, at
+    /// the publishers' widths.
+    #[test]
+    fn column_widths() {
+        use crate::plotstyle::Preset;
+        let mm = |p: Preset| super::widths(p).iter().map(|w| (w.0, (w.1 * 10.0).round() / 10.0)).collect::<Vec<_>>();
+        assert_eq!(mm(Preset::Ieee), [("1 column", 88.9), ("1.5 columns", 135.4), ("2 columns", 181.9)]);
+        assert_eq!(mm(Preset::Science), mm(Preset::Ieee));
+        assert_eq!(mm(Preset::Nature), [("1 column", 89.0), ("1.5 columns", 120.0), ("2 columns", 183.0)]);
+        assert_eq!(mm(Preset::Elsevier), [("1 column", 90.0), ("1.5 columns", 140.0), ("2 columns", 190.0)]);
+        // each preset starts at its one-column width
+        for p in [Preset::Ieee, Preset::Science, Preset::Nature, Preset::Elsevier] {
+            assert!((crate::plotstyle::PlotStyle::preset(p).width_mm - super::widths(p)[0].1).abs() < 0.05, "{p:?}");
+        }
+    }
 
     #[test]
     fn limits_as_typed() {

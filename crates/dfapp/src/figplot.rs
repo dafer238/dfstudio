@@ -1382,6 +1382,24 @@ mod tests {
         assert!((text(&fig, "Note").1 - 1.5 * text(&render(&spec, &st1, 240.0, 180.0), "Note").1).abs() < 1e-3);
     }
 
+    /// A figure exported at a column width has that size: the PDF page in
+    /// points, the PNG in pixels at its resolution (with pHYs).
+    #[test]
+    fn exported_sizes_match_the_width() {
+        use crate::figure::{encode, Format};
+        let spec = PlotSpec { series: vec![SeriesSpec::line(vec![[0.0, 0.0], [1.0, 1.0]], [0, 0, 0], 1.0)], ..Default::default() };
+        let st = PlotStyle::default();
+        for mm in [88.9f32, 135.4, 181.9, 90.0, 140.0, 190.0, 89.0, 120.0, 183.0] {
+            let (w, h) = (mm_to_pt(mm), mm_to_pt(0.75 * mm));
+            let fig = render(&spec, &st, w, h);
+            let pdf = String::from_utf8_lossy(&encode(&fig, Format::Pdf, 600.0, "t").unwrap()).to_string();
+            assert!(pdf.contains(&format!("/MediaBox [0 0 {w:.2} {h:.2}]")), "{mm} mm");
+            let png = encode(&fig, Format::Png, 150.0, "t").unwrap();
+            let px = u32::from_be_bytes(png[16..20].try_into().unwrap());
+            assert!((px as f32 - mm / 25.4 * 150.0).abs() <= 1.0, "{mm} mm: {px} px");
+        }
+    }
+
     #[test]
     fn nice_ticks_like_matplotlib() {
         let a = linear_axis(0.0, 1.0, 5, true);
