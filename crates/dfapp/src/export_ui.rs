@@ -90,6 +90,10 @@ pub enum Action {
     Restyle(crate::plots::StylePart),
     /// Scale the cycle diagram so that the figure is this wide (mm).
     DiagramWidth(f32),
+    /// The plot drops its own style for the shared one.
+    SharedStyle,
+    /// The plot's style becomes the shared style of every plot.
+    AllPlots,
 }
 
 /// Plot settings shown in the window (per plot, not part of the style).
@@ -109,11 +113,16 @@ pub struct ExportWindow {
     pub y2: bool,
     /// Limits as typed (`None`: not read from the settings yet).
     lim_text: Option<[String; 9]>,
+    /// The plot has a style of its own (set by the caller).
+    pub own_style: bool,
+    /// The window edits the shared style (View > Plot style > Customize),
+    /// not the plot's own.
+    pub shared: bool,
 }
 
 impl ExportWindow {
     pub fn new(target: Target, name: String) -> Self {
-        ExportWindow { target, name, open: true, tex: None, shown: None, msg: String::new(), y2: false, lim_text: None }
+        ExportWindow { target, name, open: true, tex: None, shown: None, msg: String::new(), y2: false, lim_text: None, own_style: false, shared: false }
     }
 }
 
@@ -303,8 +312,37 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
         return action;
     }
     ui.add_space(4.0);
-    ui.strong("Style");
-    ui.label(RichText::new("Shared by every plot and shown in the Plots tab (View > Plot style).").small().weak());
+    if matches!(w.target, Target::Plot(_)) && !w.shared {
+        ui.horizontal(|ui| {
+            ui.strong("Style of this plot");
+            if ui
+                .add_enabled(w.own_style, egui::Button::new("Use shared").small())
+                .on_hover_text("Drop this plot's own style: it follows View > Plot style again, like the other plots")
+                .clicked()
+            {
+                action = Action::SharedStyle;
+            }
+            if ui
+                .small_button("Apply to all plots")
+                .on_hover_text("Make this style the shared one (View > Plot style) and use it in every plot, dropping their own styles")
+                .clicked()
+            {
+                action = Action::AllPlots;
+            }
+        });
+        ui.label(
+            RichText::new(if w.own_style {
+                "Its own: changes here apply to this plot only, on screen and exported."
+            } else {
+                "Shared (View > Plot style) until you change something here: then this plot keeps its own copy, and the other plots are left as they are."
+            })
+            .small()
+            .weak(),
+        );
+    } else {
+        ui.strong("Style");
+        ui.label(RichText::new("Shared by the plots without a style of their own (View > Plot style).").small().weak());
+    }
     egui::Grid::new("style_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
         ui.label("Preset");
         egui::ComboBox::from_id_salt("exp_preset")
@@ -318,7 +356,11 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
                 }
             })
             .response
-            .on_hover_text("Applies the preset's colours, lines and markers to every series of every plot");
+            .on_hover_text(if matches!(w.target, Target::Plot(_)) && !w.shared {
+                "Applies the preset's size, fonts, colours, lines and markers to this plot and its series"
+            } else {
+                "Applies the preset's colours, lines and markers to every series of the plots that use the shared style"
+            });
         ui.end_row();
         ui.label("Colours");
         egui::ComboBox::from_id_salt("exp_pal").width(190.0).selected_text(style.palette.label()).show_ui(ui, |ui| {

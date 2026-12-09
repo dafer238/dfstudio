@@ -868,6 +868,16 @@ series are kept. *Dark plot background* inverts the background and text;
 and mirrored ticks, grid, legend position and frame, figure size) can be
 changed. The style is saved with the project.
 
+**A plot's own style.** The export window of a plot (its **Export…**
+button) edits that plot only: the first change there (size, font size,
+label size, legend, colours, preset...) gives the plot its own copy of the
+style, used for it on screen, in exported and copied figures, in the report
+and in its Python script, and saved with the project. The other plots keep
+the shared style, and *View > Plot style* no longer changes this one.
+**Use shared** drops the plot's own style; **Apply to all plots** makes it
+the shared style of every plot. *View > Plot style > Customize…* edits the
+shared style.
+
 **Exporting a figure.** The **Export…** button of a plot, of the cycle
 diagram (Diagram settings panel) and of each component chart (T-s, T-Q and
 energy-chain charts in the Components sub-tab) opens a window with a live

@@ -6,6 +6,16 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Changed
+- **Export settings per plot**: changes in a plot's export window (size,
+  fonts, label and legend sizes, colours, lines, markers, ticks, grid,
+  preset) apply to that plot only. The plot keeps its own style, on screen,
+  in exported and copied figures, in the report and in its Python script,
+  and saves it with the project; the other plots keep the shared style
+  (*View > Plot style*). **Use shared** and **Apply to all plots** in the
+  export window undo or spread it. Projects from earlier versions open with
+  every plot in the shared style.
+
 ## [1.9.0] - 2026-12-09
 
 ### Added
