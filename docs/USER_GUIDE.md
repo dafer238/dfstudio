@@ -944,6 +944,28 @@ puts every moved label of the plot back in its automatic place. Moved
 labels and the legend are saved with the project and used in exported
 figures and Python scripts (`loc`/`bbox_to_anchor` of `ax.legend`).
 
+**Locking a plot.** The **Lock** menu next to *Export…* and *Copy* keeps a
+finished plot from being changed by mistake; exporting and copying stay
+available. *Lock all* locks everything at once; each part can also be
+locked on its own:
+
+* *Labels and legend*: they can no longer be dragged, and *Reset labels*
+  and a new *Legend* position in the style leave them where they are.
+* *Pan*: dragging and scrolling no longer move the view (or turn a 3D
+  plot).
+* *Zoom*: Ctrl + scroll, pinch, box zoom (right-button drag) and dragging
+  an axis no longer zoom (a 3D plot's scroll no longer zooms). With both
+  pan and zoom locked, double-click no longer resets the view, so the
+  region shown, and exported with *As zoomed on screen*, stays as it was.
+* *Data and settings*: the plot's side panel is greyed out, the export
+  window no longer offers its grid and legend, clicking a legend entry no
+  longer hides a series, choosing a style preset leaves its series' colours,
+  lines and markers as they are, and the plot cannot be deleted.
+
+The button reads *Lock*, *Partly locked* or *Locked*. The locks are saved
+with the project; a copy made with *copy* in the plot list starts
+unlocked.
+
 **Text in PDF and SVG.** Text is drawn as the shapes of the glyphs of the
 bundled Liberation fonts, so a figure looks the same in every viewer,
 whatever fonts are installed where it is opened, and the same as the PNG.

@@ -224,9 +224,10 @@ fn bounds(spec: &PlotSpec) -> Option<[f64; 4]> {
     b[0].is_finite().then_some(b)
 }
 
-/// Draw a chart; returns the visible region (x0, x1, y0, y1) in data units,
+/// Draw a chart, with pan, zoom and dragging the labels and the legend as
+/// `lock` allows; returns the visible region (x0, x1, y0, y1) in data units,
 /// for the export of the zoomed view.
-pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> Option<[f64; 4]> {
+pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle, lock: crate::plots::PlotLock) -> Option<[f64; 4]> {
     if !spec.title.is_empty() {
         // titles are prose ("Energy flows [kW]"), not variable names
         ui.vertical_centered(|ui| ui.heading(&spec.title));
@@ -294,7 +295,7 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
                     plot = plot.grid_color(base.gamma_multiply(style.grid_alpha.clamp(0.0, 1.0)));
                 }
             }
-            plot.show(ui, |pu| pu.pointer_coordinate())
+            lock.view(plot).show(ui, |pu| pu.pointer_coordinate())
         })
         .inner;
     let t = r.transform;
@@ -421,12 +422,12 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
         }
     }
     // a dragged text: its new centre in data units, for the caller
-    for (rect, key) in drag_rects {
+    for (rect, key) in drag_rects.into_iter().filter(|_| !lock.labels) {
         drag_text(ui, id, key, rect, &t, lx, ly);
     }
     if let Some(bx) = legend(ui, &painter, frame, spec, style) {
         // the legend of a chart with axes can be dragged
-        if !frameless {
+        if !frameless && !lock.labels {
             drag_legend(ui, id, frame, bx);
         }
     }

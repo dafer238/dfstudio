@@ -30,6 +30,10 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   Outside.
 - **Legend size and label size** sliders in the plot style (0.5 to 2 ×),
   on screen, in exported figures and in Python scripts.
+- **Lock menu for plots**, next to Export and Copy: lock everything, or
+  each of labels and legend, pan, zoom, and the plot's data and settings,
+  so that a finished plot is not changed by mistake; exporting and copying
+  stay available. Locks are saved with the project.
 
 ### Fixed
 - **Exchanger chain no longer lags**: its profiles (a few hundred property
