@@ -877,6 +877,27 @@ editable picture) and **PNG** and **JPEG** (raster, at the chosen
 resolution, 600 dpi by default, stored in the file). *Zoomed region* exports
 the part of the plot shown on screen instead of the whole data range. The
 format, resolution and last folder are remembered between exports.
+
+**Figure width.** The *Size* of a plot or chart (width × height in mm) has
+buttons for the column widths of the style's journal, each setting the
+height to 3/4 of the width; the cycle diagram, which is exported at a
+*Scale*, has the same buttons, which set the scale that makes the figure
+that wide (its text scales with it). The widths follow the publishers'
+artwork guidelines:
+
+| Preset | 1 column | 1.5 columns | 2 columns |
+|---|---|---|---|
+| IEEE, Science (SciencePlots) | 88.9 mm (3.5 in) | 135.4 mm (5.33 in)* | 181.9 mm (7.16 in) |
+| Nature | 89 mm | 120 mm (120 to 136 mm allowed) | 183 mm |
+| Elsevier | 90 mm | 140 mm | 190 mm |
+
+\* IEEE defines only one-column and two-column (page-wide) figures
+(IEEE Author Center, *Resolution and Size*); the 1.5-column width offered is
+midway between them, for a figure set across the page that need not fill
+it. Sources: Elsevier, *Artwork sizing*; Nature, *Final submission* and
+*Nature final artwork* guide. The PDF page of an exported figure is exactly
+the width and height set, in points (1 mm = 72/25.4 pt), and a PNG or JPEG
+is that size at its resolution.
 **Copy** puts the figure on the clipboard: on Windows as a vector picture
 (EMF) together with PNG, SVG and a bitmap, so Office, Inkscape and image
 editors each take the best one; on macOS and Linux as an image. The same

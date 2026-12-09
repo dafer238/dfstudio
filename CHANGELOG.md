@@ -7,6 +7,10 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 ## [Unreleased]
 
 ### Added
+- **1.5-column figure width** in the export window for every journal
+  preset (IEEE and SciencePlots had only one and two columns), and the
+  one, one-and-a-half and two-column buttons for the cycle diagram too,
+  which set the scale that makes the figure that wide.
 - **Exchanger chain (T-Q)**: a view of the composite-curves plot that draws
   every heat exchanger of the cycle diagram on one duty axis, each in its
   own interval with its own hot and cold profiles, ordered by cold-side
@@ -36,6 +40,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   stay available. Locks are saved with the project.
 
 ### Fixed
+- **IEEE two-column width**: 181.9 mm (7.16 in, IEEE's page width), not
+  181 mm.
 - **Exchanger chain no longer lags**: its profiles (a few hundred property
   calls per exchanger) and the composite curves are computed once per
   solution and cycle diagram, and a plot's chart once per change, instead

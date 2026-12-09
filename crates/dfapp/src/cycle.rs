@@ -2930,6 +2930,25 @@ pub fn diagram_figure(d: &CycleDiagram, inp: &CycleInputs, scale: f32) -> Option
     Some(fig)
 }
 
+/// The scale at which [`diagram_figure`] is `w` points wide (text scales
+/// with the drawing; the unit legend may not, hence a few secant steps).
+pub fn diagram_scale_for_width(d: &CycleDiagram, inp: &CycleInputs, w: f32) -> Option<f32> {
+    let width = |s: f32| diagram_figure(d, inp, s).map(|f| f.w - w);
+    let (mut s0, mut f0) = (1.0f32, width(1.0)?);
+    // first guess: the drawing scales, its 6 pt margins do not
+    let mut s1 = (w - 12.0) / (f0 + w - 12.0) * s0;
+    for _ in 0..6 {
+        let s = s1.clamp(0.2, 5.0);
+        let f1 = width(s)?;
+        if f1.abs() < 0.05 || (f1 - f0).abs() < 1e-6 {
+            return Some(s);
+        }
+        let next = s - f1 * (s - s0) / (f1 - f0);
+        (s0, f0, s1) = (s, f1, next);
+    }
+    Some(s1.clamp(0.2, 5.0))
+}
+
 pub fn report_pdf(d: &CycleDiagram, inp: &CycleInputs) -> Vec<u8> {
     // A4 landscape; A3 for larger flowsheets so stream labels stay legible
     let (pw, ph) = if d.links.len() > 8 || d.comps.len() > 10 { (1190.55f32, 841.89f32) } else { (842.0f32, 595.0f32) };
@@ -3059,6 +3078,35 @@ fn pdf_page_hack(pdf: &mut Pdf) -> &mut pdf::Page {
 mod tests {
     use super::*;
     use crate::analysis::{run, Request};
+
+    /// The diagram exported at a column width is that wide, on every
+    /// template (with and without stream values).
+    #[test]
+    fn diagram_at_column_widths() {
+        let mut checked = 0;
+        for t in crate::templates::ALL.iter() {
+            let d = (t.diagram)();
+            if d.comps.is_empty() {
+                continue;
+            }
+            for solve in [false, true] {
+                let a = run(Request { gen: 1, text: t.script.to_string(), opts: Default::default(), solve, solve_opts: Default::default(), warm: None, init: Default::default() });
+                let du = HashMap::new();
+                let inp = CycleInputs { analysis: &a, display_units: &du, unit_prefs: None, script: t.script };
+                for mm in [88.9f32, 135.4, 181.9] {
+                    let w = crate::figplot::mm_to_pt(mm);
+                    let Some(s) = diagram_scale_for_width(&d, &inp, w) else { continue };
+                    if !(0.2..5.0).contains(&s) {
+                        continue; // outside the scales offered
+                    }
+                    let f = diagram_figure(&d, &inp, s).unwrap();
+                    assert!((f.w - w).abs() < 0.3, "{} {mm} mm: {} pt at scale {s}", t.name, f.w);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 12, "{checked}");
+    }
 
     /// Rankine flowsheet used by the tests and the documentation.
     pub fn rankine_diagram() -> CycleDiagram {

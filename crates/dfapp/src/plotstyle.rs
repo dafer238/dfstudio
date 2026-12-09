@@ -5,8 +5,10 @@
 //! size, ticks, figure size).
 //!
 //! Figure sizes follow the publishers' artwork guidelines: IEEE one column
-//! 3.5 in (88.9 mm); Elsevier one column 90 mm, 1.5 columns 140 mm, two
-//! columns 190 mm; Nature one column 89 mm, two columns 183 mm. Paul Tol's
+//! 3.5 in (88.9 mm), two columns 7.16 in (181.9 mm), no 1.5 columns;
+//! Elsevier one column 90 mm, 1.5 columns 140 mm, two columns 190 mm;
+//! Nature one column 89 mm, 1.5 columns 120–136 mm, two columns 183 mm
+//! (see `export_ui::widths`). Paul Tol's
 //! colour schemes (Tol, 2021, "Colour Schemes", SRON/EPS/TN/09-002) and the
 //! Okabe & Ito (2008) palette remain distinguishable with colour-vision
 //! deficiencies.
@@ -40,10 +42,10 @@ impl Preset {
     pub fn hint(self) -> &'static str {
         match self {
             Preset::Ieee => {
-                "Times 8 pt, one column 88.9 mm (3.5 in); black, red, blue, green with solid, dashed, dotted and dash-dot lines so curves stay apart in greyscale print"
+                "Times 8 pt, one column 88.9 mm (3.5 in; two columns 181.9 mm, 7.16 in); black, red, blue, green with solid, dashed, dotted and dash-dot lines so curves stay apart in greyscale print"
             }
             Preset::Science => "Serif 9 pt, 88.9 × 66.7 mm; SciencePlots colours; ticks inside on all four sides",
-            Preset::Nature => "Sans serif 7 pt, one column 89 mm",
+            Preset::Nature => "Sans serif 7 pt, one column 89 mm (1.5 columns 120 to 136 mm, two 183 mm)",
             Preset::Elsevier => "Arial 8 pt, one column 90 mm (1.5 columns 140 mm, two 190 mm); Paul Tol's bright colours",
             Preset::Presentation => "Sans serif 14 pt, thick lines, 160 × 100 mm, grid",
             Preset::Classic => "Okabe–Ito colours, grid, the look of DeltaF Studio 1.5",
