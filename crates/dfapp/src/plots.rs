@@ -624,6 +624,11 @@ pub struct PlotDef {
     /// What can no longer be changed on the plot (the Lock menu).
     #[serde(default, skip_serializing_if = "PlotLock::is_open")]
     pub lock: PlotLock,
+    /// The plot's own style, set in its export window (size, fonts, label
+    /// sizes...); `None`: the shared style of View > Plot style (absent
+    /// in older files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<PlotStyle>,
 }
 
 /// Locks of a plot, set in the Lock menu by its Export and Copy buttons:
@@ -736,6 +741,17 @@ impl PlotDef {
             legend_at: None,
             text_at: Default::default(),
             lock: PlotLock::default(),
+            style: None,
+        }
+    }
+    /// The style the plot is drawn and exported in: its own, else `shared`.
+    pub fn style_or<'a>(&'a self, shared: &'a PlotStyle) -> &'a PlotStyle {
+        self.style.as_ref().unwrap_or(shared)
+    }
+    /// Give every series the look of its place in `st`'s cycles.
+    pub fn restyle_all(&mut self, st: &PlotStyle) {
+        for (k, s) in self.series.iter_mut().enumerate() {
+            s.restyle(k, st);
         }
     }
     /// Whether a label was moved by hand.
@@ -797,7 +813,8 @@ impl PlotsState {
     /// Apply one changed aspect of the style to every series.
     pub fn apply_part(&mut self, part: StylePart) {
         let st = self.style.clone();
-        for p in &mut self.plots {
+        // a plot with its own style keeps it
+        for p in self.plots.iter_mut().filter(|p| p.style.is_none()) {
             if part == StylePart::LegendPlace {
                 if !p.lock.labels {
                     p.legend_at = None;
@@ -814,10 +831,8 @@ impl PlotsState {
     }
 
     pub fn apply_style(&mut self, st: PlotStyle, grid: bool) {
-        for p in self.plots.iter_mut().filter(|p| !p.lock.data) {
-            for (k, s) in p.series.iter_mut().enumerate() {
-                s.restyle(k, &st);
-            }
+        for p in self.plots.iter_mut().filter(|p| !p.lock.data && p.style.is_none()) {
+            p.restyle_all(&st);
             if grid {
                 p.grid = st.grid;
             }
@@ -1488,6 +1503,8 @@ impl PlotsUi {
             ui.centered_and_justified(|ui| ui.label("Add a plot with the buttons on the left."));
             return;
         };
+        let own = def.style.clone();
+        let style: &PlotStyle = own.as_ref().unwrap_or(style);
         // a panel of its own gives the plot a margin from the side panel's
         // divider: egui_plot draws the y-axis label a quarter of a line
         // outside the plot rectangle, onto the divider when there is none
@@ -1508,7 +1525,12 @@ impl PlotsUi {
                     }
                 }
                 def.lock.menu(ui);
-                ui.label(RichText::new(format!("Style: {}", style.preset.label())).weak().small()).on_hover_text("View > Plot style");
+                if own.is_some() {
+                    ui.label(RichText::new(format!("Style: {} (this plot's own)", style.preset.label())).weak().small())
+                        .on_hover_text("Set in this plot's export window; View > Plot style changes the other plots");
+                } else {
+                    ui.label(RichText::new(format!("Style: {}", style.preset.label())).weak().small()).on_hover_text("View > Plot style");
+                }
             });
             // the plot on the style's background, with matching text and axes
             let ink = style.ink();
@@ -1631,10 +1653,10 @@ impl PlotsUi {
             st.plots.remove(i);
             st.sel = st.sel.min(st.plots.len().saturating_sub(1));
         }
-        let style = st.style.clone();
         let Some(def) = st.plots.get_mut(st.sel) else {
             return;
         };
+        let style = def.style_or(&st.style).clone();
         ui.separator();
         if def.lock.data {
             ui.label(RichText::new("Data and settings locked (Lock menu above the plot).").small().weak());
@@ -2996,6 +3018,39 @@ fn draw3d(painter: egui::Painter, rect: egui::Rect, data: &[[f64; 3]], labels: &
 mod tests {
     use super::*;
     use crate::analysis::{run, Request};
+
+    /// A plot with its own style keeps it when the shared style changes,
+    /// saves it with the project, and files without it read as shared.
+    #[test]
+    fn own_plot_style() {
+        let mut st = PlotsState::default();
+        let mut a = PlotDef::new("A".into(), PlotKind::XY);
+        a.series.push(Series::new("x", 0));
+        let mut b = a.clone();
+        b.name = "B".into();
+        let mut own = PlotStyle::preset(crate::plotstyle::Preset::Nature);
+        own.label_scale = 1.7;
+        own.line_pt = 2.5;
+        b.style = Some(own.clone());
+        b.restyle_all(&own);
+        st.plots = vec![a, b];
+        let mut shared = PlotStyle::preset(crate::plotstyle::Preset::Ieee);
+        shared.label_scale = 0.6;
+        shared.line_pt = 0.75;
+        st.apply_style(shared.clone(), true);
+        st.style.line_pt = 1.25;
+        st.apply_part(StylePart::Widths);
+        assert_eq!(st.plots[0].style_or(&st.style).label_scale, 0.6);
+        assert_eq!(st.plots[0].series[0].width, 1.25);
+        assert_eq!(st.plots[1].style_or(&st.style), &own);
+        assert_eq!(st.plots[1].series[0].width, 2.5);
+        let json = serde_json::to_string(&st.plots).unwrap();
+        let back: Vec<PlotDef> = serde_json::from_str(&json).unwrap();
+        assert!(back[0].style.is_none());
+        assert_eq!(back[1].style.as_ref(), Some(&own));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v[0].get("style").is_none(), "nothing written for a shared-style plot");
+    }
 
     fn rankine() -> Analysis {
         run(Request {

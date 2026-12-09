@@ -1025,6 +1025,12 @@ impl DfApp {
 
     /// Build a figure with the current style and export settings.
     fn build_figure(&mut self, t: &crate::export_ui::Target) -> Option<crate::figure::Figure> {
+        self.build_figure_in(t, false)
+    }
+
+    /// Build a figure; `shared`: a plot in the shared style even if it has
+    /// one of its own (the shared style being edited).
+    fn build_figure_in(&mut self, t: &crate::export_ui::Target, shared: bool) -> Option<crate::figure::Figure> {
         use crate::export_ui::Target;
         use crate::figplot::{mm_to_pt, render};
         let a = self.analysis.clone()?;
@@ -1041,7 +1047,7 @@ impl DfApp {
                     script: &self.s.text,
                     cycle: Some(&self.s.cycle),
                 };
-                let st = &self.s.plots.style;
+                let st = if shared { &self.s.plots.style } else { def.style_or(&self.s.plots.style) };
                 let mut spec = self.plots.spec(&def, &inp, st, self.s.export.zoomed)?;
                 spec.limits = self.s.export.limits.get(&self.figure_name(t)).copied().unwrap_or_default();
                 spec.steps = self.s.export.steps.get(&self.figure_name(t)).copied().unwrap_or_default();
@@ -1086,7 +1092,7 @@ impl DfApp {
     fn figure_window(&mut self, ctx: &egui::Context) {
         use crate::export_ui::{Action, PlotFlags, Target};
         let Some(mut w) = self.fig_export.take() else { return };
-        let fig = self.build_figure(&w.target);
+        let fig = self.build_figure_in(&w.target, w.shared);
         w.y2 = match w.target {
             Target::Plot(i) => self.s.plots.plots.get(i).is_some_and(|p| p.kind == crate::plots::PlotKind::XY && p.series.iter().any(|s| s.y2)),
             _ => false,
@@ -1096,21 +1102,84 @@ impl DfApp {
             Target::Plot(i) => self.s.plots.plots.get(i).filter(|p| !p.lock.data).map(|p| PlotFlags { grid: p.grid, legend: p.legend }),
             _ => None,
         };
-        let before = (self.s.plots.style.clone(), self.s.export.clone());
-        let action = crate::export_ui::show(ctx, &mut w, fig.as_ref(), &mut self.s.export, &mut self.s.plots.style, flags.as_mut());
+        // a plot is exported in its own style: the window edits a copy, kept
+        // as the plot's own once changed; charts of components and the cycle
+        // diagram use the shared style
+        let plot = match w.target {
+            Target::Plot(i) if i < self.s.plots.plots.len() && !w.shared => Some(i),
+            _ => None,
+        };
+        let shared = self.s.plots.style.clone();
+        let mut style = match plot {
+            Some(i) => self.s.plots.plots[i].style_or(&shared).clone(),
+            None => shared.clone(),
+        };
+        w.own_style = plot.is_some_and(|i| self.s.plots.plots[i].style.is_some());
+        let before = (style.clone(), self.s.export.clone());
+        let action = crate::export_ui::show(ctx, &mut w, fig.as_ref(), &mut self.s.export, &mut style, flags.as_mut());
         if let (Target::Plot(i), Some(f)) = (&w.target, flags) {
             if let Some(p) = self.s.plots.plots.get_mut(*i) {
                 p.grid = f.grid;
                 p.legend = f.legend;
             }
         }
-        match action {
-            Action::Preset(p) => {
-                let mut st = crate::plotstyle::PlotStyle::preset(p);
-                st.dark = self.s.plots.style.dark;
-                self.s.plots.apply_style(st, true);
+        match plot {
+            Some(i) => {
+                let p = &mut self.s.plots.plots[i];
+                if style != before.0 {
+                    p.style = Some(style.clone());
+                }
+                match action {
+                    Action::Preset(pr) => {
+                        let mut st = crate::plotstyle::PlotStyle::preset(pr);
+                        st.dark = style.dark;
+                        if !p.lock.data {
+                            p.restyle_all(&st);
+                            p.grid = st.grid;
+                        }
+                        p.style = Some(st);
+                    }
+                    Action::Restyle(part) => {
+                        if part == crate::plots::StylePart::LegendPlace {
+                            if !p.lock.labels {
+                                p.legend_at = None;
+                            }
+                        } else if !p.lock.data {
+                            for (k, s) in p.series.iter_mut().enumerate() {
+                                s.restyle_part(k, &style, part);
+                            }
+                        }
+                    }
+                    Action::SharedStyle => {
+                        p.style = None;
+                        if !p.lock.data {
+                            p.restyle_all(&shared);
+                        }
+                    }
+                    Action::AllPlots => {
+                        for q in &mut self.s.plots.plots {
+                            q.style = None;
+                        }
+                        self.s.plots.apply_style(style.clone(), false);
+                    }
+                    _ => {}
+                }
             }
-            Action::Restyle(part) => self.s.plots.apply_part(part),
+            None => {
+                self.s.plots.style = style.clone();
+                match action {
+                    Action::Preset(p) => {
+                        let mut st = crate::plotstyle::PlotStyle::preset(p);
+                        st.dark = self.s.plots.style.dark;
+                        self.s.plots.apply_style(st, true);
+                    }
+                    Action::Restyle(part) => self.s.plots.apply_part(part),
+                    _ => {}
+                }
+            }
+        }
+        match action {
+            Action::Preset(_) | Action::Restyle(_) | Action::SharedStyle | Action::AllPlots => {}
             Action::DiagramWidth(mm) => {
                 if let Some(a) = self.analysis.clone() {
                     let inp = CycleInputs { analysis: &a, display_units: &self.units, unit_prefs: Some(&self.s.unit_prefs), script: &self.s.text };
@@ -1121,7 +1190,7 @@ impl DfApp {
             }
             Action::None => {}
         }
-        if before != (self.s.plots.style.clone(), self.s.export.clone()) || action != Action::None {
+        if before != (style, self.s.export.clone()) || action != Action::None {
             ctx.request_repaint();
         }
         if w.open {
@@ -1132,7 +1201,9 @@ impl DfApp {
     /// View > Plot style.
     fn plot_style_menu(&mut self, ui: &mut egui::Ui) {
         use crate::plotstyle::{PlotStyle, Preset};
-        ui.label(egui::RichText::new("Colours, lines, markers and fonts of every plot, on screen and exported").small().weak());
+        ui.label(
+            egui::RichText::new("Colours, lines, markers and fonts of every plot, on screen and exported; a plot given its own style in its export window keeps it").small().weak(),
+        );
         for p in Preset::ALL {
             if ui.radio(self.s.plots.style.preset == p, p.label()).on_hover_text(p.hint()).clicked() {
                 let mut st = PlotStyle::preset(p);
@@ -1146,7 +1217,10 @@ impl DfApp {
             let t = self.current_figure().or_else(|| (!self.s.plots.plots.is_empty()).then_some(crate::export_ui::Target::Plot(self.s.plots.sel)));
             if let Some(t) = t {
                 let name = self.figure_name(&t);
-                self.fig_export = Some(crate::export_ui::ExportWindow::new(t, name));
+                let mut w = crate::export_ui::ExportWindow::new(t, name);
+                // the shared style, shown on the current figure
+                w.shared = true;
+                self.fig_export = Some(w);
             } else {
                 self.status = "Add a plot first (Plots tab)".into();
             }
@@ -1263,8 +1337,10 @@ impl DfApp {
                 cycle: Some(&self.s.cycle),
             };
             for def in defs.iter().filter(|d| d.kind != crate::plots::PlotKind::Surface) {
-                if let Some(spec) = self.plots.spec(def, &inp, &st, false) {
-                    plots.push((def.name.clone(), render(&spec, &st, size.0, size.1)));
+                // each plot in its own style and size, if it has one
+                let pst = def.style_or(&st);
+                if let Some(spec) = self.plots.spec(def, &inp, pst, false) {
+                    plots.push((def.name.clone(), render(&spec, pst, mm_to_pt(pst.width_mm), mm_to_pt(pst.height_mm))));
                 }
             }
         }
@@ -1519,7 +1595,7 @@ impl DfApp {
                     cycle: Some(&self.s.cycle),
                 };
                 if ui.button("Save…").on_hover_text("Self-contained matplotlib script with the data embedded").clicked() {
-                    let code = self.plots.python(&def, &inp, &self.s.plots.style);
+                    let code = self.plots.python(&def, &inp, def.style_or(&self.s.plots.style));
                     if let Some(p) = rfd::FileDialog::new().add_filter("Python", &["py"]).set_file_name(format!("{}.py", crate::export_ui::stem(&def.name))).save_file() {
                         self.status = match std::fs::write(&p, code) {
                             Ok(()) => format!("Saved {}", p.display()),
@@ -1528,7 +1604,7 @@ impl DfApp {
                     }
                 }
                 if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(self.plots.python(&def, &inp, &self.s.plots.style));
+                    ui.ctx().copy_text(self.plots.python(&def, &inp, def.style_or(&self.s.plots.style)));
                     self.status = "Python script copied to the clipboard".into();
                 }
             });
