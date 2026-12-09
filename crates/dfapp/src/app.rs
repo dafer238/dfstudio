@@ -1039,6 +1039,7 @@ impl DfApp {
                     display_units: &self.units,
                     unit_prefs: Some(&self.s.unit_prefs),
                     script: &self.s.text,
+                    cycle: Some(&self.s.cycle),
                 };
                 let st = &self.s.plots.style;
                 let mut spec = self.plots.spec(&def, &inp, st, self.s.export.zoomed)?;
@@ -1243,7 +1244,15 @@ impl DfApp {
         let mut plots = Vec::new();
         if opts.plots {
             let defs = self.s.plots.plots.clone();
-            let inp = PlotInputs { analysis: &a, tables: &self.s.tables, studies: &self.studies, display_units: &units, unit_prefs: prefs, script: &self.s.text };
+            let inp = PlotInputs {
+                analysis: &a,
+                tables: &self.s.tables,
+                studies: &self.studies,
+                display_units: &units,
+                unit_prefs: prefs,
+                script: &self.s.text,
+                cycle: Some(&self.s.cycle),
+            };
             for def in defs.iter().filter(|d| d.kind != crate::plots::PlotKind::Surface) {
                 if let Some(spec) = self.plots.spec(def, &inp, &st, false) {
                     plots.push((def.name.clone(), render(&spec, &st, size.0, size.1)));
@@ -1498,6 +1507,7 @@ impl DfApp {
                     display_units: &self.units,
                     unit_prefs: Some(&self.s.unit_prefs),
                     script: &self.s.text,
+                    cycle: Some(&self.s.cycle),
                 };
                 if ui.button("Save…").on_hover_text("Self-contained matplotlib script with the data embedded").clicked() {
                     let code = self.plots.python(&def, &inp, &self.s.plots.style);
@@ -3055,6 +3065,7 @@ impl eframe::App for DfApp {
                         display_units: &self.units,
                         unit_prefs: Some(&self.s.unit_prefs),
                         script: &self.s.text,
+                        cycle: Some(&self.s.cycle),
                     };
                     self.plots.show(ui, &mut self.s.plots, &inp);
                 }

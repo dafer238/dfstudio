@@ -973,6 +973,52 @@ pub fn tq_profile(hi: &St, ho: &St, ci: &St, co: &St, n: usize) -> Option<Vec<(f
     )
 }
 
+/// T-Q profile of one heat exchanger of a diagram, as drawn on its T-Q
+/// chart: (Q_j, T_hot, T_cold) with Q from the cold inlet end, SI.
+#[derive(Clone, Debug)]
+pub struct HxProfile {
+    pub id: u32,
+    pub label: String,
+    pub pr: Vec<(f64, f64, f64)>,
+}
+
+impl HxProfile {
+    /// Duty (W).
+    pub fn duty(&self) -> f64 {
+        self.pr.last().map(|p| p.0).unwrap_or(0.0)
+    }
+    /// Duty-weighted mean temperature of the cold side (K).
+    pub fn mean_cold(&self) -> f64 {
+        let q = self.duty();
+        if self.pr.len() < 2 || q <= 0.0 {
+            return self.pr.first().map(|p| p.2).unwrap_or(f64::NAN);
+        }
+        self.pr.windows(2).map(|w| 0.5 * (w[0].2 + w[1].2) * (w[1].0 - w[0].0)).sum::<f64>() / q
+    }
+}
+
+/// The T-Q profiles of the heat exchangers of the diagram, in the
+/// diagram's order, and the ids and labels of those that cannot be drawn (streams
+/// not connected, or no positive duty on both sides).
+pub fn hx_profiles(d: &CycleDiagram, inp: &CycleInputs) -> (Vec<HxProfile>, Vec<(u32, String)>) {
+    let b = bases(inp);
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    for c in d.comps.iter().filter(|c| c.kind.base() == Kind::HeatExchanger) {
+        let ps = port_states(d, inp, &b, c.id, c.kind);
+        let p_ = |k: usize| ps.get(k).and_then(|s| s.as_ref());
+        let pr = match (p_(0), p_(1), p_(2), p_(3)) {
+            (Some(hi), Some(ho), Some(ci), Some(co)) => tq_profile(hi, ho, ci, co, TQ_STEPS),
+            _ => None,
+        };
+        match pr {
+            Some(pr) => out.push(HxProfile { id: c.id, label: c.label.clone(), pr }),
+            None => skipped.push((c.id, c.label.clone())),
+        }
+    }
+    (out, skipped)
+}
+
 /// UA and minimum approach from a T-Q profile.
 pub fn ua_pinch(pr: &[(f64, f64, f64)]) -> (f64, f64) {
     let mut ua = 0.0;

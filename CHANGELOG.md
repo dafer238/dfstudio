@@ -6,6 +6,14 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Added
+- **Exchanger chain (T-Q)**: a view of the composite-curves plot that draws
+  every heat exchanger of the cycle diagram on one duty axis, each in its
+  own interval with its own hot and cold profiles, ordered by cold-side
+  temperature (or as in the diagram), with separators, names and, on
+  request, each exchanger's minimum approach. Unlike the composite curves,
+  no line joins the streams of two different exchangers.
+
 ### Fixed
 - **Solve time limit honoured by Newton**: the first Newton runs of a block
   now stop at the solve's time limit as the robust start-up does, so a model

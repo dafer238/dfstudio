@@ -17,9 +17,14 @@
 //! minimum cold utility Q_C,min at the bottom. The cold composite is then
 //! drawn shifted by Q_C,min, so that the curves are ΔT_min apart at the
 //! pinch.
+//!
+//! The exchanger chain view needs no streams: it draws the heat exchangers
+//! of the cycle diagram side by side on one duty axis, each in its own
+//! interval with its own hot and cold profiles (those of its T-Q chart), so
+//! that no line joins two different exchangers.
 
 use crate::charts::fmt_val;
-use crate::components::St;
+use crate::components::{HxProfile, St};
 use crate::expr::Scope;
 use crate::figplot::{owned, Lbl, PatchSpec, PlotSpec, SeriesSpec, TextSpec, VLineSpec};
 use crate::figure::HAlign;
@@ -82,6 +87,19 @@ pub enum View {
     Grand,
     /// Each stream on its own (T against its duty), no targeting.
     Streams,
+    /// The heat exchangers of the cycle diagram, each in its own duty
+    /// interval with its own hot and cold profiles.
+    Chain,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum ChainOrder {
+    /// By the duty-weighted mean temperature of the cold side, coldest
+    /// first (cooler, recuperators, then the heaters).
+    #[default]
+    ColdSide,
+    /// As the exchangers are listed in the cycle diagram.
+    Diagram,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -104,6 +122,14 @@ pub struct CompositeOpts {
     /// Shifted temperatures (T ∓ ΔT_min/2) on the composite curves.
     pub shifted: bool,
     pub decimals: i32,
+    /// Exchanger chain: order, exchangers left out (component ids), names
+    /// above the intervals, separators between them, and the minimum
+    /// approach of each exchanger.
+    pub chain_order: ChainOrder,
+    pub chain_off: Vec<u32>,
+    pub chain_names: bool,
+    pub chain_sep: bool,
+    pub chain_pinch: bool,
 }
 
 impl Default for CompositeOpts {
@@ -120,6 +146,11 @@ impl Default for CompositeOpts {
             targets: true,
             shifted: false,
             decimals: -1,
+            chain_order: ChainOrder::ColdSide,
+            chain_off: Vec::new(),
+            chain_names: true,
+            chain_sep: true,
+            chain_pinch: false,
         }
     }
 }
@@ -285,6 +316,23 @@ pub fn targets(curves: &[Curve], dt: f64) -> Targets {
     Targets { qh, qc, pinch, gcc: ts.iter().zip(&flows).map(|(t, f)| [*t, *f]).collect() }
 }
 
+/// The exchangers of the chain in drawing order, each with the duty at
+/// which its interval starts (W): those in `off` are left out.
+pub fn chain(mut hx: Vec<HxProfile>, order: ChainOrder, off: &[u32]) -> Vec<(HxProfile, f64)> {
+    hx.retain(|h| !off.contains(&h.id));
+    if order == ChainOrder::ColdSide {
+        hx.sort_by(|a, b| a.mean_cold().total_cmp(&b.mean_cold()));
+    }
+    let mut q0 = 0.0;
+    hx.into_iter()
+        .map(|h| {
+            let start = q0;
+            q0 += h.duty();
+            (h, start)
+        })
+        .collect()
+}
+
 fn cycle_inputs<'a>(inp: &'a PlotInputs<'a>) -> crate::cycle::CycleInputs<'a> {
     crate::cycle::CycleInputs { analysis: inp.analysis, display_units: inp.display_units, unit_prefs: inp.unit_prefs, script: inp.script }
 }
@@ -335,7 +383,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
     let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, ..Default::default() };
-    let (cs, warn) = curves(o, inp);
+    let (cs, warn) = if o.view == View::Chain { (Vec::new(), Vec::new()) } else { curves(o, inp) };
     spec.notes.extend(warn);
     let dt = du.to_si(scope.num(&o.dt_min)).max(0.0);
     let dt = if dt.is_finite() { dt } else { 0.0 };
@@ -356,6 +404,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                 spec.series.push(s);
             }
         }
+        View::Chain => chain_spec(&mut spec, def, inp, st),
         View::Composite => {
             let hot: Vec<&Curve> = cs.iter().filter(|c| c.hot).collect();
             let cold: Vec<&Curve> = cs.iter().filter(|c| !c.hot).collect();
@@ -480,13 +529,96 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     spec
 }
 
-pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, _inp: &PlotInputs, scope: &Scope) {
+/// The exchanger chain: every heat exchanger of the cycle diagram in its
+/// own interval of the duty axis, with its hot and cold profiles.
+fn chain_spec(spec: &mut PlotSpec, def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) {
+    let o = &def.ch.composite;
+    let m = &inp.analysis.model;
+    let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
+    let du = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::TempDiff, &m.unit_system);
+    let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
+    let (tx, qx) = (|t: f64| tu.from_si(t), |q: f64| pu.from_si(q));
+    let us = format!(" {}", pu.symbol);
+    let (tsym, dsym) = (crate::varname::unit_shown(&tu.symbol), crate::varname::unit_shown(&du.symbol));
+    spec.x_label = if def.x_label.is_empty() { owned(&crate::varname::label_segs(&format!("Q_dot [{}]", pu.symbol))) } else { owned(&crate::varname::label_segs(&def.x_label)) };
+    spec.y_label = if def.y_label.is_empty() { owned(&crate::varname::label_segs(&format!("T [{}]", tu.symbol))) } else { owned(&crate::varname::label_segs(&def.y_label)) };
+    let Some(d) = inp.cycle else {
+        spec.notes.push("The exchanger chain needs the project's cycle diagram.".into());
+        return;
+    };
+    if inp.analysis.solution.is_none() {
+        spec.notes.push("Solve the model to see the exchanger chain.".into());
+        return;
+    }
+    let (hx, skipped) = crate::components::hx_profiles(d, &cycle_inputs(inp));
+    for (_, l) in skipped.iter().filter(|(id, _)| !o.chain_off.contains(id)) {
+        spec.notes.push(format!("{l}: not drawn (connect its four streams with state numbers; the hot side must cool and the cold side heat)."));
+    }
+    let n_all = hx.len() + skipped.len();
+    let ch = chain(hx, o.chain_order, &o.chain_off);
+    if ch.is_empty() {
+        if n_all == 0 {
+            spec.notes.push("No heat exchanger to draw: add heat exchangers to the cycle diagram (Cycle tab) and connect their four streams.".into());
+        } else if skipped.iter().all(|(id, _)| o.chain_off.contains(id)) {
+            spec.notes.push("Every heat exchanger is left out (Exchangers, in the side panel).".into());
+        }
+        return;
+    }
+    let lw = st.line_pt * 1.4;
+    for (k, (h, q0)) in ch.iter().enumerate() {
+        let q = h.duty();
+        let pts = |hot: bool| -> Vec<[f64; 2]> { h.pr.iter().map(|p| [qx(q0 + p.0), tx(if hot { p.1 } else { p.2 })]).collect() };
+        for hot in [true, false] {
+            let p = pts(hot);
+            let side = if hot { "hot" } else { "cold" };
+            let mut s = SeriesSpec::line(p.clone(), if hot { o.hot } else { o.cold }, lw);
+            s.alpha = o.alpha[if hot { 0 } else { 1 }];
+            if k == 0 {
+                s.label = vec![Lbl::Text(if hot { "Hot side" } else { "Cold side" }.into())];
+                s.legend = true;
+            }
+            s.tips =
+                h.pr.iter()
+                    .zip(&p)
+                    .map(|(r, xy)| format!("{}, {side} side\nT = {} {tsym}\nQ̇ = {}{us} of {}{us}", h.label, fmt_val(xy[1], -1), fmt_val(qx(r.0), -1), fmt_val(qx(q), o.decimals)))
+                    .collect();
+            spec.series.push(s);
+        }
+        if o.chain_sep && k > 0 {
+            spec.vlines.push(VLineSpec { x: qx(*q0), y: f64::NAN, label: String::new(), color: [150, 150, 150] });
+        }
+        if o.chain_names {
+            let top = h.pr.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            spec.texts.push(TextSpec { at: [qx(q0 + 0.5 * q), tx(top)], text: h.label.clone(), color: None, above: true, bold: false, rel: 0.85, pin: None });
+        }
+        if o.chain_pinch {
+            if let Some(j) = (0..h.pr.len()).min_by(|a, b| (h.pr[*a].1 - h.pr[*a].2).total_cmp(&(h.pr[*b].1 - h.pr[*b].2))) {
+                let (qj, th, tc) = h.pr[j];
+                let mut s = SeriesSpec::line(vec![[qx(q0 + qj), tx(th)], [qx(q0 + qj), tx(tc)]], st.ink().fg, st.line_pt);
+                s.line = LineKind::Dashed;
+                s.marker = Marker::Circle;
+                s.size = st.marker_pt;
+                s.marker_color = st.ink().fg;
+                s.tips = vec![format!("{}: minimum approach\nΔT = {} {dsym}", h.label, fmt_val(du.from_si(th - tc), -1)); 2];
+                spec.series.push(s);
+            }
+        }
+    }
+}
+
+pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, scope: &Scope) {
     let o = &mut def.ch.composite;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut o.view, View::Composite, "Composite curves");
         ui.selectable_value(&mut o.view, View::Grand, "Grand composite");
         ui.selectable_value(&mut o.view, View::Streams, "Streams");
+        ui.selectable_value(&mut o.view, View::Chain, "Exchanger chain")
+            .on_hover_text("The heat exchangers of the cycle diagram, each in its own duty interval with its own hot and cold profiles");
     });
+    if o.view == View::Chain {
+        chain_side(ui, o, inp);
+        return;
+    }
     ui.horizontal(|ui| {
         ui.label("ΔT_min");
         ui.add(egui::TextEdit::singleline(&mut o.dt_min).desired_width(90.0).font(egui::TextStyle::Monospace));
@@ -564,6 +696,48 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, _inp: &PlotInputs, scope: &Sco
     });
 }
 
+fn chain_side(ui: &mut egui::Ui, o: &mut CompositeOpts, inp: &PlotInputs) {
+    ui.label(
+        RichText::new("Every heat exchanger of the cycle diagram (Cycle tab) with its four streams connected, side by side on one duty axis; the profiles are those of each exchanger's T-Q chart.")
+            .small()
+            .weak(),
+    );
+    ui.horizontal(|ui| {
+        ui.label("Order");
+        ui.selectable_value(&mut o.chain_order, ChainOrder::ColdSide, "cold-side temperature")
+            .on_hover_text("Coldest first, by the duty-weighted mean temperature of each exchanger's cold side");
+        ui.selectable_value(&mut o.chain_order, ChainOrder::Diagram, "as in the diagram");
+    });
+    ui.strong("Exchangers");
+    let ids: Vec<(u32, String)> =
+        inp.cycle.map(|d| d.comps.iter().filter(|c| c.kind.base() == crate::cycle::Kind::HeatExchanger).map(|c| (c.id, c.label.clone())).collect()).unwrap_or_default();
+    if ids.is_empty() {
+        ui.label(RichText::new("The cycle diagram has no heat exchanger.").small().weak());
+    }
+    for (id, label) in ids {
+        let mut on = !o.chain_off.contains(&id);
+        if ui.checkbox(&mut on, if label.is_empty() { format!("#{id}") } else { label }).changed() {
+            if on {
+                o.chain_off.retain(|x| *x != id);
+            } else {
+                o.chain_off.push(id);
+            }
+        }
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Colours");
+        crate::colour_ui::edit_srgba(ui, &mut o.hot, &mut o.alpha[0]).on_hover_text("Hot side");
+        crate::colour_ui::edit_srgba(ui, &mut o.cold, &mut o.alpha[1]).on_hover_text("Cold side");
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut o.chain_names, "Names");
+        ui.checkbox(&mut o.chain_sep, "Separators");
+        ui.checkbox(&mut o.chain_pinch, "Minimum approach").on_hover_text("Each exchanger's smallest hot-cold temperature difference");
+    });
+    crate::charts::decimals_ui(ui, &mut o.decimals);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +768,70 @@ mod tests {
         let cold: Vec<&Curve> = cs.iter().filter(|c| !c.hot).collect();
         let (_, th, tc) = closest_approach(&composite(&hot), &composite(&cold), t.qc).unwrap();
         assert!((th - k(150.0)).abs() < 1e-6 && (tc - k(140.0)).abs() < 1e-6, "{th} {tc}");
+    }
+
+    /// A linear exchanger profile: cold side from `c0` to `c1` K, hot side
+    /// 20 K above, duty `q` W.
+    fn hx(id: u32, label: &str, c0: f64, c1: f64, q: f64) -> HxProfile {
+        HxProfile { id, label: label.into(), pr: (0..=4).map(|j| j as f64 / 4.0).map(|f| (q * f, c0 + 20.0 + (c1 - c0) * f, c0 + (c1 - c0) * f)).collect() }
+    }
+
+    /// Chain order (coldest cold side first, or the diagram's) and the
+    /// cumulative duty at which each interval starts.
+    #[test]
+    fn chain_order_and_offsets() {
+        let hxs = vec![hx(1, "PHX", 700.0, 1000.0, 100.0), hx(2, "WCC", 290.0, 300.0, 50.0), hx(3, "RHX", 350.0, 650.0, 80.0)];
+        assert!((hxs[2].mean_cold() - 500.0).abs() < 1e-9);
+        let ids = |c: &[(HxProfile, f64)]| c.iter().map(|(h, q0)| (h.id, *q0)).collect::<Vec<_>>();
+        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::ColdSide, &[])), vec![(2, 0.0), (3, 50.0), (1, 130.0)]);
+        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::Diagram, &[])), vec![(1, 0.0), (2, 100.0), (3, 150.0)]);
+        assert_eq!(ids(&chain(hxs, ChainOrder::ColdSide, &[3])), vec![(2, 0.0), (1, 50.0)]);
+    }
+
+    /// The chain of the recuperated Brayton example: the recuperator's hot
+    /// and cold profiles, its duty that of its own T-Q chart, the hot side
+    /// above the cold one everywhere.
+    #[test]
+    fn chain_of_recuperated_brayton() {
+        use crate::analysis::{run, Request};
+        use crate::plots::{PlotInputs, PlotKind, PlotsState};
+        let t = crate::templates::ALL.iter().find(|t| t.name == "Recuperated Brayton").unwrap();
+        let s = crate::app::Settings { text: t.script.to_string(), cycle: (t.diagram)(), ..Default::default() };
+        let a = run(Request {
+            gen: 1,
+            text: s.text.clone(),
+            opts: dfcore::CompileOptions { unit_system: Some(s.unit_system.clone()), check_fluids: true, files: Default::default() },
+            solve: true,
+            solve_opts: Default::default(),
+            warm: None,
+            init: Default::default(),
+        });
+        let du = s.units_for(&a.model);
+        let studies = crate::studies_ui::StudiesUi::default();
+        let inp = PlotInputs { analysis: &a, tables: &s.tables, studies: &studies, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text, cycle: Some(&s.cycle) };
+        let mut def = crate::plots::PlotsUi::new_plot(PlotKind::Composite, &PlotsState::default(), &inp);
+        def.ch.composite.view = View::Chain;
+        def.ch.composite.chain_pinch = true;
+        let st = PlotStyle::default();
+        let spec = spec(&def, &inp, &st);
+        assert!(spec.notes.is_empty(), "{:?}", spec.notes);
+        // hot, cold and the minimum-approach marker of the one exchanger
+        assert_eq!(spec.series.len(), 3);
+        assert!(spec.vlines.is_empty());
+        assert_eq!(spec.texts.len(), 1);
+        assert_eq!(spec.texts[0].text, "Recuperator");
+        let (h, c) = (&spec.series[0].pts, &spec.series[1].pts);
+        assert_eq!(h.len(), c.len());
+        assert!(h.iter().zip(c).all(|(h, c)| h[0] == c[0] && h[1] > c[1]));
+        let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
+        let id = s.cycle.comps.iter().find(|c| c.label == "Recuperator").unwrap().id;
+        let r = crate::components::report(&s.cycle, &cinp, id, Default::default());
+        let tq = r.charts.iter().find(|c| c.title.starts_with("T-Q")).unwrap();
+        let q = tq.lines[0].pts.last().unwrap()[0];
+        assert!(q > 0.0 && (h.last().unwrap()[0] - q).abs() <= 1e-9 * q, "{} {q}", h.last().unwrap()[0]);
+        // leaving the exchanger out leaves nothing to draw, and says so
+        def.ch.composite.chain_off = vec![id];
+        let spec = super::spec(&def, &inp, &st);
+        assert!(spec.series.is_empty() && spec.notes.len() == 1 && spec.notes[0].starts_with("Every heat exchanger"), "{:?}", spec.notes);
     }
 }

@@ -813,7 +813,16 @@ SVG, PDF, EMF, PNG, JPEG or a Python (matplotlib) script.
     hot and cold **composite curves**, the **grand composite curve** of the
     problem-table cascade, or each stream alone; ΔT_min (a number or an
     expression), the minimum hot and cold utilities, the pinch and the
-    recovered heat (Linnhoff & Hindmarsh, 1983; Kemp, 2007).
+    recovered heat (Linnhoff & Hindmarsh, 1983; Kemp, 2007). The
+    **Exchanger chain** view needs no streams: it draws every heat
+    exchanger of the cycle diagram with its four streams connected side by
+    side on one duty axis, each in its own interval with its own hot and
+    cold profiles (those of its T-Q chart), so that no line joins two
+    different exchangers. The exchangers are ordered by the duty-weighted
+    mean temperature of their cold side (cooler, recuperators, then the
+    heat-input exchangers) or as listed in the diagram; any can be left
+    out, and dashed separators, the exchanger names and each exchanger's
+    minimum approach can be shown.
   * **Mixture phase diagram (T-x-y, P-x-y)** of a binary mixture with
     CoolProp's Helmholtz-energy mixture model, of the GERG-2008 form
     (Kunz & Wagner, 2012; Bell et al., 2014):
