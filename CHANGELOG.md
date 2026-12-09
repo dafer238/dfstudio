@@ -13,8 +13,40 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   temperature (or as in the diagram), with separators, names and, on
   request, each exchanger's minimum approach. Unlike the composite curves,
   no line joins the streams of two different exchangers.
+- **Custom order of the exchanger chain**: the side panel lists the
+  exchangers in drawing order, with arrows to move each one up or down.
+- **ΔT labels on the exchanger chain**: *Minimum approach* labels each
+  exchanger's marker with its smallest temperature difference, at the
+  plot's *Decimals*.
+- **Labels and legends moved by hand**: on every plot, the legend and any
+  label (state numbers, isobar pressures, process and data labels, chart
+  annotations, exchanger names) can be dragged on screen; dragging
+  elsewhere still pans. Moved labels are saved with the project, used in
+  exported figures and Python scripts, and put back in their automatic
+  place by **Reset labels**. Labels not moved keep their automatic
+  placement.
+- **Legend positions at the middle of each side** (upper centre, lower
+  centre, centre left, centre right), besides the corners, Best and
+  Outside.
+- **Legend size and label size** sliders in the plot style (0.5 to 2 ×),
+  on screen, in exported figures and in Python scripts.
+- **Lock menu for plots**, next to Export and Copy: lock everything, or
+  each of labels and legend, pan, zoom, and the plot's data and settings,
+  so that a finished plot is not changed by mistake; exporting and copying
+  stay available. Locks are saved with the project.
 
 ### Fixed
+- **Exchanger chain no longer lags**: its profiles (a few hundred property
+  calls per exchanger) and the composite curves are computed once per
+  solution and cycle diagram, and a plot's chart once per change, instead
+  of on every change of a slider, a colour or the style; moving a label
+  does not recompute the chart.
+- **Decimals of the exchanger chain**: the *Decimals* setting applies to
+  its labels (it had no effect in that view).
+- **Python scripts follow the legend position**: `ax.legend` gets the
+  style's position (it was always matplotlib's `best`).
+- **Screen legend of property diagrams** lists the same entries as the
+  exported figure.
 - **Solve time limit honoured by Newton**: the first Newton runs of a block
   now stop at the solve's time limit as the robust start-up does, so a model
   (or a parametric row) that cannot be solved fails within about that limit.

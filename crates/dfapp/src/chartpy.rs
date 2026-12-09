@@ -124,7 +124,7 @@ pub fn python(name: &str, spec: &PlotSpec, st: &PlotStyle) -> String {
             num(t.at[0]),
             num(t.at[1]),
             q(&t.text),
-            t.rel,
+            crate::plots::py_size(t.rel, st.label_scale),
             if t.bold { ", fontweight='bold'" } else { "" }
         );
     }
@@ -194,7 +194,7 @@ pub fn python(name: &str, spec: &PlotSpec, st: &PlotStyle) -> String {
         let _ = writeln!(s, "ax.set_title({})", q(&spec.title));
     }
     if spec.legend && (spec.patches.iter().any(|p| !p.label.is_empty()) || spec.series.iter().any(|s| s.legend && !s.label.is_empty())) {
-        s += if spec.frameless { "ax.legend(loc='center left', bbox_to_anchor=(1.0, 0.5))\n" } else { "ax.legend()\n" };
+        s += &crate::plots::py_legend(st, spec.legend_at, "", spec.frameless);
     }
     s += "plt.tight_layout()\n# plt.savefig('figure.pdf')\nplt.show()\n";
     s

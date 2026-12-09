@@ -997,10 +997,11 @@ impl HxProfile {
     }
 }
 
-/// The T-Q profiles of the heat exchangers of the diagram, in the
-/// diagram's order, and the ids and labels of those that cannot be drawn (streams
-/// not connected, or no positive duty on both sides).
-pub fn hx_profiles(d: &CycleDiagram, inp: &CycleInputs) -> (Vec<HxProfile>, Vec<(u32, String)>) {
+/// The T-Q profiles of the heat exchangers of the diagram (`n` duty
+/// intervals plus the phase-change points), in the diagram's order, and
+/// the ids and labels of those that cannot be drawn (streams not
+/// connected, or no positive duty on both sides).
+pub fn hx_profiles(d: &CycleDiagram, inp: &CycleInputs, n: usize) -> (Vec<HxProfile>, Vec<(u32, String)>) {
     let b = bases(inp);
     let mut out = Vec::new();
     let mut skipped = Vec::new();
@@ -1008,7 +1009,7 @@ pub fn hx_profiles(d: &CycleDiagram, inp: &CycleInputs) -> (Vec<HxProfile>, Vec<
         let ps = port_states(d, inp, &b, c.id, c.kind);
         let p_ = |k: usize| ps.get(k).and_then(|s| s.as_ref());
         let pr = match (p_(0), p_(1), p_(2), p_(3)) {
-            (Some(hi), Some(ho), Some(ci), Some(co)) => tq_profile(hi, ho, ci, co, TQ_STEPS),
+            (Some(hi), Some(ho), Some(ci), Some(co)) => tq_profile(hi, ho, ci, co, n),
             _ => None,
         };
         match pr {

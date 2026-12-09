@@ -12,7 +12,7 @@ use crate::varname::{self, Seg};
 use dfcore::diagrams;
 use dfcore::props::{backend, coolprop_fluid, Key, PROPERTY_FUNCTIONS};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
-use egui_plot::{AxisHints, GridMark, HPlacement, HoverPosition, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotUi, Points, Polygon, VLine};
+use egui_plot::{AxisHints, GridMark, HPlacement, HoverPosition, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotUi, Points, Polygon, VLine};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
@@ -281,6 +281,8 @@ pub enum StylePart {
     /// Marker shapes, or none.
     Markers,
     MarkerSize,
+    /// The legend's place: legends dragged by hand go back to it.
+    LegendPlace,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -413,6 +415,7 @@ impl Series {
                 };
             }
             StylePart::MarkerSize => self.size = st.marker_pt,
+            StylePart::LegendPlace => {}
         }
     }
     /// Data labels of the series: (index, value as shown).
@@ -609,6 +612,91 @@ pub struct PlotDef {
     /// Options of the other chart types (absent before 1.8).
     #[serde(default)]
     pub ch: crate::charts::ChartOpts,
+    /// Legend dragged on screen: its top-left corner as fractions of the
+    /// axes frame (x from the left, y from the top); `None`: the style's
+    /// place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legend_at: Option<[f64; 2]>,
+    /// Labels dragged on screen, by key: the centre of the label in axis
+    /// units. Others are placed automatically.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub text_at: std::collections::BTreeMap<String, [f64; 2]>,
+    /// What can no longer be changed on the plot (the Lock menu).
+    #[serde(default, skip_serializing_if = "PlotLock::is_open")]
+    pub lock: PlotLock,
+}
+
+/// Locks of a plot, set in the Lock menu by its Export and Copy buttons:
+/// what they lock can no longer be changed by hand, while exporting and
+/// copying stay available.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PlotLock {
+    /// Dragging the legend and the labels (and resetting them).
+    pub labels: bool,
+    /// Moving the view: dragging and scrolling (turning a 3D plot).
+    pub pan: bool,
+    /// Zooming: Ctrl + scroll or pinch, box zoom, dragging an axis (a 3D
+    /// plot's scroll).
+    pub zoom: bool,
+    /// The plot's data and settings: its side panel, the plot options of the
+    /// export window, series hidden from the legend, the series' look taken
+    /// from a style preset, deleting the plot.
+    pub data: bool,
+}
+
+impl PlotLock {
+    pub const ALL: PlotLock = PlotLock { labels: true, pan: true, zoom: true, data: true };
+    /// Nothing locked.
+    pub fn is_open(&self) -> bool {
+        *self == PlotLock::default()
+    }
+    pub fn is_all(&self) -> bool {
+        *self == PlotLock::ALL
+    }
+    /// The plot's view with panning and zooming switched off as locked
+    /// (double-click resets the view only while either is free).
+    pub(crate) fn view<'a>(&self, mut p: Plot<'a>) -> Plot<'a> {
+        if self.pan {
+            p = p.allow_drag(false).allow_scroll(false);
+        }
+        if self.zoom {
+            p = p.allow_zoom(false).allow_boxed_zoom(false).allow_axis_zoom_drag(false);
+        }
+        if self.pan && self.zoom {
+            p = p.allow_double_click_reset(false);
+        }
+        p
+    }
+    /// The Lock menu: lock everything or each part.
+    pub(crate) fn menu(&mut self, ui: &mut egui::Ui) {
+        let (icon, text) = if self.is_all() {
+            ("lock", "Locked")
+        } else if self.is_open() {
+            ("unlock", "Lock")
+        } else {
+            ("lock", "Partly locked")
+        };
+        let button = egui::Button::image_and_text(crate::icons::image(ui, icon, 14.0), text);
+        let cfg = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::from_button(button)
+            .config(cfg)
+            .ui(ui, |ui| {
+                ui.set_min_width(230.0);
+                let mut all = self.is_all();
+                if ui.checkbox(&mut all, RichText::new("Lock all").strong()).on_hover_text("Nothing can be changed on this plot; it can still be exported and copied").changed() {
+                    *self = if all { PlotLock::ALL } else { PlotLock::default() };
+                }
+                ui.separator();
+                ui.checkbox(&mut self.labels, "Labels and legend").on_hover_text("They can no longer be dragged or reset");
+                ui.checkbox(&mut self.pan, "Pan").on_hover_text("Dragging and scrolling no longer move the view (or turn a 3D plot)");
+                ui.checkbox(&mut self.zoom, "Zoom").on_hover_text("Ctrl + scroll, pinch, box zoom and dragging an axis no longer zoom; with pan also locked, double-click no longer resets the view");
+                ui.checkbox(&mut self.data, "Data and settings")
+                    .on_hover_text("The plot's side panel, its options in the export window and hiding series from the legend are locked, a style preset keeps its series' look, and it cannot be deleted");
+            })
+            .0
+            .on_hover_text("Lock the plot so that it is not changed by mistake; exporting and copying stay available");
+    }
 }
 
 impl PlotDef {
@@ -645,6 +733,51 @@ impl PlotDef {
             widom: false,
             supercritical: false,
             ch: Default::default(),
+            legend_at: None,
+            text_at: Default::default(),
+            lock: PlotLock::default(),
+        }
+    }
+    /// Whether a label was moved by hand.
+    pub fn labels_moved(&self) -> bool {
+        !self.text_at.is_empty() || !self.ch.composite.chain_at.is_empty()
+    }
+    /// Put every label back in its automatic place (the legend goes back
+    /// to its place when one is chosen in the style).
+    pub fn reset_labels(&mut self) {
+        self.text_at.clear();
+        self.ch.composite.chain_at.clear();
+    }
+    /// A label or the legend dragged on screen to `at` (see
+    /// [`crate::chartview::take_moved`]).
+    pub fn apply_move(&mut self, inp: &PlotInputs, key: &str, at: [f64; 2]) {
+        if key == crate::chartview::LEGEND_KEY {
+            self.legend_at = Some(at);
+        } else if self.kind == PlotKind::Composite && crate::pinch::is_chain_key(key) {
+            crate::pinch::move_name(self, inp, key, at);
+        } else {
+            self.text_at.insert(key.to_string(), at);
+        }
+    }
+}
+
+/// The legend and the labels moved by hand, on a chart's description:
+/// every text can be dragged (key `t<index>` unless the chart gave one).
+pub(crate) fn apply_moved(spec: &mut PlotSpec, def: &PlotDef) {
+    spec.legend_at = def.legend_at;
+    for i in 0..spec.texts.len() {
+        let key = match spec.movable.iter().find(|m| m.0 == i) {
+            Some(m) => m.1.clone(),
+            None => {
+                let k = format!("t{i}");
+                spec.movable.push((i, k.clone()));
+                k
+            }
+        };
+        if let Some(at) = def.text_at.get(&key).filter(|a| a.iter().all(|v| v.is_finite())) {
+            let t = &mut spec.texts[i];
+            t.at = *at;
+            t.pin = Some(crate::figplot::Pin { align: crate::figure::HAlign::Center, v: 0 });
         }
     }
 }
@@ -665,6 +798,15 @@ impl PlotsState {
     pub fn apply_part(&mut self, part: StylePart) {
         let st = self.style.clone();
         for p in &mut self.plots {
+            if part == StylePart::LegendPlace {
+                if !p.lock.labels {
+                    p.legend_at = None;
+                }
+                continue;
+            }
+            if p.lock.data {
+                continue;
+            }
             for (k, s) in p.series.iter_mut().enumerate() {
                 s.restyle_part(k, &st, part);
             }
@@ -672,7 +814,7 @@ impl PlotsState {
     }
 
     pub fn apply_style(&mut self, st: PlotStyle, grid: bool) {
-        for p in &mut self.plots {
+        for p in self.plots.iter_mut().filter(|p| !p.lock.data) {
             for (k, s) in p.series.iter_mut().enumerate() {
                 s.restyle(k, &st);
             }
@@ -1127,6 +1269,8 @@ pub struct PlotsUi {
     pub request: Option<crate::export_ui::Request>,
     /// Charts built from their definition and inputs, by plot name.
     charts: HashMap<String, (String, Arc<PlotSpec>)>,
+    /// The same before the hand-moved legend and labels are applied.
+    chart_base: HashMap<String, (String, Arc<PlotSpec>)>,
 }
 
 fn c32(c: [u8; 3]) -> Color32 {
@@ -1363,6 +1507,7 @@ impl PlotsUi {
                         self.request = Some(crate::export_ui::Request::Copy);
                     }
                 }
+                def.lock.menu(ui);
                 ui.label(RichText::new(format!("Style: {}", style.preset.label())).weak().small()).on_hover_text("View > Plot style");
             });
             // the plot on the style's background, with matching text and axes
@@ -1464,7 +1609,12 @@ impl PlotsUi {
                 if ui.small_button("copy").on_hover_text("Duplicate").clicked() {
                     dup = Some(i);
                 }
-                if ui.small_button("del").on_hover_text("Delete").clicked() {
+                if ui
+                    .add_enabled(!p.lock.data, egui::Button::new("del").small())
+                    .on_hover_text("Delete")
+                    .on_disabled_hover_text("Locked: unlock its data and settings (Lock menu above the plot) to delete it")
+                    .clicked()
+                {
                     remove = Some(i);
                 }
             });
@@ -1472,6 +1622,8 @@ impl PlotsUi {
         if let Some(i) = dup {
             let mut d = st.plots[i].clone();
             d.name += " (copy)";
+            // a copy is made to be changed
+            d.lock = PlotLock::default();
             st.plots.insert(i + 1, d);
             st.sel = i + 1;
         }
@@ -1484,6 +1636,43 @@ impl PlotsUi {
             return;
         };
         ui.separator();
+        if def.lock.data {
+            ui.label(RichText::new("Data and settings locked (Lock menu above the plot).").small().weak());
+        }
+        self.plot_settings(ui, def, inp, &style);
+        if !self.message.is_empty() {
+            ui.label(RichText::new(&self.message).weak());
+        }
+    }
+
+    /// The selected plot's settings, greyed out as they are locked.
+    fn plot_settings(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, style: &PlotStyle) {
+        let lock = def.lock;
+        ui.add_enabled_ui(!lock.data, |ui| Self::common_settings(ui, def));
+        if def.kind != PlotKind::Surface {
+            ui.horizontal_wrapped(|ui| {
+                let hint = if lock.labels { "Labels and legend locked." } else { "Drag the legend or a label on the plot to move it." };
+                ui.label(RichText::new(hint).small().weak());
+                if ui
+                    .add_enabled(def.labels_moved() && !lock.labels, egui::Button::new("Reset labels").small())
+                    .on_hover_text("Put every label and name back in its automatic place (the legend: choose its place in the style)")
+                    .clicked()
+                {
+                    def.reset_labels();
+                }
+            });
+        }
+        ui.separator();
+        ui.add_enabled_ui(!lock.data, |ui| match def.kind {
+            PlotKind::XY => self.xy_side(ui, def, inp, style),
+            PlotKind::Property => self.property_side(ui, def, inp),
+            PlotKind::Surface => self.surface_side(ui, def, inp),
+            _ => crate::charts::side(ui, def, inp, style),
+        });
+    }
+
+    /// Name, title, axis labels, grid, legend and log axes.
+    fn common_settings(ui: &mut egui::Ui, def: &mut PlotDef) {
         egui::Grid::new("plot_common").num_columns(2).show(ui, |ui| {
             ui.label("Name");
             ui.text_edit_singleline(&mut def.name);
@@ -1521,16 +1710,6 @@ impl PlotsUi {
                 ui.checkbox(&mut def.log_y, "log y");
             }
         });
-        ui.separator();
-        match def.kind {
-            PlotKind::XY => self.xy_side(ui, def, inp, &style),
-            PlotKind::Property => self.property_side(ui, def, inp),
-            PlotKind::Surface => self.surface_side(ui, def, inp),
-            _ => crate::charts::side(ui, def, inp, &style),
-        }
-        if !self.message.is_empty() {
-            ui.label(RichText::new(&self.message).weak());
-        }
     }
 
     // ---------------------------------------------------------- XY
@@ -1675,15 +1854,12 @@ impl PlotsUi {
         } else {
             plot = plot.y_axis_label(y_label).y_axis_formatter(axis_fmt(ly));
         }
-        // typeset names: egui_plot's legend takes plain strings, so the plot
-        // draws its own (click an entry to hide its series)
-        let own_legend = def.legend && varname::formatted();
+        // the plot draws its own legend (typeset names, placed by the style
+        // or dragged, sized; click an entry to hide its series)
+        let own_legend = def.legend;
         let hidden_id = ui.scope_id().with(("xy_hidden", def.name.as_str()));
         let hidden: std::collections::HashSet<String> = if own_legend { ui.data(|d| d.get_temp(hidden_id)).unwrap_or_default() } else { Default::default() };
-        if def.legend && !own_legend {
-            plot = plot.legend(Legend::default().background_alpha(style.legend_alpha));
-        }
-        plot = screen_style(ui, plot, style);
+        plot = def.lock.view(screen_style(ui, plot, style));
         let mut labs: Vec<ScreenLabel> = Vec::new();
         let mut scene = ScreenScene::default();
         plot = plot.label_formatter(move |h| {
@@ -1702,7 +1878,7 @@ impl PlotsUi {
         let r = plot.show(ui, |pu| {
             let xc = xc?;
             let mut hov: Vec<(String, Color32, Vec<[f64; 2]>, bool)> = Vec::new();
-            for s in &def.series {
+            for (k, s) in def.series.iter().enumerate() {
                 let Some(yc) = find(&cols, &s.y) else {
                     continue;
                 };
@@ -1728,7 +1904,7 @@ impl PlotsUi {
                 for (i, text) in s.point_labels(&yc.values) {
                     let at = [tx(raw[i][0], lx), if s.y2 { raw[i][1] } else { tx(raw[i][1], ly) }];
                     if at[0].is_finite() && at[1].is_finite() {
-                        labs.push(ScreenLabel { at, text, color: lc, small: true, clear: r + 2.0, above: true });
+                        labs.push(ScreenLabel { key: point_key(k, i), at, text, color: lc, small: true, clear: r + 2.0, above: true });
                     }
                 }
                 hov.push((name, if s.line == LineKind::None { mc } else { lc }, p, s.y2));
@@ -1765,22 +1941,24 @@ impl PlotsUi {
             }
         }
         let names: Vec<String> = if def.legend { def.series.iter().filter_map(|s| find(&cols, &s.y).map(|yc| series_name(s, yc, has_y2))).collect() } else { Vec::new() };
-        scene.legend = if own_legend {
-            own_legend_rect(ui, frame, &names)
-        } else {
-            let shown: Vec<String> = names.iter().filter(|n| !hidden.contains(*n)).cloned().collect();
-            plot_legend_rect(ui, frame, &shown)
-        };
-        draw_labels(ui, &r.transform, style, &labs, &scene);
+        scene.legend = own_legend_rect(ui, frame, &names, style, def.legend_at);
+        let drag = !def.lock.labels;
+        draw_labels(ui, &r.transform, style, &labs, &scene, &def.name, &def.text_at, (lx, ly), drag);
         if own_legend {
             let entries: Vec<(String, &Series)> = def.series.iter().filter_map(|s| find(&cols, &s.y).map(|yc| (series_name(s, yc, has_y2), s))).collect();
-            if let Some(name) = legend(ui, frame, &entries, &hidden) {
+            if let Some(name) = legend(ui, frame, &entries, &hidden, style, def.legend_at).filter(|_| !def.lock.data) {
                 let mut h = hidden;
                 if !h.remove(&name) {
                     h.insert(name);
                 }
                 ui.data_mut(|d| d.insert_temp(hidden_id, h));
             }
+            if let Some(bx) = scene.legend.filter(|_| drag) {
+                crate::chartview::drag_legend(ui, &def.name, frame, bx);
+            }
+        }
+        if let Some((key, at)) = crate::chartview::take_moved(ui, &def.name) {
+            def.apply_move(inp, &key, at);
         }
     }
 
@@ -1902,10 +2080,10 @@ impl PlotsUi {
         let (xl, yl) = (auto(&def.x_label, xl), auto(&def.y_label, yl));
         let mut plot = Plot::new(("prop", def.name.as_str())).x_axis_label(xl).y_axis_label(yl).show_grid(def.grid).x_axis_formatter(axis_fmt(lx)).y_axis_formatter(axis_fmt(ly));
         plot = with_log_grids(plot, lx, ly);
-        plot = screen_style(ui, plot, style);
-        if def.legend {
-            plot = plot.legend(Legend::default().background_alpha(style.legend_alpha));
-        }
+        plot = def.lock.view(screen_style(ui, plot, style));
+        // the legend of the exported figure, drawn over the plot (placed by
+        // the style or dragged, sized)
+        let legend_spec = def.legend.then(|| PlotSpec { legend_at: def.legend_at, ..self.property_spec(def, inp, style) });
         // labels: drawn over the plot once its frame is known, placed clear
         // of each other, the legend, markers and curves
         let cyc = c32(style.show(style.color(0)));
@@ -1915,17 +2093,25 @@ impl PlotsUi {
         if def.labels {
             let strong = ui.visuals().strong_text_color();
             for (k, s) in &data.states {
-                labs.push(ScreenLabel { at: [tx(s[0], lx), tx(s[1], ly)], text: k.to_string(), color: strong, small: false, clear: state_r + 3.0, above: true });
+                labs.push(ScreenLabel {
+                    key: format!("s{k}"),
+                    at: [tx(s[0], lx), tx(s[1], ly)],
+                    text: k.to_string(),
+                    color: strong,
+                    small: false,
+                    clear: state_r + 3.0,
+                    above: true,
+                });
             }
         }
-        for (label, c) in data.isobars.iter().filter(|_| def.isobar_labels) {
+        for (j, (label, c)) in data.isobars.iter().enumerate().filter(|_| def.isobar_labels) {
             if let Some(last) = pts(c, lx, ly).last() {
-                labs.push(ScreenLabel { at: *last, text: label.clone(), color: c32(ISOBAR), small: true, clear: 2.0, above: true });
+                labs.push(ScreenLabel { key: format!("i{j}"), at: *last, text: label.clone(), color: c32(ISOBAR), small: true, clear: 2.0, above: true });
             }
         }
         if def.process_labels {
-            for (m, t) in &data.process_labels {
-                labs.push(ScreenLabel { at: [tx(m[0], lx), tx(m[1], ly)], text: t.clone(), color: cyc, small: true, clear: 2.0, above: false });
+            for (j, (m, t)) in data.process_labels.iter().enumerate() {
+                labs.push(ScreenLabel { key: format!("r{j}"), at: [tx(m[0], lx), tx(m[1], ly)], text: t.clone(), color: cyc, small: true, clear: 2.0, above: false });
             }
         }
         scene.curves.push(pts(&data.liquid, lx, ly));
@@ -1939,24 +2125,6 @@ impl PlotsUi {
         if let Some(c) = data.critical {
             scene.dots.extend(pts(&[c], lx, ly).into_iter().map(|p| (p, 3.5)));
         }
-        let legend_names: Vec<String> = if def.legend {
-            let mut n = vec!["Saturated liquid".to_string(), "Saturated vapour".to_string()];
-            if data.critical.is_some() {
-                n.push("Critical point".into());
-            }
-            n.extend(data.isobars.iter().map(|(l, _)| format!("P = {l}")));
-            if !data.supercritical.is_empty() {
-                n.push("Supercritical region".into());
-            }
-            if !data.widom.is_empty() {
-                n.push("Widom line".into());
-            }
-            n.extend((0..data.paths.len()).map(|k| if k == 0 { "Cycle".to_string() } else { format!("Path {}", k + 1) }));
-            n.push("States".into());
-            n
-        } else {
-            Vec::new()
-        };
         let (xs, ys) = (key_name(xk), key_name(yk));
         plot = plot.label_formatter(move |h| {
             let (name, p) = hover(h);
@@ -2019,12 +2187,21 @@ impl PlotsUi {
             let poly: Vec<egui::Pos2> = pts(&data.supercritical, lx, ly).iter().map(|p| r.transform.position_from_point(&PlotPoint::new(p[0], p[1]))).collect();
             crate::chartview::fill_polygon(&ui.painter().with_clip_rect(*r.transform.frame()), &poly, c32(SUPERCRIT).gamma_multiply(0.16));
         }
-        scene.legend = plot_legend_rect(ui, *r.transform.frame(), &legend_names);
-        draw_labels(ui, &r.transform, style, &labs, &scene);
+        let frame = *r.transform.frame();
+        if let Some(sp) = &legend_spec {
+            scene.legend = crate::chartview::legend(ui, &ui.painter_at(frame), frame, sp, style);
+            if let Some(bx) = scene.legend.filter(|_| !def.lock.labels) {
+                crate::chartview::drag_legend(ui, &def.name, frame, bx);
+            }
+        }
+        draw_labels(ui, &r.transform, style, &labs, &scene, &def.name, &def.text_at, (lx, ly), !def.lock.labels);
         if let Some((head, rows)) = r.inner {
             if r.response.hovered() {
                 hover_tooltip(r.response, head, &rows);
             }
+        }
+        if let Some((key, at)) = crate::chartview::take_moved(ui, &def.name) {
+            def.apply_move(inp, &key, at);
         }
     }
 
@@ -2075,12 +2252,12 @@ impl PlotsUi {
         }
         let labels = [if def.x_label.is_empty() { xc.header() } else { def.x_label.clone() }, if def.y_label.is_empty() { yc.header() } else { def.y_label.clone() }, zc.header()];
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        if resp.dragged() {
+        if resp.dragged() && !def.lock.pan {
             let d = resp.drag_delta();
             def.yaw += d.x * 0.01;
             def.pitch = (def.pitch + d.y * 0.01).clamp(-1.5, 1.5);
         }
-        if resp.hovered() {
+        if resp.hovered() && !def.lock.zoom {
             let s = ui.input(|i| i.smooth_scroll_delta.y);
             if s != 0.0 {
                 def.zoom = (def.zoom * (1.0 + s * 0.002)).clamp(0.2, 5.0);
@@ -2095,13 +2272,34 @@ impl PlotsUi {
     /// solution, the tables, the units or the style change (charts that
     /// call CoolProp are costly to build every frame).
     fn chart_spec(&mut self, def: &PlotDef, inp: &PlotInputs, style: &PlotStyle) -> Arc<PlotSpec> {
-        let key = format!("{}|{}|{}|{}", inp.analysis.gen, serde_json::to_string(def).unwrap_or_default(), serde_json::to_string(style).unwrap_or_default(), inputs_sig(inp));
+        // the chart without the hand-moved legend and labels, so that a drag
+        // only moves them
+        let mut bare = def.clone();
+        bare.legend_at = None;
+        bare.text_at.clear();
+        bare.lock = PlotLock::default();
+        let base_key =
+            format!("{}|{}|{}|{}", inp.analysis.gen, serde_json::to_string(&bare).unwrap_or_default(), serde_json::to_string(style).unwrap_or_default(), inputs_sig(inp));
+        let key = format!("{base_key}|{}", serde_json::to_string(&(&def.legend_at, &def.text_at)).unwrap_or_default());
         if let Some((k, s)) = self.charts.get(&def.name) {
             if *k == key {
                 return s.clone();
             }
         }
-        let s = Arc::new(crate::charts::spec(def, inp, style));
+        let base = match self.chart_base.get(&def.name) {
+            Some((k, s)) if *k == base_key => s.clone(),
+            _ => {
+                let s = Arc::new(crate::charts::spec(def, inp, style));
+                if self.chart_base.len() > 64 {
+                    self.chart_base.clear();
+                }
+                self.chart_base.insert(def.name.clone(), (base_key, s.clone()));
+                s
+            }
+        };
+        let mut spec = (*base).clone();
+        apply_moved(&mut spec, def);
+        let s = Arc::new(spec);
         if self.charts.len() > 64 {
             self.charts.clear();
         }
@@ -2111,8 +2309,11 @@ impl PlotsUi {
 
     fn chart(&mut self, ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, style: &PlotStyle) {
         let spec = self.chart_spec(def, inp, style);
-        if let Some(v) = crate::chartview::show(ui, &def.name, &spec, style) {
+        if let Some(v) = crate::chartview::show(ui, &def.name, &spec, style, def.lock) {
             self.views.insert(def.name.clone(), (v, None));
+        }
+        if let Some((key, at)) = crate::chartview::take_moved(ui, &def.name) {
+            def.apply_move(inp, &key, at);
         }
     }
 
@@ -2147,7 +2348,7 @@ impl PlotsUi {
             spec.y2_label = user_or(&def.y2_label, lbl_parts(&axis_parts(&axis_cols(def, &cols, true))));
         }
         let Some(xc) = xc else { return spec };
-        for s in &def.series {
+        for (k, s) in def.series.iter().enumerate() {
             let Some(yc) = find(&cols, &s.y) else { continue };
             let name = series_name(s, yc, has_y2);
             spec.series.push(SeriesSpec {
@@ -2162,11 +2363,23 @@ impl PlotsUi {
                 alpha: s.alpha,
                 y2: s.y2,
                 legend: true,
-                point_labels: s.point_labels(&yc.values),
+                point_labels: Vec::new(),
                 point_colors: Vec::new(),
                 tips: Vec::new(),
             });
+            // data labels: those dragged by hand become texts at their place
+            let k_spec = spec.series.len() - 1;
+            for (i, text) in s.point_labels(&yc.values) {
+                let key = point_key(k, i);
+                if def.text_at.contains_key(&key) {
+                    spec.movable.push((spec.texts.len(), key));
+                    spec.texts.push(TextSpec { at: [f64::NAN; 2], text, color: Some(s.color), above: true, bold: false, rel: 0.75, pin: None });
+                } else {
+                    spec.series[k_spec].point_labels.push((i, text));
+                }
+            }
         }
+        apply_moved(&mut spec, def);
         spec
     }
 
@@ -2205,12 +2418,13 @@ impl PlotsUi {
             w.legend = true;
             spec.series.push(w);
         }
-        for (label, c) in &data.isobars {
+        for (j, (label, c)) in data.isobars.iter().enumerate() {
             let mut s = SeriesSpec::line(c.clone(), ISOBAR, (style.line_pt * 0.6).max(0.4));
             s.line = LineKind::Dashed;
             spec.series.push(s);
             let finite = |p: &&[f64; 2]| tx(p[0], def.log_x).is_finite() && tx(p[1], def.log_y).is_finite();
             if let Some(last) = c.iter().rev().find(finite).filter(|_| def.isobar_labels) {
+                spec.movable.push((spec.texts.len(), format!("i{j}")));
                 spec.texts.push(TextSpec { at: *last, text: label.clone(), color: Some(ISOBAR), above: true, bold: false, rel: 0.75, pin: None });
             }
         }
@@ -2233,15 +2447,18 @@ impl PlotsUi {
         st.size = style.marker_pt * 1.4;
         spec.series.push(st);
         if def.process_labels {
-            for (m, t) in &data.process_labels {
+            for (j, (m, t)) in data.process_labels.iter().enumerate() {
+                spec.movable.push((spec.texts.len(), format!("r{j}")));
                 spec.texts.push(TextSpec { at: *m, text: t.clone(), color: Some(cyc), above: false, bold: false, rel: 0.75, pin: None });
             }
         }
         if def.labels {
             for (k, s) in &data.states {
+                spec.movable.push((spec.texts.len(), format!("s{k}")));
                 spec.texts.push(TextSpec { at: *s, text: k.to_string(), color: None, above: true, bold: true, rel: 0.9, pin: None });
             }
         }
+        apply_moved(&mut spec, def);
         spec
     }
 
@@ -2303,11 +2520,12 @@ impl PlotsUi {
                     let mut d2 = def.clone();
                     d2.legend = false;
                     if def.legend {
-                        s += "h1, l1 = ax.get_legend_handles_labels()\nh2, l2 = ax2.get_legend_handles_labels()\nax.legend(h1 + h2, l1 + l2)\n";
+                        s += "h1, l1 = ax.get_legend_handles_labels()\nh2, l2 = ax2.get_legend_handles_labels()\n";
+                        s += &py_legend(style, def.legend_at, "h1 + h2, l1 + l2", false);
                     }
-                    axes_common(&mut s, &d2, q);
+                    axes_common(&mut s, &d2, style, q);
                 } else {
-                    axes_common(&mut s, def, q);
+                    axes_common(&mut s, def, style, q);
                 }
             }
             PlotKind::Property => {
@@ -2334,7 +2552,7 @@ impl PlotsUi {
                     }
                     let _ = writeln!(s, "iso{k} = np.array({})", py_pts(c));
                     let _ = writeln!(s, "ax.plot(iso{k}[:, 0], iso{k}[:, 1], color='#7896be', lw=0.8, ls='--')");
-                    let _ = writeln!(s, "ax.annotate({}, iso{k}[-1], fontsize=8, color='#7896be')", q(label));
+                    let _ = writeln!(s, "ax.annotate({}, iso{k}[-1], fontsize={}, color='#7896be')", q(label), py_size(8.0, style.label_scale));
                 }
                 for (k, p) in d.paths.iter().enumerate() {
                     let _ = writeln!(s, "path{k} = np.array({})", py_pts(p));
@@ -2344,7 +2562,7 @@ impl PlotsUi {
                     let _ = writeln!(s, "states = {{{}}}", d.states.iter().map(|(k, p)| format!("{k}: ({}, {})", p[0], p[1])).collect::<Vec<_>>().join(", "));
                     s += "for k, (sx, sy) in states.items():\n    ax.plot(sx, sy, 'o', color='#d55e00', ms=6)\n";
                     if def.labels {
-                        s += "    ax.annotate(f' {k}', (sx, sy), fontsize=10, fontweight='bold')\n";
+                        let _ = writeln!(s, "    ax.annotate(f' {{k}}', (sx, sy), fontsize={}, fontweight='bold')", py_size(10.0, style.label_scale));
                     }
                 }
                 let xl = if def.x_label.is_empty() { format!("{} [{}]", key_name(xk), d.x_unit) } else { def.x_label.clone() };
@@ -2354,7 +2572,7 @@ impl PlotsUi {
                 if d2.title.is_empty() {
                     d2.title = format!("{} — {}", def.diagram.label(), def.fluid);
                 }
-                axes_common(&mut s, &d2, q);
+                axes_common(&mut s, &d2, style, q);
             }
             PlotKind::Surface => {
                 let cols = columns(def.source, def.table, inp);
@@ -2523,7 +2741,47 @@ def tex(s):
 nan = np.nan
 "#;
 
-fn axes_common(s: &mut String, def: &PlotDef, q: impl Fn(&str) -> String) {
+/// `ax.legend(...)` where the style puts the legend (or where it was dragged to,
+/// `at` = top-left corner as fractions of the axes from the left and the top) and
+/// at the style's legend size. `handles` are leading arguments, if any; a frameless
+/// chart keeps its legend at the right of the drawing.
+pub(crate) fn py_legend(st: &PlotStyle, at: Option<[f64; 2]>, handles: &str, frameless: bool) -> String {
+    use crate::plotstyle::LegendLoc;
+    let mut a: Vec<String> = Vec::new();
+    if !handles.is_empty() {
+        a.push(handles.into());
+    }
+    let corner = |a: &mut Vec<String>, x: f64, y: f64| {
+        a.push("loc='upper left'".into());
+        a.push(format!("bbox_to_anchor=({x:.4}, {y:.4})"));
+        a.push("borderaxespad=0".into());
+    };
+    match (at, st.legend_loc) {
+        _ if frameless => {
+            a.push("loc='center left'".into());
+            a.push("bbox_to_anchor=(1.0, 0.5)".into());
+        }
+        (Some([x, y]), _) => corner(&mut a, x, 1.0 - y),
+        (None, LegendLoc::Best) => {}
+        (None, LegendLoc::Outside) => corner(&mut a, 1.02, 1.0),
+        (None, l) => a.push(format!("loc='{}'", l.mpl())),
+    }
+    let mut s = String::new();
+    if (st.legend_scale - 1.0).abs() > 1e-3 {
+        s += "from matplotlib.font_manager import FontProperties\n";
+        a.push(format!("fontsize=FontProperties(size=plt.rcParams['legend.fontsize']).get_size_in_points() * {}", st.legend_scale));
+    }
+    let _ = writeln!(s, "ax.legend({})", a.join(", "));
+    s
+}
+
+/// A font size of `pt` points times the style's label size, for a script.
+pub(crate) fn py_size(pt: f32, scale: f32) -> String {
+    let v = format!("{:.2}", pt * scale);
+    v.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn axes_common(s: &mut String, def: &PlotDef, style: &PlotStyle, q: impl Fn(&str) -> String) {
     if !def.title.is_empty() {
         let _ = writeln!(s, "ax.set_title({})", q(&def.title));
     }
@@ -2540,7 +2798,7 @@ fn axes_common(s: &mut String, def: &PlotDef, q: impl Fn(&str) -> String) {
         }
     }
     if def.legend {
-        *s += "ax.legend()\n";
+        *s += &py_legend(style, def.legend_at, "", false);
     }
     *s += "plt.tight_layout()\n# plt.savefig('figure.pdf')\nplt.show()\n";
 }
@@ -2865,6 +3123,108 @@ mod tests {
 }
 
 #[cfg(test)]
+mod moved_tests {
+    use super::*;
+    use crate::figplot::{PlotSpec, TextSpec};
+    use crate::plotstyle::LegendLoc;
+
+    /// A label moved by hand sits centred where it was put; the others keep
+    /// their automatic place and get a key to be moved by.
+    #[test]
+    fn moved_labels_and_legend() {
+        let text = |x: f64| TextSpec { at: [x, 1.0], text: "a".into(), color: None, above: true, bold: false, rel: 1.0, pin: None };
+        let mut spec = PlotSpec { texts: vec![text(1.0), text(2.0)], ..Default::default() };
+        spec.movable.push((1, "named".into()));
+        let mut def = PlotDef::new("p".into(), PlotKind::XY);
+        assert!(!def.labels_moved());
+        def.text_at.insert("named".into(), [5.0, 6.0]);
+        def.legend_at = Some([0.25, 0.75]);
+        assert!(def.labels_moved());
+        apply_moved(&mut spec, &def);
+        assert_eq!(spec.legend_at, Some([0.25, 0.75]));
+        assert!(spec.movable.contains(&(0, "t0".into())));
+        assert!(spec.texts[0].pin.is_none() && spec.texts[0].at == [1.0, 1.0]);
+        assert_eq!(spec.texts[1].at, [5.0, 6.0]);
+        assert!(spec.texts[1].pin.is_some_and(|p| p.v == 0 && p.align == crate::figure::HAlign::Center));
+        // the legend keeps its dragged place; the labels go back
+        def.reset_labels();
+        assert!(!def.labels_moved() && def.legend_at.is_some());
+        // nothing moved: nothing extra in the project file
+        def.legend_at = None;
+        let j = serde_json::to_string(&def).unwrap();
+        assert!(!j.contains("text_at") && !j.contains("legend_at"), "{j}");
+    }
+
+    /// Locks are saved with the plot (nothing when open), and a style
+    /// applied to every plot leaves what is locked as it is.
+    #[test]
+    fn locked_plots_keep_their_look() {
+        let mut a = PlotDef::new("a".into(), PlotKind::XY);
+        a.series = vec![Series::new("y", 0)];
+        a.legend_at = Some([0.2, 0.3]);
+        let j = serde_json::to_string(&a).unwrap();
+        assert!(!j.contains("\"lock\""), "{j}");
+        let mut b = a.clone();
+        b.name = "b".into();
+        b.lock = PlotLock::ALL;
+        let j = serde_json::to_string(&b).unwrap();
+        let back: PlotDef = serde_json::from_str(&j).unwrap();
+        assert!(back.lock.is_all());
+        let mut c = a.clone();
+        c.name = "c".into();
+        c.lock.labels = true;
+        let mut st = PlotsState { plots: vec![a, b, c], ..Default::default() };
+        let before: Vec<_> = st.plots.iter().map(|p| p.series[0].color).collect();
+        let mut style = PlotStyle::preset(crate::plotstyle::Preset::Classic);
+        style.grid = !st.plots[0].grid;
+        assert_ne!(before[1], style.color(0));
+        st.apply_style(style.clone(), true);
+        st.apply_part(StylePart::LegendPlace);
+        // open: restyled, legend back at the style's place
+        assert_eq!(st.plots[0].series[0].color, style.color(0));
+        assert_eq!(st.plots[0].grid, style.grid);
+        assert!(st.plots[0].legend_at.is_none());
+        // all locked: series, grid and the dragged legend kept
+        assert_eq!(st.plots[1].series[0].color, before[1]);
+        assert_ne!(st.plots[1].grid, style.grid);
+        assert_eq!(st.plots[1].legend_at, Some([0.2, 0.3]));
+        // labels locked only: restyled, the dragged legend kept
+        assert_eq!(st.plots[2].series[0].color, style.color(0));
+        assert_eq!(st.plots[2].legend_at, Some([0.2, 0.3]));
+    }
+
+    #[test]
+    fn legend_presets() {
+        let b = [0.0, 0.0, 100.0, 50.0];
+        let at = |l: LegendLoc| l.place(b, 20.0, 10.0, 2.0);
+        assert_eq!(at(LegendLoc::UpperLeft), Some([2.0, 2.0]));
+        assert_eq!(at(LegendLoc::UpperCenter), Some([40.0, 2.0]));
+        assert_eq!(at(LegendLoc::CenterRight), Some([78.0, 20.0]));
+        assert_eq!(at(LegendLoc::LowerCenter), Some([40.0, 38.0]));
+        assert_eq!(at(LegendLoc::Best), None);
+        assert_eq!(at(LegendLoc::Outside), None);
+    }
+
+    /// Scripts put the legend where the figure has it, at its size.
+    #[test]
+    fn python_legend() {
+        let mut st = PlotStyle { legend_loc: LegendLoc::Best, ..Default::default() };
+        assert_eq!(py_legend(&st, None, "", false), "ax.legend()\n");
+        st.legend_loc = LegendLoc::LowerCenter;
+        assert_eq!(py_legend(&st, None, "h, l", false), "ax.legend(h, l, loc='lower center')\n");
+        assert_eq!(py_legend(&st, Some([0.1, 0.25]), "", false), "ax.legend(loc='upper left', bbox_to_anchor=(0.1000, 0.7500), borderaxespad=0)\n");
+        st.legend_loc = LegendLoc::Outside;
+        assert!(py_legend(&st, None, "", false).contains("bbox_to_anchor=(1.0200, 1.0000)"));
+        assert!(py_legend(&st, None, "", true).contains("loc='center left', bbox_to_anchor=(1.0, 0.5)"));
+        st.legend_scale = 1.5;
+        let s = py_legend(&st, None, "", false);
+        assert!(s.starts_with("from matplotlib.font_manager import FontProperties\n") && s.contains("get_size_in_points() * 1.5)"), "{s}");
+        assert_eq!(py_size(8.0, 1.25), "10");
+        assert_eq!(py_size(0.85, 1.0), "0.85");
+    }
+}
+
+#[cfg(test)]
 mod y2_tests {
     use super::*;
 
@@ -3011,6 +3371,8 @@ fn screen_style<'a>(ui: &egui::Ui, plot: Plot<'a>, style: &PlotStyle) -> Plot<'a
 /// A label on a plot on screen, at a point in plot coordinates (after the
 /// log transform).
 struct ScreenLabel {
+    /// Key of the label in [`PlotDef::text_at`] (where it was dragged).
+    key: String,
     at: [f64; 2],
     text: String,
     color: Color32,
@@ -3032,8 +3394,22 @@ struct ScreenScene {
 
 /// Draw labels over a plot, placed as in the exported figures
 /// ([`crate::labels`]): clear of each other, the frame, the legend,
-/// markers and curves, with leader lines and boxes as the style asks.
-fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, labels: &[ScreenLabel], scene: &ScreenScene) {
+/// markers and curves, with leader lines and boxes as the style asks. A
+/// label dragged before (in `moved`, data units) sits centred where it was
+/// put; with `drag`, every label can be dragged (plot `id`, log axes
+/// `logs`).
+#[allow(clippy::too_many_arguments)]
+fn draw_labels(
+    ui: &egui::Ui,
+    t: &egui_plot::PlotTransform,
+    style: &PlotStyle,
+    labels: &[ScreenLabel],
+    scene: &ScreenScene,
+    id: &str,
+    moved: &std::collections::BTreeMap<String, [f64; 2]>,
+    logs: (bool, bool),
+    drag: bool,
+) {
     if labels.is_empty() {
         return;
     }
@@ -3043,20 +3419,36 @@ fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, l
         let q = t.position_from_point(&PlotPoint::new(p[0], p[1]));
         [q.x, q.y]
     };
+    let lg = |v: f64, log: bool| if log { v.log10() } else { v };
     let bp = if style.label_boxes { 3.0 } else { 0.0 };
+    let scale = style.label_scale.clamp(0.3, 4.0);
     let mut items = Vec::new();
+    // labels put by hand: (rect, shape, colour, key)
+    let mut fixed = Vec::new();
     for l in labels {
+        let mut font = if l.small { egui::TextStyle::Small } else { egui::TextStyle::Body }.resolve(ui.style());
+        font.size *= scale;
+        let g = varname::shape(&painter, &varname::label_segs(&l.text), &font, l.color);
+        if let Some(m) = moved.get(&l.key).filter(|m| m.iter().all(|v| v.is_finite())) {
+            let c = scr([lg(m[0], logs.0), lg(m[1], logs.1)]);
+            let r = egui::Rect::from_center_size(Pos2::new(c[0], c[1]), g.size + Vec2::splat(2.0 * bp));
+            if r.center().x.is_finite() && r.center().y.is_finite() {
+                fixed.push((r, g, l.color, l.key.as_str()));
+            }
+            continue;
+        }
         let a = scr(l.at);
         if !frame.contains(Pos2::new(a[0], a[1])) {
             continue;
         }
-        let font = if l.small { egui::TextStyle::Small } else { egui::TextStyle::Body }.resolve(ui.style());
-        let g = varname::shape(&painter, &varname::label_segs(&l.text), &font, l.color);
         let lab = crate::labels::Label { anchor: a, w: g.size.x + 2.0 * bp, h: g.size.y + 2.0 * bp, clear: l.clear, above: l.above };
-        items.push((lab, g, l.color));
+        items.push((lab, g, l.color, l.key.as_str()));
     }
     let mut sc = crate::labels::Scene { bounds: [frame.min.x + 2.0, frame.min.y + 2.0, frame.max.x - 2.0, frame.max.y - 2.0], ..Default::default() };
     if let Some(r) = scene.legend {
+        sc.boxes.push([r.min.x, r.min.y, r.max.x, r.max.y]);
+    }
+    for (r, ..) in &fixed {
         sc.boxes.push([r.min.x, r.min.y, r.max.x, r.max.y]);
     }
     for c in &scene.curves {
@@ -3069,60 +3461,76 @@ fn draw_labels(ui: &egui::Ui, t: &egui_plot::PlotTransform, style: &PlotStyle, l
     let labs: Vec<crate::labels::Label> = items.iter().map(|i| i.0.clone()).collect();
     let spots = crate::labels::place(&labs, &sc);
     let v = ui.visuals();
-    for ((lab, g, color), sp) in items.into_iter().zip(spots) {
+    let mut drawn = Vec::new();
+    for ((lab, g, color, key), sp) in items.into_iter().zip(spots) {
         let r = egui::Rect::from_min_max(Pos2::new(sp.rect[0], sp.rect[1]), Pos2::new(sp.rect[2], sp.rect[3]));
         if sp.moved && style.label_leaders {
             let (a, z) = crate::labels::leader(&lab, sp.rect);
             painter.line_segment([Pos2::new(a[0], a[1]), Pos2::new(z[0], z[1])], Stroke::new(0.8, color));
         }
+        drawn.push((r, g, color, key));
+    }
+    drawn.extend(fixed);
+    for (r, g, color, key) in drawn {
         if style.label_boxes {
             painter.rect(r, 2.0, v.extreme_bg_color, Stroke::new(0.6, v.weak_text_color()), egui::StrokeKind::Inside);
         }
         g.paint(&painter, r.min + Vec2::splat(bp), color);
+        if drag {
+            crate::chartview::drag_text(ui, id, key, r, t, logs.0, logs.1);
+        }
     }
 }
 
-/// Where egui_plot puts its legend (top right), for labels to keep clear.
-fn plot_legend_rect(ui: &egui::Ui, frame: egui::Rect, names: &[String]) -> Option<egui::Rect> {
-    if names.is_empty() {
-        return None;
-    }
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let painter = ui.painter();
-    let sizes: Vec<Vec2> = names.iter().map(|n| painter.layout_no_wrap(n.clone(), font.clone(), Color32::PLACEHOLDER).size()).collect();
-    let rh = sizes.iter().map(|s| s.y).fold(0.0, f32::max);
-    let w = sizes.iter().map(|s| s.x).fold(0.0, f32::max) + 1.2 * rh + 16.0;
-    let h = names.len() as f32 * (rh + ui.spacing().item_spacing.y) + 8.0;
-    Some(egui::Rect::from_min_size(Pos2::new(frame.max.x - 4.0 - w, frame.min.y + 4.0), egui::vec2(w, h)))
+/// Key of the label of point `i` of series `k` of an x-y plot.
+fn point_key(k: usize, i: usize) -> String {
+    format!("p{k}:{i}")
 }
 
-/// Box of the typeset legend drawn by [`legend`].
-fn own_legend_rect(ui: &egui::Ui, frame: egui::Rect, names: &[String]) -> Option<egui::Rect> {
+/// Font of the legend of an x-y plot (the style's legend size).
+fn legend_font(ui: &egui::Ui, style: &PlotStyle) -> egui::FontId {
+    let mut font = egui::TextStyle::Body.resolve(ui.style());
+    font.size *= style.legend_scale.clamp(0.3, 4.0);
+    font
+}
+
+/// Box of the typeset legend drawn by [`legend`]: where the style puts it
+/// or where it was dragged (`at`).
+fn own_legend_rect(ui: &egui::Ui, frame: egui::Rect, names: &[String], style: &PlotStyle, at: Option<[f64; 2]>) -> Option<egui::Rect> {
     if names.is_empty() {
         return None;
     }
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = legend_font(ui, style);
     let painter = ui.painter_at(frame);
     let shaped: Vec<varname::Shaped> = names.iter().map(|n| varname::shape(&painter, &varname::label_segs(n), &font, Color32::PLACEHOLDER)).collect();
     let icon = font.size;
     let (pad, gap) = (6.0, 4.0);
     let rh = shaped.iter().map(|s| s.size.y).fold(icon, f32::max);
     let w = shaped.iter().map(|s| s.size.x).fold(0.0, f32::max) + icon + gap + 2.0 * pad;
-    Some(egui::Rect::from_min_size(egui::Pos2::new(frame.max.x - w - 6.0, frame.min.y + 6.0), egui::vec2(w, rh * names.len() as f32 + 2.0 * pad)))
+    let h = rh * names.len() as f32 + 2.0 * pad;
+    Some(egui::Rect::from_min_size(crate::chartview::legend_corner(frame, at, style.legend_loc, w, h), egui::vec2(w, h)))
 }
 
-fn legend(ui: &mut egui::Ui, frame: egui::Rect, entries: &[(String, &Series)], hidden: &std::collections::HashSet<String>) -> Option<String> {
+fn legend(
+    ui: &mut egui::Ui,
+    frame: egui::Rect,
+    entries: &[(String, &Series)],
+    hidden: &std::collections::HashSet<String>,
+    style: &PlotStyle,
+    at: Option<[f64; 2]>,
+) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = legend_font(ui, style);
     let painter = ui.painter_at(frame);
     let shaped: Vec<varname::Shaped> = entries.iter().map(|(n, _)| varname::shape(&painter, &varname::label_segs(n), &font, Color32::PLACEHOLDER)).collect();
     let icon = font.size;
     let (pad, gap) = (6.0, 4.0);
     let rh = shaped.iter().map(|s| s.size.y).fold(icon, f32::max);
     let w = shaped.iter().map(|s| s.size.x).fold(0.0, f32::max) + icon + gap + 2.0 * pad;
-    let bx = egui::Rect::from_min_size(egui::Pos2::new(frame.max.x - w - 6.0, frame.min.y + 6.0), egui::vec2(w, rh * entries.len() as f32 + 2.0 * pad));
+    let names: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
+    let bx = own_legend_rect(ui, frame, &names, style, at)?;
     let v = ui.visuals();
     painter.rect(bx, 4.0, v.extreme_bg_color.gamma_multiply(0.8), egui::Stroke::new(1.0, v.weak_text_color().gamma_multiply(0.5)), egui::StrokeKind::Inside);
     let mut clicked = None;

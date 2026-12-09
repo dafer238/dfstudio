@@ -130,10 +130,26 @@ pub enum LegendLoc {
     LowerRight,
     /// To the right of the axes.
     Outside,
+    /// Midway along an edge of the axes.
+    UpperCenter,
+    LowerCenter,
+    CenterLeft,
+    CenterRight,
 }
 
 impl LegendLoc {
-    pub const ALL: [LegendLoc; 6] = [LegendLoc::Best, LegendLoc::UpperRight, LegendLoc::UpperLeft, LegendLoc::LowerLeft, LegendLoc::LowerRight, LegendLoc::Outside];
+    pub const ALL: [LegendLoc; 10] = [
+        LegendLoc::Best,
+        LegendLoc::UpperLeft,
+        LegendLoc::UpperCenter,
+        LegendLoc::UpperRight,
+        LegendLoc::CenterLeft,
+        LegendLoc::CenterRight,
+        LegendLoc::LowerLeft,
+        LegendLoc::LowerCenter,
+        LegendLoc::LowerRight,
+        LegendLoc::Outside,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             LegendLoc::Best => "Best",
@@ -142,6 +158,43 @@ impl LegendLoc {
             LegendLoc::LowerLeft => "Lower left",
             LegendLoc::LowerRight => "Lower right",
             LegendLoc::Outside => "Outside, right",
+            LegendLoc::UpperCenter => "Upper centre",
+            LegendLoc::LowerCenter => "Lower centre",
+            LegendLoc::CenterLeft => "Centre left",
+            LegendLoc::CenterRight => "Centre right",
+        }
+    }
+    /// Top-left corner of a `w` x `h` legend inside the box `[l, t, r, b]`
+    /// (y down), `inset` from its edges; `None` for Best and Outside.
+    pub fn place(self, b: [f32; 4], w: f32, h: f32, inset: f32) -> Option<[f32; 2]> {
+        let [l, t, r, bot] = b;
+        let (x0, xm, x1) = (l + inset, 0.5 * (l + r - w), r - inset - w);
+        let (y0, ym, y1) = (t + inset, 0.5 * (t + bot - h), bot - inset - h);
+        Some(match self {
+            LegendLoc::UpperLeft => [x0, y0],
+            LegendLoc::UpperCenter => [xm, y0],
+            LegendLoc::UpperRight => [x1, y0],
+            LegendLoc::CenterLeft => [x0, ym],
+            LegendLoc::CenterRight => [x1, ym],
+            LegendLoc::LowerLeft => [x0, y1],
+            LegendLoc::LowerCenter => [xm, y1],
+            LegendLoc::LowerRight => [x1, y1],
+            LegendLoc::Best | LegendLoc::Outside => return None,
+        })
+    }
+    /// matplotlib's `loc` of the legend (`Outside`: anchored at the right of the axes).
+    pub fn mpl(self) -> &'static str {
+        match self {
+            LegendLoc::Best => "best",
+            LegendLoc::UpperRight => "upper right",
+            LegendLoc::UpperLeft => "upper left",
+            LegendLoc::LowerLeft => "lower left",
+            LegendLoc::LowerRight => "lower right",
+            LegendLoc::UpperCenter => "upper center",
+            LegendLoc::LowerCenter => "lower center",
+            LegendLoc::CenterLeft => "center left",
+            LegendLoc::CenterRight => "center right",
+            LegendLoc::Outside => "upper left",
         }
     }
 }
@@ -193,6 +246,10 @@ pub struct PlotStyle {
     pub label_leaders: bool,
     /// Labels on a box with a thin border.
     pub label_boxes: bool,
+    /// Size of the legend text, relative to its default (0.9 of the font).
+    pub legend_scale: f32,
+    /// Size of labels and annotations, relative to their default.
+    pub label_scale: f32,
 }
 
 impl Default for PlotStyle {
@@ -238,6 +295,8 @@ impl PlotStyle {
             legend_alpha: 1.0,
             label_leaders: true,
             label_boxes: false,
+            legend_scale: 1.0,
+            label_scale: 1.0,
         };
         match p {
             Preset::Ieee => PlotStyle { palette: Palette::Ieee, cycle_lines: true, cycle_markers: true, font_pt: 8.0, ..base },

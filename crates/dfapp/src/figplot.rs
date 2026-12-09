@@ -209,6 +209,12 @@ pub struct PlotSpec {
     /// Messages about the data (points that could not be computed...),
     /// shown above the chart in the app and never exported.
     pub notes: Vec<String>,
+    /// Texts that can be dragged on screen: (index in `texts`, key given
+    /// back with the new position by [`crate::chartview::take_moved`]).
+    pub movable: Vec<(usize, String)>,
+    /// Legend moved by hand: its top-left corner as fractions of the axes
+    /// frame (x from the left, y from the top); `None`: the style's place.
+    pub legend_at: Option<[f64; 2]>,
 }
 
 /// Apply hand-set limits to a range (in the axis' own scale); a pair that
@@ -608,12 +614,14 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     let fam = st.family;
     let pw = |p: &Pieces| -> f32 { p.iter().map(|(t, _, rel)| crate::figure::text_width(fam, false, t, fs * rel)).sum() };
     let legend_items = legend_entries(spec);
-    let fsl = fs * 0.9;
+    let fsl = fs * 0.9 * st.legend_scale.clamp(0.3, 4.0);
+    // labels and annotations
+    let fst = fs * st.label_scale.clamp(0.3, 4.0);
     let handle = 2.0 * fsl;
     let leg_w =
         if legend_items.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + handle + 0.8 * fsl + legend_items.iter().map(|s| fig.width(&segs(s.label()), fsl, false)).fold(0.0, f32::max) };
     let leg_h = if legend_items.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + legend_items.len() as f32 * fsl + (legend_items.len() as f32 - 1.0) * 0.5 * fsl };
-    let outside = st.legend_loc == LegendLoc::Outside && !legend_items.is_empty();
+    let outside = st.legend_loc == LegendLoc::Outside && spec.legend_at.is_none() && !legend_items.is_empty();
 
     // bar categories: words wrapped to the width of a slot
     let bar_fs = fs * 0.85;
@@ -782,14 +790,16 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     let legend_pos = (!legend_items.is_empty()).then(|| {
         let inset = 0.5 * fsl;
         let (lw, lh) = (leg_w, leg_h);
+        if let Some(a) = spec.legend_at.filter(|a| a.iter().all(|v| v.is_finite())) {
+            return [l + a[0] as f32 * (r - l), t + a[1] as f32 * (b - t)];
+        }
         let corners = [[r - inset - lw, t + inset], [l + inset, t + inset], [l + inset, b - inset - lh], [r - inset - lw, b - inset - lh]];
+        if let Some(p) = st.legend_loc.place([l, t, r, b], lw, lh, inset) {
+            return p;
+        }
         match st.legend_loc {
-            LegendLoc::UpperRight => corners[0],
-            LegendLoc::UpperLeft => corners[1],
-            LegendLoc::LowerLeft => corners[2],
-            LegendLoc::LowerRight => corners[3],
             LegendLoc::Outside => [r + cb_w + pad + if has_y2 { 0.0 } else { tick }, t],
-            LegendLoc::Best => {
+            _ => {
                 // the corner covering the fewest points (vertices of every series)
                 let mut pts: Vec<[f32; 2]> = spec.series.iter().flat_map(|s| to_screen(s).into_iter().flatten()).collect();
                 pts.extend(spec.patches.iter().flat_map(|pa| pa.pts.iter().map(|p| [fx(tx(p[0], lx)), fy(tx(p[1], ly))])));
@@ -823,7 +833,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         if !inside(p) {
             continue;
         }
-        let size = fs * tsp.rel;
+        let size = fst * tsp.rel;
         let clear = 0.2 * size + if tsp.bold { st.marker_pt } else { 0.0 };
         let it = item(&fig, p, &tsp.text, size, tsp.bold, clear, tsp.above, tsp.color.map(|c| st.show(c)).unwrap_or(fg));
         if tsp.bold {
@@ -835,7 +845,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     for v in &spec.vlines {
         let p = [fx(tx(v.x, lx)), fy(tx(v.y, ly))];
         if inside(p) && !v.label.is_empty() {
-            items.push(item(&fig, p, &v.label, fs * 0.8, false, 0.2 * fs, true, st.show(v.color)));
+            items.push(item(&fig, p, &v.label, fst * 0.8, false, 0.2 * fs, true, st.show(v.color)));
         }
     }
     items.append(&mut later);
@@ -846,7 +856,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
             let p = [fx(x), if s.y2 { fy2(y) } else { fy(y) }];
             if inside(p) {
                 let clear = 0.15 * fs + if s.marker != Marker::None { s.size } else { 0.0 };
-                items.push(item(&fig, p, text, fs * 0.75, false, clear, true, st.show(s.color)));
+                items.push(item(&fig, p, text, fst * 0.75, false, clear, true, st.show(s.color)));
             }
         }
     }
@@ -897,7 +907,7 @@ pub fn render(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     for tsp in spec.texts.iter().filter(|t| t.pin.is_some()) {
         let p = [fx(tx(tsp.at[0], lx)), fy(tx(tsp.at[1], ly))];
         if inside(p) {
-            pinned_text(&mut fig, p, tsp, fs, tsp.color.map(|c| st.show(c)).unwrap_or(fg));
+            pinned_text(&mut fig, p, tsp, fst, tsp.color.map(|c| st.show(c)).unwrap_or(fg));
         }
     }
     // frame and ticks
@@ -1204,7 +1214,8 @@ fn render_frameless(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
     let fg = ink.fg;
     let pad = 0.5 * fs;
     let entries = legend_entries(spec);
-    let fsl = fs * 0.9;
+    let fsl = fs * 0.9 * st.legend_scale.clamp(0.3, 4.0);
+    let fst = fs * st.label_scale.clamp(0.3, 4.0);
     let handle = 2.0 * fsl;
     let leg_w = if entries.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + handle + 0.8 * fsl + entries.iter().map(|e| fig.width(&segs(e.label()), fsl, false)).fold(0.0, f32::max) };
     let leg_h = if entries.is_empty() { 0.0 } else { 2.0 * 0.4 * fsl + entries.len() as f32 * fsl + (entries.len() as f32 - 1.0) * 0.5 * fsl };
@@ -1236,7 +1247,7 @@ fn render_frameless(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         let map = |p: [f64; 2]| [off[0] + (p[0] - x0) as f32 * scale, off[1] + (y1 - p[1]) as f32 * scale];
         let (mut l2, mut t2, mut r2, mut b2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for t in spec.texts.iter().filter(|t| t.pin.is_some()) {
-            let e = pinned_extent(&fig, t, fs);
+            let e = pinned_extent(&fig, t, fst);
             let p = map(t.at);
             l2 = l2.max(area[0] - (p[0] + e[0]));
             r2 = r2.max(p[0] + e[2] - area[2]);
@@ -1274,9 +1285,9 @@ fn render_frameless(spec: &PlotSpec, st: &PlotStyle, w: f32, h: f32) -> Figure {
         let p = map(t.at);
         let color = t.color.map(|c| st.show(c)).unwrap_or(fg);
         if t.pin.is_some() {
-            pinned_text(&mut fig, p, t, fs, color);
+            pinned_text(&mut fig, p, t, fst, color);
         } else {
-            fig.rich([p[0] + 0.2 * fs, p[1] - 0.2 * fs], fs * t.rel, &crate::varname::label_segs(&t.text), t.bold, HAlign::Left, color);
+            fig.rich([p[0] + 0.2 * fst, p[1] - 0.2 * fst], fst * t.rel, &crate::varname::label_segs(&t.text), t.bold, HAlign::Left, color);
         }
     }
     if !spec.title.is_empty() {
@@ -1323,6 +1334,52 @@ mod tests {
         assert!(svg.matches("opacity=\"0.400\"").count() >= 4, "{svg}");
         let py = crate::chartpy::python("t", &spec, &PlotStyle::default());
         assert!(py.contains("alpha=0.400"), "{py}");
+    }
+
+    /// The legend goes to the preset place, or where it was dragged (its
+    /// top-left corner as fractions of the axes), at the style's size; a
+    /// moved label is drawn at the label size.
+    #[test]
+    fn legend_place_and_size() {
+        let mut s = SeriesSpec::line(vec![[0.0, 0.0], [1.0, 1.0]], [200, 0, 0], 1.0);
+        s.label = vec![Lbl::Text("Alpha".into())];
+        s.legend = true;
+        let mut spec = PlotSpec { series: vec![s], legend: true, ..Default::default() };
+        spec.texts.push(TextSpec::pinned([0.5, 0.5], "Note", HAlign::Center, 0, 1.0));
+        let text = |fig: &Figure, t: &str| {
+            fig.prims
+                .iter()
+                .find_map(|p| match p {
+                    crate::figure::Prim::Text { at, runs, .. } if runs.iter().map(|r| r.text.as_str()).collect::<String>() == t => Some((*at, runs[0].size)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mut st = PlotStyle::default();
+        let at = |spec: &PlotSpec, st: &PlotStyle| text(&render(spec, st, 240.0, 180.0), "Alpha");
+        st.legend_loc = LegendLoc::UpperLeft;
+        let [xl, yl] = at(&spec, &st).0;
+        st.legend_loc = LegendLoc::LowerCenter;
+        let [xc, yc] = at(&spec, &st).0;
+        st.legend_loc = LegendLoc::CenterRight;
+        let [xr, ym] = at(&spec, &st).0;
+        assert!(xl < xc && xc < xr, "{xl} {xc} {xr}");
+        assert!(yl < ym && ym < yc, "{yl} {ym} {yc}");
+        // dragged: the preset no longer applies
+        spec.legend_at = Some([0.0, 0.0]);
+        let (a0, size1) = at(&spec, &st);
+        // at the corner of the axes; the preset keeps a small inset from it
+        let inset = xl - a0[0];
+        assert!(inset > 0.0 && inset < 6.0 && (yl - a0[1] - inset).abs() < 1e-3, "{a0:?} {xl} {yl}");
+        spec.legend_at = Some([0.5, 0.5]);
+        let a1 = at(&spec, &st).0;
+        assert!(a1[0] > a0[0] + 50.0 && a1[1] > a0[1] + 30.0, "{a0:?} {a1:?}");
+        st.legend_scale = 2.0;
+        st.label_scale = 1.5;
+        let fig = render(&spec, &st, 240.0, 180.0);
+        assert!((text(&fig, "Alpha").1 - 2.0 * size1).abs() < 1e-3);
+        let st1 = PlotStyle::default();
+        assert!((text(&fig, "Note").1 - 1.5 * text(&render(&spec, &st1, 240.0, 180.0), "Note").1).abs() < 1e-3);
     }
 
     #[test]

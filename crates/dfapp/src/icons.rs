@@ -5,7 +5,7 @@ use eframe::egui::{self, ImageSource, Vec2};
 
 /// Names of all icons.
 #[cfg(test)]
-pub const NAMES: [&str; 46] = [
+pub const NAMES: [&str; 48] = [
     "turbine",
     "compressor",
     "pump",
@@ -52,6 +52,8 @@ pub const NAMES: [&str; 46] = [
     "chart",
     "report",
     "table",
+    "lock",
+    "unlock",
 ];
 
 /// Icon by name; unknown names give the text icon.
@@ -90,6 +92,8 @@ pub fn source(name: &str) -> ImageSource<'static> {
         "chart" => egui::include_image!("../assets/icons/chart.svg"),
         "report" => egui::include_image!("../assets/icons/report.svg"),
         "table" => egui::include_image!("../assets/icons/table.svg"),
+        "lock" => egui::include_image!("../assets/icons/lock.svg"),
+        "unlock" => egui::include_image!("../assets/icons/unlock.svg"),
         "sun" => egui::include_image!("../assets/icons/sun.svg"),
         "moon" => egui::include_image!("../assets/icons/moon.svg"),
         "monitor" => egui::include_image!("../assets/icons/monitor.svg"),

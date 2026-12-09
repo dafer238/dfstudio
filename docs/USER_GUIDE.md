@@ -820,9 +820,19 @@ SVG, PDF, EMF, PNG, JPEG or a Python (matplotlib) script.
     cold profiles (those of its T-Q chart), so that no line joins two
     different exchangers. The exchangers are ordered by the duty-weighted
     mean temperature of their cold side (cooler, recuperators, then the
-    heat-input exchangers) or as listed in the diagram; any can be left
-    out, and dashed separators, the exchanger names and each exchanger's
-    minimum approach can be shown.
+    heat-input exchangers), as listed in the diagram, or in a **custom**
+    order: the side panel lists the exchangers in drawing order, and the
+    ⏶/⏷ arrows move one up or down (which switches to the custom order;
+    an exchanger added later goes after the others, by cold-side
+    temperature). Any exchanger can be left out with its box, and dashed
+    separators, the exchanger names and each exchanger's **minimum
+    approach** can be shown: a dashed marker between the hot and cold
+    profiles where they are closest, labelled with that temperature
+    difference (`ΔT = 4.7 °C`) to the plot's *Decimals*. The names and the ΔT labels can be dragged on the plot; a
+    moved label keeps its place within its exchanger's interval when the
+    order changes or exchangers are left out. The profiles are computed
+    once per solution (and per cycle diagram), so restyling the plot, its
+    colours or its labels does not compute them again.
   * **Mixture phase diagram (T-x-y, P-x-y)** of a binary mixture with
     CoolProp's Helmholtz-energy mixture model, of the GERG-2008 form
     (Kunz & Wagner, 2012; Bell et al., 2014):
@@ -911,7 +921,50 @@ light grey) and their opacity; *Legend box* the colour of the legend
 background (*auto*: the figure background) and its opacity (0 lets the
 curves show through, as matplotlib's `framealpha`). Opacity is written as
 true transparency in PDF and SVG and blended with the background in EMF,
-which has no transparency.
+which has no transparency. *Legend* places the legend at the best free
+corner (*Best*), at one of the four corners, at the middle of one of the
+four sides (*Upper centre*, *Lower centre*, *Centre left*, *Centre right*)
+or outside the axes, at the right. *Legend size* and *Label size* scale the
+text of the legend and of the labels (state numbers, isobar pressures,
+process and data labels, chart annotations and the names of the exchanger
+chain) from 0.5 to 2 times their default size; they are part of the style
+and apply to every plot, on screen, in exported figures and in Python
+scripts.
+
+**Moving the legend and labels by hand.** On screen, drag the legend or
+any label of a plot to put it where it reads best; dragging anywhere else
+still pans the plot. A dragged legend keeps its place (as a fraction of
+the axes) until a *Legend* position is chosen again in the style, which
+puts every plot's legend back at that position. A dragged label is
+centred where it was dropped and keeps that place in data coordinates
+(it follows the axes when the plot is zoomed or panned); the labels not
+moved keep their automatic placement.
+**Reset labels** (in the plot's side panel, under *Grid* and *Legend*)
+puts every moved label of the plot back in its automatic place. Moved
+labels and the legend are saved with the project and used in exported
+figures and Python scripts (`loc`/`bbox_to_anchor` of `ax.legend`).
+
+**Locking a plot.** The **Lock** menu next to *Export…* and *Copy* keeps a
+finished plot from being changed by mistake; exporting and copying stay
+available. *Lock all* locks everything at once; each part can also be
+locked on its own:
+
+* *Labels and legend*: they can no longer be dragged, and *Reset labels*
+  and a new *Legend* position in the style leave them where they are.
+* *Pan*: dragging and scrolling no longer move the view (or turn a 3D
+  plot).
+* *Zoom*: Ctrl + scroll, pinch, box zoom (right-button drag) and dragging
+  an axis no longer zoom (a 3D plot's scroll no longer zooms). With both
+  pan and zoom locked, double-click no longer resets the view, so the
+  region shown, and exported with *As zoomed on screen*, stays as it was.
+* *Data and settings*: the plot's side panel is greyed out, the export
+  window no longer offers its grid and legend, clicking a legend entry no
+  longer hides a series, choosing a style preset leaves its series' colours,
+  lines and markers as they are, and the plot cannot be deleted.
+
+The button reads *Lock*, *Partly locked* or *Locked*. The locks are saved
+with the project; a copy made with *copy* in the plot list starts
+unlocked.
 
 **Text in PDF and SVG.** Text is drawn as the shapes of the glyphs of the
 bundled Liberation fonts, so a figure looks the same in every viewer,

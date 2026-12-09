@@ -224,9 +224,10 @@ fn bounds(spec: &PlotSpec) -> Option<[f64; 4]> {
     b[0].is_finite().then_some(b)
 }
 
-/// Draw a chart; returns the visible region (x0, x1, y0, y1) in data units,
+/// Draw a chart, with pan, zoom and dragging the labels and the legend as
+/// `lock` allows; returns the visible region (x0, x1, y0, y1) in data units,
 /// for the export of the zoomed view.
-pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> Option<[f64; 4]> {
+pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle, lock: crate::plots::PlotLock) -> Option<[f64; 4]> {
     if !spec.title.is_empty() {
         // titles are prose ("Energy flows [kW]"), not variable names
         ui.vertical_centered(|ui| ui.heading(&spec.title));
@@ -294,7 +295,7 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
                     plot = plot.grid_color(base.gamma_multiply(style.grid_alpha.clamp(0.0, 1.0)));
                 }
             }
-            plot.show(ui, |pu| pu.pointer_coordinate())
+            lock.view(plot).show(ui, |pu| pu.pointer_coordinate())
         })
         .inner;
     let t = r.transform;
@@ -375,12 +376,15 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
             points.push((*p, tip));
         }
     }
-    let fs_px = body.size;
-    for tsp in &spec.texts {
+    let fs_px = body.size * style.label_scale.clamp(0.3, 4.0);
+    // screen rectangles of the texts that can be dragged
+    let mut drag_rects: Vec<(egui::Rect, &str)> = Vec::new();
+    for (ti, tsp) in spec.texts.iter().enumerate() {
         let p = scr(tsp.at, false);
         if !ok(&p) || !frame.contains(p) {
             continue;
         }
+        let key = spec.movable.iter().find(|m| m.0 == ti).map(|m| m.1.as_str());
         let color = tsp.color.map(|c| c32(style.show(c))).unwrap_or_else(|| ui.visuals().strong_text_color());
         let font = egui::FontId::proportional(fs_px * tsp.rel);
         match tsp.pin {
@@ -393,13 +397,17 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
                     0 => p.y - (n - 1.0) * lh / 2.0,
                     _ => p.y + 2.0,
                 };
+                let mut rect = egui::Rect::NOTHING;
                 for (k, l) in lines.iter().enumerate() {
-                    varname::paint(&painter, Pos2::new(p.x, y0 + k as f32 * lh), align2(pin.align, pin.v), &varname::label_segs(l), font.clone(), color);
+                    rect = rect.union(varname::paint(&painter, Pos2::new(p.x, y0 + k as f32 * lh), align2(pin.align, pin.v), &varname::label_segs(l), font.clone(), color));
+                }
+                if let Some(key) = key {
+                    drag_rects.push((rect, key));
                 }
             }
             None => {
                 let off = if tsp.above { -4.0 } else { 4.0 };
-                varname::paint(
+                let rect = varname::paint(
                     &painter,
                     Pos2::new(p.x + 4.0, p.y + off),
                     if tsp.above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP },
@@ -407,10 +415,22 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
                     font,
                     color,
                 );
+                if let Some(key) = key {
+                    drag_rects.push((rect, key));
+                }
             }
         }
     }
-    legend(ui, &painter, frame, spec, style);
+    // a dragged text: its new centre in data units, for the caller
+    for (rect, key) in drag_rects.into_iter().filter(|_| !lock.labels) {
+        drag_text(ui, id, key, rect, &t, lx, ly);
+    }
+    if let Some(bx) = legend(ui, &painter, frame, spec, style) {
+        // the legend of a chart with axes can be dragged
+        if !frameless && !lock.labels {
+            drag_legend(ui, id, frame, bx);
+        }
+    }
     if let Some(cb) = &spec.colorbar {
         let rect = egui::Rect::from_min_max(Pos2::new(plot_rect.max.x + 8.0, frame.min.y), Pos2::new(avail.max.x, frame.max.y));
         colorbar(ui, rect, cb);
@@ -437,6 +457,51 @@ pub fn show(ui: &mut egui::Ui, id: &str, spec: &PlotSpec, style: &PlotStyle) -> 
     Some([back(bd.min()[0], lx), back(bd.max()[0], lx), back(bd.min()[1], ly), back(bd.max()[1], ly)])
 }
 
+fn moved_id(id: &str) -> egui::Id {
+    egui::Id::NULL.with(("chart_text_moved", id))
+}
+
+fn grab_cursor(ui: &egui::Ui, resp: &egui::Response) {
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+}
+
+/// Let the label drawn in `rect` on plot `id` be dragged; its new centre,
+/// in data units (log axes undone), is given back by [`take_moved`]. The
+/// widget is registered after the plot, so it takes the drag from the pan.
+pub(crate) fn drag_text(ui: &egui::Ui, id: &str, key: &str, rect: egui::Rect, t: &egui_plot::PlotTransform, lx: bool, ly: bool) {
+    let resp = ui.interact(rect.expand(2.0), egui::Id::NULL.with(("chart_text", id, key)), egui::Sense::drag());
+    grab_cursor(ui, &resp);
+    if resp.dragged() && resp.drag_delta() != egui::Vec2::ZERO {
+        let v = t.value_from_position(rect.center() + resp.drag_delta());
+        let back = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
+        let at = [back(v.x, lx), back(v.y, ly)];
+        if at.iter().all(|v| v.is_finite()) {
+            ui.ctx().data_mut(|d| d.insert_temp(moved_id(id), (key.to_string(), at)));
+        }
+    }
+}
+
+/// Let the legend drawn in `bx` on plot `id` be dragged; its new top-left
+/// corner, as fractions of the frame, is given back by [`take_moved`] with
+/// [`LEGEND_KEY`].
+pub(crate) fn drag_legend(ui: &egui::Ui, id: &str, frame: egui::Rect, bx: egui::Rect) {
+    let resp = ui.interact(bx, egui::Id::NULL.with(("chart_legend", id)), egui::Sense::drag());
+    grab_cursor(ui, &resp);
+    if resp.dragged() && resp.drag_delta() != egui::Vec2::ZERO {
+        let p = bx.min + resp.drag_delta();
+        let at = [((p.x - frame.min.x) / frame.width()) as f64, ((p.y - frame.min.y) / frame.height()) as f64];
+        ui.ctx().data_mut(|d| d.insert_temp(moved_id(id), (LEGEND_KEY.to_string(), at)));
+    }
+}
+
+/// The text of chart `id` dragged in this frame: its key and the new
+/// position of its centre, in data units.
+pub fn take_moved(ui: &egui::Ui, id: &str) -> Option<(String, [f64; 2])> {
+    ui.ctx().data_mut(|d| d.remove_temp::<(String, [f64; 2])>(moved_id(id)))
+}
+
 fn min_gap(c: &[(f64, String)]) -> f64 {
     let mut v: Vec<f64> = c.iter().map(|c| c.0).collect();
     v.sort_by(|a, b| a.total_cmp(b));
@@ -460,27 +525,36 @@ fn fmt(log: bool) -> impl Fn(GridMark, &std::ops::RangeInclusive<f64>) -> String
     }
 }
 
-/// Legend with the swatches of the shapes and series, in the corner the
-/// style asks for (inside the frame).
-fn legend(ui: &egui::Ui, painter: &egui::Painter, frame: egui::Rect, spec: &PlotSpec, style: &PlotStyle) {
+/// Key given by [`take_moved`] for the legend (its position: fractions of
+/// the frame).
+pub const LEGEND_KEY: &str = "legend";
+
+/// Top-left corner of a `w` x `h` legend in `frame`: where it was dragged,
+/// else where the style puts it (Best and Outside: the upper right corner).
+pub fn legend_corner(frame: egui::Rect, at: Option<[f64; 2]>, loc: crate::plotstyle::LegendLoc, w: f32, h: f32) -> Pos2 {
+    if let Some(a) = at.filter(|a| a.iter().all(|v| v.is_finite())) {
+        return Pos2::new(frame.min.x + a[0] as f32 * frame.width(), frame.min.y + a[1] as f32 * frame.height());
+    }
+    let p = loc.place([frame.min.x, frame.min.y, frame.max.x, frame.max.y], w, h, 6.0).unwrap_or([frame.max.x - w - 6.0, frame.min.y + 6.0]);
+    Pos2::new(p[0], p[1])
+}
+
+/// Legend with the swatches of the shapes and series, where the style or
+/// a drag puts it (inside the frame); returns its box.
+pub(crate) fn legend(ui: &egui::Ui, painter: &egui::Painter, frame: egui::Rect, spec: &PlotSpec, style: &PlotStyle) -> Option<egui::Rect> {
     let entries = legend_entries(spec);
     if entries.is_empty() {
-        return;
+        return None;
     }
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut font = egui::TextStyle::Body.resolve(ui.style());
+    font.size *= style.legend_scale.clamp(0.3, 4.0);
     let shaped: Vec<varname::Shaped> = entries.iter().map(|e| varname::shape(painter, &segs(e.label()), &font, Color32::PLACEHOLDER)).collect();
     let icon = font.size * 1.6;
     let (pad, gap) = (6.0, 6.0);
     let rh = shaped.iter().map(|s| s.size.y).fold(font.size, f32::max) + 2.0;
     let w = shaped.iter().map(|s| s.size.x).fold(0.0, f32::max) + icon + gap + 2.0 * pad;
     let h = rh * entries.len() as f32 + 2.0 * pad;
-    use crate::plotstyle::LegendLoc;
-    let min = match style.legend_loc {
-        LegendLoc::UpperLeft => Pos2::new(frame.min.x + 6.0, frame.min.y + 6.0),
-        LegendLoc::LowerLeft => Pos2::new(frame.min.x + 6.0, frame.max.y - h - 6.0),
-        LegendLoc::LowerRight => Pos2::new(frame.max.x - w - 6.0, frame.max.y - h - 6.0),
-        _ => Pos2::new(frame.max.x - w - 6.0, frame.min.y + 6.0),
-    };
+    let min = legend_corner(frame, spec.legend_at, style.legend_loc, w, h);
     let bx = egui::Rect::from_min_size(min, egui::vec2(w, h));
     let v = ui.visuals();
     painter.rect(
@@ -521,6 +595,7 @@ fn legend(ui: &egui::Ui, painter: &egui::Painter, frame: egui::Rect, spec: &Plot
         }
         sh.paint(painter, Pos2::new(x1 + gap, cy - sh.size.y / 2.0), v.text_color());
     }
+    Some(bx)
 }
 
 fn colorbar(ui: &egui::Ui, rect: egui::Rect, cb: &ColorbarSpec) {

@@ -1092,7 +1092,8 @@ impl DfApp {
             _ => false,
         };
         let mut flags = match w.target {
-            Target::Plot(i) => self.s.plots.plots.get(i).map(|p| PlotFlags { grid: p.grid, legend: p.legend }),
+            // a plot whose settings are locked keeps them
+            Target::Plot(i) => self.s.plots.plots.get(i).filter(|p| !p.lock.data).map(|p| PlotFlags { grid: p.grid, legend: p.legend }),
             _ => None,
         };
         let before = (self.s.plots.style.clone(), self.s.export.clone());
