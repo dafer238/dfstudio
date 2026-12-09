@@ -100,6 +100,9 @@ pub enum ChainOrder {
     ColdSide,
     /// As the exchangers are listed in the cycle diagram.
     Diagram,
+    /// As arranged by hand in the side panel (`chain_custom`); exchangers
+    /// not in that list follow, by cold-side temperature.
+    Custom,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -122,14 +125,19 @@ pub struct CompositeOpts {
     /// Shifted temperatures (T ∓ ΔT_min/2) on the composite curves.
     pub shifted: bool,
     pub decimals: i32,
-    /// Exchanger chain: order, exchangers left out (component ids), names
-    /// above the intervals, separators between them, and the minimum
-    /// approach of each exchanger.
+    /// Exchanger chain: order (and the hand-set one, component ids),
+    /// exchangers left out (component ids), names above the intervals,
+    /// separators between them, and the minimum approach of each exchanger.
     pub chain_order: ChainOrder,
+    pub chain_custom: Vec<u32>,
     pub chain_off: Vec<u32>,
     pub chain_names: bool,
     pub chain_sep: bool,
     pub chain_pinch: bool,
+    /// Names and minimum-approach labels moved by hand, by key (`hx<id>`,
+    /// `dt<id>`): (position across the exchanger's duty interval, 0 to 1;
+    /// temperature in K). Others are placed automatically.
+    pub chain_at: std::collections::BTreeMap<String, [f64; 2]>,
 }
 
 impl Default for CompositeOpts {
@@ -147,10 +155,12 @@ impl Default for CompositeOpts {
             shifted: false,
             decimals: -1,
             chain_order: ChainOrder::ColdSide,
+            chain_custom: Vec::new(),
             chain_off: Vec::new(),
             chain_names: true,
             chain_sep: true,
             chain_pinch: false,
+            chain_at: Default::default(),
         }
     }
 }
@@ -317,11 +327,17 @@ pub fn targets(curves: &[Curve], dt: f64) -> Targets {
 }
 
 /// The exchangers of the chain in drawing order, each with the duty at
-/// which its interval starts (W): those in `off` are left out.
-pub fn chain(mut hx: Vec<HxProfile>, order: ChainOrder, off: &[u32]) -> Vec<(HxProfile, f64)> {
+/// which its interval starts (W): those in `off` are left out; `custom` is
+/// the hand-set order of [`ChainOrder::Custom`].
+pub fn chain(mut hx: Vec<HxProfile>, order: ChainOrder, off: &[u32], custom: &[u32]) -> Vec<(HxProfile, f64)> {
     hx.retain(|h| !off.contains(&h.id));
-    if order == ChainOrder::ColdSide {
-        hx.sort_by(|a, b| a.mean_cold().total_cmp(&b.mean_cold()));
+    match order {
+        ChainOrder::ColdSide => hx.sort_by(|a, b| a.mean_cold().total_cmp(&b.mean_cold())),
+        ChainOrder::Diagram => {}
+        ChainOrder::Custom => {
+            let rank = |h: &HxProfile| custom.iter().position(|id| *id == h.id).unwrap_or(usize::MAX);
+            hx.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.mean_cold().total_cmp(&b.mean_cold())));
+        }
     }
     let mut q0 = 0.0;
     hx.into_iter()
@@ -333,8 +349,104 @@ pub fn chain(mut hx: Vec<HxProfile>, order: ChainOrder, off: &[u32]) -> Vec<(HxP
         .collect()
 }
 
+/// Duty intervals of each exchanger's profile in the chain (the phase-change
+/// points are added); fewer than the 400 of an exchanger's own T-Q chart, for
+/// a plant of several exchangers is computed at once.
+const CHAIN_STEPS: usize = 200;
+
+type Profiles = std::sync::Arc<(Vec<HxProfile>, Vec<(u32, String)>)>;
+
+/// Hash of the solution, the script and the given value (as JSON).
+fn sig(inp: &PlotInputs, more: &impl serde::Serialize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    inp.analysis.gen.hash(&mut h);
+    inp.script.hash(&mut h);
+    serde_json::to_string(more).unwrap_or_default().hash(&mut h);
+    h.finish()
+}
+
+/// Small cache of results that call CoolProp: a style, colour or option
+/// change redraws the chart without computing them again.
+fn cached<T: Clone>(cache: &std::sync::Mutex<Vec<(u64, T)>>, key: u64, make: impl FnOnce() -> T) -> T {
+    if let Some(v) = cache.lock().ok().and_then(|c| c.iter().find(|e| e.0 == key).map(|e| e.1.clone())) {
+        return v;
+    }
+    let v = make();
+    if let Ok(mut c) = cache.lock() {
+        if c.len() >= 8 {
+            c.remove(0);
+        }
+        c.push((key, v.clone()));
+    }
+    v
+}
+
+/// The T-Q profiles of the diagram's exchangers (computed once per
+/// solution and diagram).
+fn profiles(d: &crate::cycle::CycleDiagram, inp: &PlotInputs) -> Profiles {
+    static CACHE: std::sync::Mutex<Vec<(u64, Profiles)>> = std::sync::Mutex::new(Vec::new());
+    let key = sig(inp, &(&d.comps, &d.links));
+    cached(&CACHE, key, || std::sync::Arc::new(crate::components::hx_profiles(d, &cycle_inputs(inp), CHAIN_STEPS)))
+}
+
+/// Every exchanger of the diagram, in the chain's order (the ones left out
+/// included, those that cannot be drawn last): (id, label).
+fn chain_list(o: &CompositeOpts, inp: &PlotInputs) -> Vec<(u32, String)> {
+    let Some(d) = inp.cycle else { return Vec::new() };
+    let all = || d.comps.iter().filter(|c| c.kind.base() == crate::cycle::Kind::HeatExchanger).map(|c| (c.id, c.label.clone())).collect();
+    if inp.analysis.solution.is_none() {
+        return all();
+    }
+    let p = profiles(d, inp);
+    let mut v: Vec<(u32, String)> = chain(p.0.clone(), o.chain_order, &[], &o.chain_custom).into_iter().map(|(h, _)| (h.id, h.label)).collect();
+    v.extend(p.1.iter().cloned());
+    v
+}
+
+/// Exchanger id of a chain label's key: `hx<id>` (name) or `dt<id>`
+/// (minimum approach).
+fn chain_id(key: &str) -> Option<u32> {
+    key.strip_prefix("hx").or_else(|| key.strip_prefix("dt")).and_then(|k| k.parse().ok())
+}
+
+/// Whether a dragged label is one of the exchanger chain's.
+pub fn is_chain_key(key: &str) -> bool {
+    chain_id(key).is_some()
+}
+
+/// A chain label dragged on screen to `at` (axis units): kept as its
+/// position across the exchanger's interval and its temperature.
+pub fn move_name(def: &mut PlotDef, inp: &PlotInputs, key: &str, at: [f64; 2]) {
+    let (Some(id), Some(d)) = (chain_id(key), inp.cycle) else { return };
+    let o = &mut def.ch.composite;
+    let m = &inp.analysis.model;
+    let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
+    let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
+    let p = profiles(d, inp);
+    if let Some((h, q0)) = chain(p.0.clone(), o.chain_order, &o.chain_off, &o.chain_custom).into_iter().find(|(h, _)| h.id == id) {
+        let (q, t) = (pu.to_si(at[0]), tu.to_si(at[1]));
+        if h.duty() > 0.0 && q.is_finite() && t.is_finite() {
+            o.chain_at.insert(key.to_string(), [(q - q0) / h.duty(), t]);
+        }
+    }
+}
+
 fn cycle_inputs<'a>(inp: &'a PlotInputs<'a>) -> crate::cycle::CycleInputs<'a> {
     crate::cycle::CycleInputs { analysis: inp.analysis, display_units: inp.display_units, unit_prefs: inp.unit_prefs, script: inp.script }
+}
+
+/// The streams' curves and the warnings, shared by the cache.
+type Curves = std::sync::Arc<(Vec<Curve>, Vec<String>)>;
+
+/// [`curves`], computed once per solution, stream list and units.
+fn curves_cached(o: &CompositeOpts, inp: &PlotInputs) -> (Vec<Curve>, Vec<String>) {
+    static CACHE: std::sync::Mutex<Vec<(u64, Curves)>> = std::sync::Mutex::new(Vec::new());
+    let mut du: Vec<(&String, &String)> = inp.display_units.iter().collect();
+    du.sort();
+    let key = sig(inp, &(&o.streams, du, inp.unit_prefs));
+    let v = cached(&CACHE, key, || std::sync::Arc::new(curves(o, inp)));
+    (v.0.clone(), v.1.clone())
 }
 
 /// The streams' curves in SI (K, W) and the warnings.
@@ -383,7 +495,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
     let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, ..Default::default() };
-    let (cs, warn) = if o.view == View::Chain { (Vec::new(), Vec::new()) } else { curves(o, inp) };
+    let (cs, warn) = if o.view == View::Chain { (Vec::new(), Vec::new()) } else { curves_cached(o, inp) };
     spec.notes.extend(warn);
     let dt = du.to_si(scope.num(&o.dt_min)).max(0.0);
     let dt = if dt.is_finite() { dt } else { 0.0 };
@@ -550,12 +662,13 @@ fn chain_spec(spec: &mut PlotSpec, def: &PlotDef, inp: &PlotInputs, st: &PlotSty
         spec.notes.push("Solve the model to see the exchanger chain.".into());
         return;
     }
-    let (hx, skipped) = crate::components::hx_profiles(d, &cycle_inputs(inp));
+    let p = profiles(d, inp);
+    let (hx, skipped) = (p.0.clone(), &p.1);
     for (_, l) in skipped.iter().filter(|(id, _)| !o.chain_off.contains(id)) {
         spec.notes.push(format!("{l}: not drawn (connect its four streams with state numbers; the hot side must cool and the cold side heat)."));
     }
     let n_all = hx.len() + skipped.len();
-    let ch = chain(hx, o.chain_order, &o.chain_off);
+    let ch = chain(hx, o.chain_order, &o.chain_off, &o.chain_custom);
     if ch.is_empty() {
         if n_all == 0 {
             spec.notes.push("No heat exchanger to draw: add heat exchangers to the cycle diagram (Cycle tab) and connect their four streams.".into());
@@ -580,16 +693,26 @@ fn chain_spec(spec: &mut PlotSpec, def: &PlotDef, inp: &PlotInputs, st: &PlotSty
             s.tips =
                 h.pr.iter()
                     .zip(&p)
-                    .map(|(r, xy)| format!("{}, {side} side\nT = {} {tsym}\nQ̇ = {}{us} of {}{us}", h.label, fmt_val(xy[1], -1), fmt_val(qx(r.0), -1), fmt_val(qx(q), o.decimals)))
+                    .map(|(r, xy)| format!("{}, {side} side\nT = {} {tsym}\nQ̇ = {}{us} of {}{us}", h.label, fmt_val(xy[1], -1), fmt_val(qx(r.0), -1), fmt_val(qx(q), -1)))
                     .collect();
             spec.series.push(s);
         }
         if o.chain_sep && k > 0 {
             spec.vlines.push(VLineSpec { x: qx(*q0), y: f64::NAN, label: String::new(), color: [150, 150, 150] });
         }
+        // a label moved by hand sits centred where it was put; the others
+        // are placed automatically near their point, clear of the curves
+        let label = |spec: &mut PlotSpec, key: String, auto: [f64; 2], above: bool, text: String| {
+            let t = match o.chain_at.get(&key) {
+                Some(&[f, t]) if f.is_finite() && t.is_finite() => TextSpec::pinned([qx(q0 + f * q), tx(t)], text, HAlign::Center, 0, 0.85),
+                _ => TextSpec { at: [qx(auto[0]), tx(auto[1])], text, color: None, above, bold: false, rel: 0.85, pin: None },
+            };
+            spec.movable.push((spec.texts.len(), key));
+            spec.texts.push(t);
+        };
         if o.chain_names {
             let top = h.pr.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-            spec.texts.push(TextSpec { at: [qx(q0 + 0.5 * q), tx(top)], text: h.label.clone(), color: None, above: true, bold: false, rel: 0.85, pin: None });
+            label(spec, format!("hx{}", h.id), [q0 + 0.5 * q, top], true, h.label.clone());
         }
         if o.chain_pinch {
             if let Some(j) = (0..h.pr.len()).min_by(|a, b| (h.pr[*a].1 - h.pr[*a].2).total_cmp(&(h.pr[*b].1 - h.pr[*b].2))) {
@@ -601,6 +724,8 @@ fn chain_spec(spec: &mut PlotSpec, def: &PlotDef, inp: &PlotInputs, st: &PlotSty
                 s.marker_color = st.ink().fg;
                 s.tips = vec![format!("{}: minimum approach\nΔT = {} {dsym}", h.label, fmt_val(du.from_si(th - tc), -1)); 2];
                 spec.series.push(s);
+                let text = format!("ΔT = {} {dsym}", fmt_val(du.from_si(th - tc), o.decimals));
+                label(spec, format!("dt{}", h.id), [q0 + qj, 0.5 * (th + tc)], false, text);
             }
         }
     }
@@ -702,27 +827,44 @@ fn chain_side(ui: &mut egui::Ui, o: &mut CompositeOpts, inp: &PlotInputs) {
             .small()
             .weak(),
     );
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Order");
         ui.selectable_value(&mut o.chain_order, ChainOrder::ColdSide, "cold-side temperature")
             .on_hover_text("Coldest first, by the duty-weighted mean temperature of each exchanger's cold side");
         ui.selectable_value(&mut o.chain_order, ChainOrder::Diagram, "as in the diagram");
+        ui.selectable_value(&mut o.chain_order, ChainOrder::Custom, "custom").on_hover_text("As arranged with the arrows below");
     });
     ui.strong("Exchangers");
-    let ids: Vec<(u32, String)> =
-        inp.cycle.map(|d| d.comps.iter().filter(|c| c.kind.base() == crate::cycle::Kind::HeatExchanger).map(|c| (c.id, c.label.clone())).collect()).unwrap_or_default();
+    ui.label(RichText::new("In drawing order. The arrows move an exchanger (custom order); the box leaves it out.").small().weak());
+    let ids = chain_list(o, inp);
     if ids.is_empty() {
         ui.label(RichText::new("The cycle diagram has no heat exchanger.").small().weak());
     }
-    for (id, label) in ids {
-        let mut on = !o.chain_off.contains(&id);
-        if ui.checkbox(&mut on, if label.is_empty() { format!("#{id}") } else { label }).changed() {
-            if on {
-                o.chain_off.retain(|x| *x != id);
-            } else {
-                o.chain_off.push(id);
+    let mut swap = None;
+    let n = ids.len();
+    for (k, (id, label)) in ids.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(k > 0, egui::Button::new("⏶").small()).on_hover_text("Move up (earlier on the duty axis)").clicked() {
+                swap = Some((k, k - 1));
             }
-        }
+            if ui.add_enabled(k + 1 < n, egui::Button::new("⏷").small()).on_hover_text("Move down (later on the duty axis)").clicked() {
+                swap = Some((k, k + 1));
+            }
+            let mut on = !o.chain_off.contains(id);
+            if ui.checkbox(&mut on, if label.is_empty() { format!("#{id}") } else { label.clone() }).changed() {
+                if on {
+                    o.chain_off.retain(|x| x != id);
+                } else {
+                    o.chain_off.push(*id);
+                }
+            }
+        });
+    }
+    if let Some((a, b)) = swap {
+        let mut v: Vec<u32> = ids.iter().map(|x| x.0).collect();
+        v.swap(a, b);
+        o.chain_custom = v;
+        o.chain_order = ChainOrder::Custom;
     }
     ui.separator();
     ui.horizontal(|ui| {
@@ -733,9 +875,13 @@ fn chain_side(ui: &mut egui::Ui, o: &mut CompositeOpts, inp: &PlotInputs) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut o.chain_names, "Names");
         ui.checkbox(&mut o.chain_sep, "Separators");
-        ui.checkbox(&mut o.chain_pinch, "Minimum approach").on_hover_text("Each exchanger's smallest hot-cold temperature difference");
     });
-    crate::charts::decimals_ui(ui, &mut o.decimals);
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut o.chain_pinch, "Minimum approach").on_hover_text("Each exchanger's smallest hot-cold temperature difference, marked and labelled with its value");
+        if o.chain_pinch {
+            crate::charts::decimals_ui(ui, &mut o.decimals);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -783,9 +929,13 @@ mod tests {
         let hxs = vec![hx(1, "PHX", 700.0, 1000.0, 100.0), hx(2, "WCC", 290.0, 300.0, 50.0), hx(3, "RHX", 350.0, 650.0, 80.0)];
         assert!((hxs[2].mean_cold() - 500.0).abs() < 1e-9);
         let ids = |c: &[(HxProfile, f64)]| c.iter().map(|(h, q0)| (h.id, *q0)).collect::<Vec<_>>();
-        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::ColdSide, &[])), vec![(2, 0.0), (3, 50.0), (1, 130.0)]);
-        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::Diagram, &[])), vec![(1, 0.0), (2, 100.0), (3, 150.0)]);
-        assert_eq!(ids(&chain(hxs, ChainOrder::ColdSide, &[3])), vec![(2, 0.0), (1, 50.0)]);
+        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::ColdSide, &[], &[])), vec![(2, 0.0), (3, 50.0), (1, 130.0)]);
+        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::Diagram, &[], &[])), vec![(1, 0.0), (2, 100.0), (3, 150.0)]);
+        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::ColdSide, &[3], &[])), vec![(2, 0.0), (1, 50.0)]);
+        // by hand: the listed ones first, in that order, the rest by cold side
+        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::Custom, &[], &[1, 2, 3])), vec![(1, 0.0), (2, 100.0), (3, 150.0)]);
+        assert_eq!(ids(&chain(hxs.clone(), ChainOrder::Custom, &[], &[3])), vec![(3, 0.0), (2, 80.0), (1, 130.0)]);
+        assert_eq!(ids(&chain(hxs, ChainOrder::Custom, &[2], &[])), vec![(3, 0.0), (1, 80.0)]);
     }
 
     /// The chain of the recuperated Brayton example: the recuperator's hot
@@ -813,22 +963,47 @@ mod tests {
         def.ch.composite.view = View::Chain;
         def.ch.composite.chain_pinch = true;
         let st = PlotStyle::default();
+        let id = s.cycle.comps.iter().find(|c| c.label == "Recuperator").unwrap().id;
         let spec = spec(&def, &inp, &st);
         assert!(spec.notes.is_empty(), "{:?}", spec.notes);
         // hot, cold and the minimum-approach marker of the one exchanger
         assert_eq!(spec.series.len(), 3);
         assert!(spec.vlines.is_empty());
-        assert_eq!(spec.texts.len(), 1);
+        // the name and the ΔT label, both placed automatically and movable
+        assert_eq!(spec.texts.len(), 2);
         assert_eq!(spec.texts[0].text, "Recuperator");
+        assert!(spec.texts[0].pin.is_none() && spec.texts[1].pin.is_none());
         let (h, c) = (&spec.series[0].pts, &spec.series[1].pts);
         assert_eq!(h.len(), c.len());
         assert!(h.iter().zip(c).all(|(h, c)| h[0] == c[0] && h[1] > c[1]));
+        // the marker spans the smallest difference of the profiles
+        let dt = h.iter().zip(c).map(|(h, c)| h[1] - c[1]).fold(f64::INFINITY, f64::min);
+        let mk = &spec.series[2].pts;
+        assert!((mk[0][1] - mk[1][1] - dt).abs() < 1e-9 * dt.max(1.0), "{mk:?} {dt}");
+        assert!(spec.texts[1].text.starts_with("ΔT = "), "{}", spec.texts[1].text);
+        let keys: Vec<&str> = spec.movable.iter().map(|m| m.1.as_str()).collect();
+        assert_eq!(keys, [format!("hx{id}"), format!("dt{id}")]);
+        // the number follows the decimals set for the plot
+        def.ch.composite.decimals = 2;
+        let s2 = super::spec(&def, &inp, &st);
+        let num = s2.texts[1].text.trim_start_matches("ΔT = ").split(' ').next().unwrap().to_string();
+        assert_eq!(num.split('.').nth(1).map(str::len), Some(2), "{}", s2.texts[1].text);
+        def.ch.composite.decimals = -1;
         let cinp = crate::cycle::CycleInputs { analysis: &a, display_units: &du, unit_prefs: Some(&s.unit_prefs), script: &s.text };
-        let id = s.cycle.comps.iter().find(|c| c.label == "Recuperator").unwrap().id;
         let r = crate::components::report(&s.cycle, &cinp, id, Default::default());
         let tq = r.charts.iter().find(|c| c.title.starts_with("T-Q")).unwrap();
         let q = tq.lines[0].pts.last().unwrap()[0];
         assert!(q > 0.0 && (h.last().unwrap()[0] - q).abs() <= 1e-9 * q, "{} {q}", h.last().unwrap()[0]);
+        // the name dragged to a point stays centred there, kept as a
+        // fraction of the interval and a temperature
+        let key = &spec.movable[0].1;
+        let at = [0.25 * h.last().unwrap()[0], 300.0];
+        crate::pinch::move_name(&mut def, &inp, key, at);
+        let f = def.ch.composite.chain_at[&format!("hx{id}")];
+        assert!((f[0] - 0.25).abs() < 1e-9, "{f:?}");
+        let spec = super::spec(&def, &inp, &st);
+        assert!(spec.texts[0].pin.is_some_and(|p| p.v == 0 && p.align == HAlign::Center));
+        assert!((spec.texts[0].at[0] - at[0]).abs() < 1e-9 * at[0] && (spec.texts[0].at[1] - at[1]).abs() < 1e-9, "{:?}", spec.texts[0].at);
         // leaving the exchanger out leaves nothing to draw, and says so
         def.ch.composite.chain_off = vec![id];
         let spec = super::spec(&def, &inp, &st);

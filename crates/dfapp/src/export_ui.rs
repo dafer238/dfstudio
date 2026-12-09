@@ -345,10 +345,19 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("exp_leg").width(110.0).selected_text(style.legend_loc.label()).show_ui(ui, |ui| {
                 for l in LegendLoc::ALL {
-                    ui.selectable_value(&mut style.legend_loc, l, l.label());
+                    // choosing a place also brings back legends dragged by hand
+                    if ui.selectable_value(&mut style.legend_loc, l, l.label()).clicked() {
+                        action = Action::Restyle(crate::plots::StylePart::LegendPlace);
+                    }
                 }
             });
             ui.checkbox(&mut style.legend_frame, "frame");
+        });
+        ui.end_row();
+        ui.label("Legend size");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(egui::Slider::new(&mut style.legend_scale, 0.5..=2.0).fixed_decimals(2).suffix("×")).on_hover_text("Size of the legend text, relative to the default");
         });
         ui.end_row();
         ui.label("Legend box");
@@ -372,6 +381,13 @@ fn controls(ui: &mut egui::Ui, w: &mut ExportWindow, opts: &mut ExportOpts, styl
             ui.checkbox(&mut style.label_leaders, "leader lines")
                 .on_hover_text("A thin line from a label moved away from its point (to dodge other labels, curves or the frame) back to the point");
             ui.checkbox(&mut style.label_boxes, "boxes").on_hover_text("Labels on a filled box with a thin border, to read them over curves and the grid");
+        });
+        ui.end_row();
+        ui.label("Label size");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(egui::Slider::new(&mut style.label_scale, 0.5..=2.0).fixed_decimals(2).suffix("×"))
+                .on_hover_text("Size of labels, names and annotations (data labels, state numbers, values), relative to the default");
         });
         ui.end_row();
         ui.label("Background");
