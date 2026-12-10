@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-10
+
 ### Changed
 - **Cold start no longer depends on the order of the equations**: the
   robust start-up's tearing sweep visits a block's equations and unknowns in
@@ -890,7 +892,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/dafer238/dfstudio/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/dafer238/dfstudio/compare/v1.8.2...v1.9.0
 [1.8.2]: https://github.com/dafer238/dfstudio/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/dafer238/dfstudio/compare/v1.8.0...v1.8.1
