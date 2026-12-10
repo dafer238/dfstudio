@@ -120,8 +120,13 @@ pub struct Worker {
     pub solving: bool,
     /// Cancel flag of the last solve submitted.
     cancel: Arc<AtomicBool>,
-    /// Live state of the last solve submitted (block, method, residual).
+    /// Live state of the solve running now (block, method, residual):
+    /// one for all solves, reset when each starts, so that it always shows
+    /// the solve that runs rather than one still queued behind it.
     pub progress: dfcore::solver::Progress,
+    /// Generation of the last request submitted, and of the last solve.
+    latest: u64,
+    latest_solve: u64,
 }
 
 impl Worker {
@@ -133,6 +138,7 @@ impl Worker {
             .stack_size(32 << 20)
             .spawn(move || {
                 while let Ok(mut req) = rx_req.recv() {
+                    // (the progress is shared by all requests: see below)
                     // coalesce: keep only the newest request, but never drop an explicit solve
                     while let Ok(r) = rx_req.try_recv() {
                         let solve = req.solve && !r.solve;
@@ -149,6 +155,12 @@ impl Worker {
                             }
                         }
                     }
+                    if let Some(p) = req.solve_opts.progress.as_ref().filter(|_| req.solve) {
+                        if let Ok(mut p) = p.lock() {
+                            *p = Default::default();
+                            p.stage = "Compiling and analysing the equations".into();
+                        }
+                    }
                     let res = run(req);
                     if tx_res.send(res).is_err() {
                         break;
@@ -157,20 +169,34 @@ impl Worker {
                 }
             })
             .expect("spawn analysis thread");
-        Worker { tx, rx, busy: false, solving: false, cancel: Arc::new(AtomicBool::new(false)), progress: Default::default() }
+        Worker { tx, rx, busy: false, solving: false, cancel: Arc::new(AtomicBool::new(false)), progress: Default::default(), latest: 0, latest_solve: 0 }
     }
 
     pub fn submit(&mut self, mut r: Request) {
         self.busy = true;
+        self.latest = r.gen;
         if r.solve {
+            // a newer solve supersedes the one running or queued (e.g. live
+            // solves while a value is typed digit by digit): stop it, so
+            // that the solve of the text on screen starts at once instead
+            // of after the time limit of an intermediate value
+            if self.solving {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
             // a fresh flag per solve: stopping one never stops the next
             self.cancel = Arc::new(AtomicBool::new(false));
             r.solve_opts.cancel = Some(self.cancel.clone());
-            self.progress = Default::default();
             r.solve_opts.progress = Some(self.progress.clone());
             self.solving = true;
+            self.latest_solve = r.gen;
         }
         let _ = self.tx.send(r);
+    }
+
+    /// A solve result made obsolete by a newer solve submitted since (and
+    /// stopped by it): not to be shown.
+    pub fn superseded(&self, a: &Analysis) -> bool {
+        a.explicit_solve && a.gen < self.latest_solve
     }
 
     /// Stop the running solve: the blocks not yet solved are reported as
@@ -180,11 +206,12 @@ impl Worker {
     }
 
     /// One line on the state of the running solve, and a longer hover text;
-    /// `None` before the first block that needs an iteration.
+    /// before the first block that needs an iteration, what precedes it.
     pub fn progress_text(&self) -> Option<(String, String)> {
         let p = self.progress.lock().ok()?.clone();
         if p.block == 0 {
-            return None;
+            let s = if p.stage.is_empty() { "Waiting for the previous analysis to stop".to_string() } else { format!("{}…", p.stage) };
+            return Some((s, "The script is compiled, its equations split into blocks, and the blocks that need no iteration are evaluated.".into()));
         }
         let mut line = format!("Block {}/{} ({} eq.): {}", p.block, p.blocks, p.size, p.stage);
         if let Some(l) = p.lambda {
@@ -213,7 +240,9 @@ impl Worker {
         while let Ok(a) = self.rx.try_recv() {
             last = Some(a);
         }
-        if last.is_some() {
+        // busy until the result of the last request submitted arrives: an
+        // older one (superseded, or coalesced away) does not end it
+        if last.as_ref().is_some_and(|a: &Analysis| a.gen >= self.latest) {
             self.busy = false;
             self.solving = false;
         }
@@ -321,5 +350,82 @@ pub(crate) fn run(req: Request) -> Analysis {
         control_log,
         start,
         start_src,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn request(gen: u64, text: &str, limit: f64) -> Request {
+        Request {
+            gen,
+            text: text.into(),
+            opts: CompileOptions::default(),
+            solve: true,
+            solve_opts: SolveOptions { robust_seconds: limit, ..SolveOptions::default() },
+            warm: None,
+            init: Default::default(),
+        }
+    }
+
+    /// Wait for results until the worker is idle; the results received.
+    fn drain(w: &mut Worker, secs: f64) -> Vec<Analysis> {
+        let t = Instant::now();
+        let mut got = Vec::new();
+        while w.busy && t.elapsed().as_secs_f64() < secs {
+            if let Some(a) = w.poll() {
+                got.push(a);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        got
+    }
+
+    /// A value typed digit by digit submits a live solve per keystroke. The
+    /// newest stops the one running (which may be stuck in the robust
+    /// start-up of a meaningless intermediate value), the worker stays busy
+    /// until the newest result, the progress line always describes the
+    /// solve that runs, and the stopped solve's result is not shown.
+    #[test]
+    fn a_newer_solve_supersedes_the_running_one() {
+        let mut w = Worker::new(egui::Context::default());
+        // no real root: Newton fails, the robust start-up runs to its limit
+        w.submit(request(1, "x^2 + 1 = 0", 20.0));
+        let t = Instant::now();
+        let mut line = None;
+        while t.elapsed() < Duration::from_secs(5) {
+            line = w.progress_text().map(|l| l.0);
+            if line.as_deref().is_some_and(|l| l.starts_with("Block")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(line.as_deref().is_some_and(|l| l.starts_with("Block")), "{line:?}");
+        w.submit(request(2, "y = 2", 20.0));
+        assert!(w.busy && w.solving);
+        let t = Instant::now();
+        let got = drain(&mut w, 10.0);
+        assert!(t.elapsed() < Duration::from_secs(5), "the superseded solve was not stopped: {:?}", t.elapsed());
+        let last = got.last().expect("a result");
+        assert_eq!(last.gen, 2);
+        assert!(!w.busy && !w.solving);
+        assert!(last.solution.as_ref().is_some_and(|s| s.converged));
+        for a in &got[..got.len() - 1] {
+            assert!(w.superseded(a));
+        }
+        assert!(!w.superseded(last));
+    }
+
+    /// While the script is compiled, before any block is iterated, the
+    /// progress line says so instead of staying empty.
+    #[test]
+    fn progress_text_before_the_first_block() {
+        let w = Worker::new(egui::Context::default());
+        *w.progress.lock().unwrap() = Default::default();
+        assert!(w.progress_text().is_some());
+        w.progress.lock().unwrap().stage = "Compiling and analysing the equations".into();
+        assert_eq!(w.progress_text().unwrap().0, "Compiling and analysing the equations…");
     }
 }

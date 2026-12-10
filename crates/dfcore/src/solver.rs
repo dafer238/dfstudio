@@ -892,7 +892,7 @@ fn robust_solve(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions, k
             break; // the remaining samples cannot be evaluated
         }
         put(x, &x0);
-        opts.stage(|| format!("robust start-up: tear iteration on {} unknowns, start {ci}/{}", order.tears.len(), cands.len()));
+        opts.stage(|| format!("robust start-up: tear iteration on {} unknowns, start {ci}/{}", order.tears.len(), if screened { cands.len() } else { TEAR_STARTS }));
         let solved = tear_newton(ctx, b, x, &order, opts)
             || (attempt == 0 && {
                 opts.stage(|| "robust start-up: scan of the tear range".into());

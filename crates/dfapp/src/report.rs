@@ -479,6 +479,35 @@ fn ellipsis(s: &str, size: f32, w: f32) -> String {
     out
 }
 
+/// Lines of at most `w` points for the subtitle of the title block: its
+/// parts (separated by " · ") kept whole on a line where they fit, a part
+/// longer than a line broken at spaces.
+fn subtitle_lines(text: &str, size: f32, w: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for part in text.split(" · ") {
+        let cand = if cur.is_empty() { part.to_string() } else { format!("{cur} · {part}") };
+        if pdf::text_width(&cand, size, false) <= w || cur.is_empty() && pdf::text_width(part, size, false) <= w {
+            cur = cand;
+            continue;
+        }
+        if !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if pdf::text_width(part, size, false) <= w {
+            cur = part.to_string();
+        } else {
+            let mut ws = wrap(part, size, w);
+            cur = ws.pop().unwrap_or_default();
+            lines.extend(ws);
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 /// Lines of at most `w` points, broken at spaces.
 fn wrap(text: &str, size: f32, w: f32) -> Vec<String> {
     let mut lines = Vec::new();
@@ -528,12 +557,20 @@ pub fn build(c: &Content, opts: &ReportOpts) -> Vec<u8> {
     // title block
     {
         let (m, w) = (d.m, d.width());
+        let date = today();
+        // the subtitle wraps short of the date, at its " · " separators
+        // first, so that a long one never runs under the date
+        let sub_w = w - pdf::text_width(&date, 8.5, false) - 12.0;
+        let sub = subtitle_lines(&c.subtitle, 8.5, sub_w);
         let p = d.page();
         p.text(m, m + 16.0, 18.0, &c.title, true, Align::Left, BLACK);
-        p.text(m, m + 30.0, 8.5, &c.subtitle, false, Align::Left, GREY);
-        p.text(m + w, m + 30.0, 8.5, &today(), false, Align::Right, GREY);
-        p.line([m, m + 36.0], [m + w, m + 36.0], 0.8, BLACK);
-        d.y = m + 44.0;
+        for (i, l) in sub.iter().enumerate() {
+            p.text(m, m + 30.0 + 11.0 * i as f32, 8.5, l, false, Align::Left, GREY);
+        }
+        p.text(m + w, m + 30.0, 8.5, &date, false, Align::Right, GREY);
+        let rule = m + 36.0 + 11.0 * (sub.len().max(1) - 1) as f32;
+        p.line([m, rule], [m + w, rule], 0.8, BLACK);
+        d.y = rule + 8.0;
     }
     let figs_per_row = if d.width() > 700.0 {
         3
@@ -677,6 +714,15 @@ mod tests {
         let t = today();
         assert_eq!(t.len(), 10);
         assert!(t.starts_with("20"));
+    }
+
+    #[test]
+    fn subtitle_wraps_at_its_separators() {
+        let w = pdf::text_width("unit system: SI · 276 equations", 8.5, false) + 0.1;
+        let l = subtitle_lines("unit system: SI · 276 equations · solved, max. residual 2e-11", 8.5, w);
+        assert_eq!(l, vec!["unit system: SI · 276 equations", "solved, max. residual 2e-11"]);
+        assert!(l.iter().all(|s| pdf::text_width(s, 8.5, false) <= w));
+        assert_eq!(subtitle_lines("short", 8.5, 500.0), vec!["short"]);
     }
 
     #[test]

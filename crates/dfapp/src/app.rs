@@ -2664,7 +2664,7 @@ impl eframe::App for DfApp {
         crate::varname::set_style(self.s.var_names, self.s.var_names_both, self.s.unit_style);
         crate::numfmt::set_decimals(self.s.decimals);
         if let Some(a) = self.worker.poll() {
-            if a.gen >= self.doc_gen && (a.gen == self.gen || a.explicit_solve || self.analysis.is_none()) {
+            if a.gen >= self.doc_gen && !self.worker.superseded(&a) && (a.gen == self.gen || a.explicit_solve || self.analysis.is_none()) {
                 if a.explicit_solve {
                     if let Some(sol) = &a.solution {
                         self.status = sol.message.clone();
@@ -3055,8 +3055,15 @@ impl eframe::App for DfApp {
 
         self.refresh_units();
         if self.tab == Tab::Equations {
-            egui::Panel::right("variables").resizable(true).default_size(420.0).show(ui, |ui| {
-                ui.heading("Variables");
+            // hidden with its chevron or Ctrl+Shift+B, as the side panels of
+            // the cycle and plot windows (Ctrl+B stays with the editor)
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::B)) {
+                crate::sidebar::toggle(ui, "variables");
+            }
+            crate::sidebar::panel(ui, "variables", crate::sidebar::Side::Right, 420.0, |ui| {
+                crate::sidebar::header(ui, "variables", crate::sidebar::Side::Right, |ui| {
+                    ui.heading("Variables");
+                });
                 self.variables_panel(ui);
             });
         }
