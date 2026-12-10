@@ -284,7 +284,16 @@ mod tests {
         t2.results = vec![Some(vec![0.25]), Some(vec![0.27])];
         s.tables.push(t2);
         s.table_sel = 1;
-        let a = run(Request { gen: 1, text: s.text.clone(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
+        let a = run(Request {
+            gen: 1,
+            text: s.text.clone(),
+            opts: Default::default(),
+            solve: true,
+            solve_opts: Default::default(),
+            warm: None,
+            fallback: None,
+            init: Default::default(),
+        });
         let files = vec![Artifact { name: "notes.txt".into(), data: b"hello".to_vec() }];
         let mut f = to_df(&s, &Default::default(), Some(&a), &files, &Meta::default());
         let dir = std::env::temp_dir().join("dfstudio-test");

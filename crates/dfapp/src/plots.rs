@@ -3060,6 +3060,7 @@ mod tests {
             solve: true,
             solve_opts: dfcore::SolveOptions::default(),
             warm: None,
+            fallback: None,
             init: Default::default(),
         })
     }

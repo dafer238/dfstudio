@@ -21,6 +21,8 @@ pub struct Request {
     /// Values of a previous solution (warm start), by canonical name, with
     /// the unit they are expressed in (empty: model units, no conversion).
     pub warm: Option<Arc<HashMap<String, (f64, String)>>>,
+    /// A second start, tried when the solve from `warm` fails.
+    pub fallback: Option<Arc<HashMap<String, (f64, String)>>>,
     /// Guesses and bounds from the Initial values table, by canonical name.
     pub init: Arc<std::collections::BTreeMap<String, InitEntry>>,
 }
@@ -260,8 +262,10 @@ pub(crate) fn run(req: Request) -> Analysis {
     let t1 = Instant::now();
     let mut plan = Plan::new(&model, &[]);
     let mut control_log = Vec::new();
-    let warm: Option<Vec<f64>> = req.warm.as_ref().map(|w| model.vars.iter().map(|v| w.get(&v.name).map(|(x, u)| to_model_units(&model, *x, u)).unwrap_or(f64::NAN)).collect());
-    let (start, start_src) = start_values(&model, &req.solve_opts, warm.as_deref());
+    let to_x =
+        |w: &HashMap<String, (f64, String)>| -> Vec<f64> { model.vars.iter().map(|v| w.get(&v.name).map(|(x, u)| to_model_units(&model, *x, u)).unwrap_or(f64::NAN)).collect() };
+    let warm: Option<Vec<f64>> = req.warm.as_deref().map(to_x);
+    let (mut start, mut start_src) = start_values(&model, &req.solve_opts, warm.as_deref());
     let solution = if req.solve && !model.has_errors() {
         if !model.controls.is_empty() {
             match dfcore::studies::solve_with_controls(&model, &req.solve_opts, warm.as_deref()) {
@@ -277,7 +281,25 @@ pub(crate) fn run(req: Request) -> Analysis {
             }
         } else {
             let mut x = start.clone();
-            Some(solve_with_plan(&model, &plan, &mut x, &req.solve_opts))
+            let mut sol = solve_with_plan(&model, &plan, &mut x, &req.solve_opts);
+            // when the warm start leads nowhere, try the second start
+            if let Some(fb) = req.fallback.as_deref().filter(|_| !sol.converged && !req.solve_opts.cancelled()) {
+                let w2 = to_x(fb);
+                let (s2, src2) = start_values(&model, &req.solve_opts, Some(&w2));
+                if let Some(p) = &req.solve_opts.progress {
+                    if let Ok(mut p) = p.lock() {
+                        *p = Default::default();
+                    }
+                }
+                let mut x2 = s2.clone();
+                let sol2 = solve_with_plan(&model, &plan, &mut x2, &req.solve_opts);
+                if sol2.converged {
+                    sol = sol2;
+                    start = s2;
+                    start_src = src2;
+                }
+            }
+            Some(sol)
         }
     } else {
         None
@@ -366,6 +388,7 @@ mod tests {
             solve: true,
             solve_opts: SolveOptions { robust_seconds: limit, ..SolveOptions::default() },
             warm: None,
+            fallback: None,
             init: Default::default(),
         }
     }

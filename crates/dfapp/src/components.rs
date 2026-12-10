@@ -1964,6 +1964,7 @@ mod tests {
             solve: true,
             solve_opts: Default::default(),
             warm: None,
+            fallback: None,
             init: Default::default(),
         });
         assert!(a.solution.is_some());

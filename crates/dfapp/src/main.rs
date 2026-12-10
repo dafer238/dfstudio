@@ -69,6 +69,7 @@ fn report(args: &[String]) -> std::process::ExitCode {
         solve: true,
         solve_opts: Default::default(),
         warm: None,
+        fallback: None,
         init: Default::default(),
     });
     let converged = a.solution.as_ref().is_some_and(|x| x.converged);
@@ -111,6 +112,7 @@ fn write_examples(args: &[String]) -> i32 {
             solve: true,
             solve_opts: Default::default(),
             warm: None,
+            fallback: None,
             init: Default::default(),
         });
         if !a.solution.as_ref().is_some_and(|x| x.converged) {

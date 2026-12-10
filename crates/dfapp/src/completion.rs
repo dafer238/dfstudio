@@ -503,7 +503,7 @@ mod tests {
     const SCRIPT: &str = "P_cond = 0.1 [bar]\nP_boil = 150 [bar]\nT_in = 550 [C]\nm_dot = 50 [kg/s]\nh_in = enthalpy(Water, P=P_boil, T=T_in)\nQ = m_dot*h_in\n";
 
     fn analyse(s: &str) -> crate::analysis::Analysis {
-        run(Request { gen: 1, text: s.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() })
+        run(Request { gen: 1, text: s.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, fallback: None, init: Default::default() })
     }
 
     fn at_end(text: &str, a: &crate::analysis::Analysis) -> Vec<Candidate> {

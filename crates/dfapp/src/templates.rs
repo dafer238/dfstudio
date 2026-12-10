@@ -335,7 +335,16 @@ mod tests {
     fn templates_solve_and_label_every_stream() {
         for t in &ALL {
             let d = (t.diagram)();
-            let a = run(Request { gen: 1, text: t.script.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
+            let a = run(Request {
+                gen: 1,
+                text: t.script.into(),
+                opts: Default::default(),
+                solve: true,
+                solve_opts: Default::default(),
+                warm: None,
+                fallback: None,
+                init: Default::default(),
+            });
             let sol = a.solution.as_ref().expect("solved");
             assert!(sol.converged, "{}", t.name);
             let du = HashMap::new();
@@ -361,10 +370,26 @@ mod tests {
         for t in &ALL {
             let d = (t.diagram)();
             let du = HashMap::new();
-            let solved =
-                run(Request { gen: 1, text: t.script.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
-            let unsolved =
-                run(Request { gen: 1, text: t.script.into(), opts: Default::default(), solve: false, solve_opts: Default::default(), warm: None, init: Default::default() });
+            let solved = run(Request {
+                gen: 1,
+                text: t.script.into(),
+                opts: Default::default(),
+                solve: true,
+                solve_opts: Default::default(),
+                warm: None,
+                fallback: None,
+                init: Default::default(),
+            });
+            let unsolved = run(Request {
+                gen: 1,
+                text: t.script.into(),
+                opts: Default::default(),
+                solve: false,
+                solve_opts: Default::default(),
+                warm: None,
+                fallback: None,
+                init: Default::default(),
+            });
             assert!(unsolved.solution.is_none());
             let (a, b) = (
                 crate::cycle::CycleInputs { analysis: &solved, display_units: &du, unit_prefs: None, script: t.script },
@@ -392,7 +417,16 @@ mod tests {
         for t in &ALL {
             let mut s = Settings::default();
             (t.studies)(&mut s);
-            let a = run(Request { gen: 1, text: t.script.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
+            let a = run(Request {
+                gen: 1,
+                text: t.script.into(),
+                opts: Default::default(),
+                solve: true,
+                solve_opts: Default::default(),
+                warm: None,
+                fallback: None,
+                init: Default::default(),
+            });
             let m = &a.model;
             let du = HashMap::new();
             let table = &mut s.tables[0];

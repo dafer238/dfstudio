@@ -3090,7 +3090,16 @@ mod tests {
                 continue;
             }
             for solve in [false, true] {
-                let a = run(Request { gen: 1, text: t.script.to_string(), opts: Default::default(), solve, solve_opts: Default::default(), warm: None, init: Default::default() });
+                let a = run(Request {
+                    gen: 1,
+                    text: t.script.to_string(),
+                    opts: Default::default(),
+                    solve,
+                    solve_opts: Default::default(),
+                    warm: None,
+                    fallback: None,
+                    init: Default::default(),
+                });
                 let du = HashMap::new();
                 let inp = CycleInputs { analysis: &a, display_units: &du, unit_prefs: None, script: t.script };
                 for mm in [88.9f32, 135.4, 181.9] {
@@ -3287,6 +3296,7 @@ mod tests {
             solve: true,
             solve_opts: Default::default(),
             warm: None,
+            fallback: None,
             init: Default::default(),
         });
         let du = HashMap::new();

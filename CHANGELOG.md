@@ -44,6 +44,16 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   after the time limit of an intermediate value; the status line always
   describes the solve that runs, including its compile and analysis; and
   the spinner stays until the newest result.
+- **Live solve no longer drifts to another solution while a value is
+  typed**: each solve used to start from the last result, including those
+  of half-typed values. On the multiple-recompression sCO2 model, typing
+  730 → 7 → 630 → 747 °C ended with a converged cycle of negative
+  efficiency (η_net -0.45 at 630 °C, -0.39 at 747 °C) instead of the
+  solution a cold start finds (+0.4255 and +0.4759). Solves now start from
+  the last converged solution that stood 5 s with no edit; the latest
+  result is tried only when that fails, and a failed solve no longer
+  overwrites the start values. The *Live solve while typing* option
+  explains this on hover.
 - **Report title block**: a long subtitle (unit system, size, solve status)
   wraps short of the date, at its separators, instead of running under it.
 
