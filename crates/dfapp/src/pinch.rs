@@ -954,6 +954,7 @@ mod tests {
             solve: true,
             solve_opts: Default::default(),
             warm: None,
+            fallback: None,
             init: Default::default(),
         });
         let du = s.units_for(&a.model);

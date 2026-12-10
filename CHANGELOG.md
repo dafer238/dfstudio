@@ -6,6 +6,13 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-10
+
+### Added
+- **Hide the Variables panel** of the Equations tab with the chevron on its
+  title row or Ctrl+Shift+B, as the side panels of the cycle and plot
+  windows; a thin strip shows it again.
+
 ### Changed
 - **Cold start no longer depends on the order of the equations**: the
   robust start-up's tearing sweep visits a block's equations and unknowns in
@@ -26,6 +33,29 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   (*View > Plot style*). **Use shared** and **Apply to all plots** in the
   export window undo or spread it. Projects from earlier versions open with
   every plot in the shared style.
+
+### Fixed
+- **Status of a live solve**: while a value is typed digit by digit, each
+  keystroke starts a live solve. The status line next to the spinner showed
+  the state of the solve still queued (nothing) while an older one ran, and
+  the spinner stopped when that older solve finished although the newest
+  still ran. Now a newer solve stops the one it supersedes (whose result is
+  discarded), so the solve of the text on screen starts at once instead of
+  after the time limit of an intermediate value; the status line always
+  describes the solve that runs, including its compile and analysis; and
+  the spinner stays until the newest result.
+- **Live solve no longer drifts to another solution while a value is
+  typed**: each solve used to start from the last result, including those
+  of half-typed values. On the multiple-recompression sCO2 model, typing
+  730 → 7 → 630 → 747 °C ended with a converged cycle of negative
+  efficiency (η_net -0.45 at 630 °C, -0.39 at 747 °C) instead of the
+  solution a cold start finds (+0.4255 and +0.4759). Solves now start from
+  the last converged solution that stood 5 s with no edit; the latest
+  result is tried only when that fails, and a failed solve no longer
+  overwrites the start values. The *Live solve while typing* option
+  explains this on hover.
+- **Report title block**: a long subtitle (unit system, size, solve status)
+  wraps short of the date, at its separators, instead of running under it.
 
 ## [1.9.0] - 2026-12-09
 
@@ -890,7 +920,8 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/dafer238/dfstudio/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/dafer238/dfstudio/compare/v1.8.2...v1.9.0
 [1.8.2]: https://github.com/dafer238/dfstudio/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/dafer238/dfstudio/compare/v1.8.0...v1.8.1

@@ -1042,6 +1042,7 @@ mod tests {
             solve: true,
             solve_opts: SolveOptions::default(),
             warm: None,
+            fallback: None,
             init: Default::default(),
         }));
         let mut t = ParamTable { inputs: vec!["x".into()], outputs: vec!["y".into()], cells: vec![vec!["1".into()], vec!["2".into()]], ..Default::default() };

@@ -254,6 +254,10 @@ pub fn default_unit_prefs() -> UnitPrefs {
     UnitPrefs { display_system: Some(DisplayPreset::Engineering), ..Default::default() }
 }
 
+/// How long a converged solution must stand, with no edit after it, to
+/// become the fallback start of later solves ([`DfApp::warm_anchor`]).
+const ANCHOR_AFTER: Duration = Duration::from_secs(5);
+
 fn default_time_limit() -> f64 {
     SolveOptions::default().robust_seconds
 }
@@ -386,6 +390,17 @@ pub struct DfApp {
     /// name -> value, unit symbol): the start of the next solve. Values
     /// of blocks that fail to converge do not replace good ones.
     warm: HashMap<String, (f64, String)>,
+    /// The last converged solution that stood (no edit for
+    /// [`ANCHOR_AFTER`] after it): the start of the next solves, ahead of
+    /// `warm`. Solutions of values typed half-way (7 on the way from 630
+    /// to 747), replaced within moments, do not become it, so they cannot
+    /// lead the solves that follow to another root of the equations (a
+    /// cycle with negative efficiency, say); `warm`, the latest values, is
+    /// tried when the solve from it fails ([`Request::fallback`]).
+    warm_anchor: HashMap<String, (f64, String)>,
+    /// Generation and arrival of the last converged solution, until it
+    /// stands long enough to become `warm_anchor`.
+    anchor_candidate: Option<(u64, Instant)>,
     /// Initial values table: filter, "iterative only", cell being edited.
     init_filter: String,
     /// Window shown after a solve that did not converge.
@@ -468,6 +483,8 @@ impl DfApp {
             last_check: None,
             ctx: cc.egui_ctx.clone(),
             warm: HashMap::new(),
+            warm_anchor: HashMap::new(),
+            anchor_candidate: None,
             init_filter: String::new(),
             solve_help: None,
             init_all: false,
@@ -548,7 +565,12 @@ impl DfApp {
 
     fn submit(&mut self, solve: bool) {
         self.gen += 1;
-        let warm = (!self.warm.is_empty()).then(|| Arc::new(self.warm.clone()));
+        // start from the solution that stood, completed by the latest
+        // values (variables added since); the latest values alone second
+        let mut start = self.warm.clone();
+        start.extend(self.warm_anchor.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let warm = (!start.is_empty()).then(|| Arc::new(start));
+        let fallback = (!self.warm_anchor.is_empty() && self.warm != self.warm_anchor).then(|| Arc::new(self.warm.clone()));
         self.worker.submit(Request {
             gen: self.gen,
             text: self.s.text.clone(),
@@ -556,6 +578,7 @@ impl DfApp {
             solve,
             solve_opts: SolveOptions { robust_seconds: self.s.solve_time_limit, ..SolveOptions::default() },
             warm,
+            fallback,
             init: Arc::new(self.s.init.clone()),
         });
     }
@@ -747,11 +770,19 @@ impl DfApp {
         }
     }
 
-    /// Keep the values of the converged blocks for the next warm start.
+    /// Keep the values of a solve as the start of the next (warm start).
+    /// Only a converged solve replaces values: a failed one (e.g. while a
+    /// value is typed, at a half-typed value that has no solution) only
+    /// adds the variables not seen before, so that it cannot spoil the
+    /// start of the solves that follow. A converged solution that stands
+    /// becomes the start of the next solves ([`DfApp::warm_anchor`]).
     fn remember_solution(&mut self, a: &Analysis) {
         let Some(sol) = &a.solution else { return };
+        if sol.converged {
+            self.anchor_candidate = Some((a.gen, Instant::now()));
+        }
         for (i, v) in a.model.vars.iter().enumerate() {
-            if sol.known[i] && sol.x[i].is_finite() {
+            if sol.known[i] && sol.x[i].is_finite() && (sol.converged || !self.warm.contains_key(&v.name)) {
                 let unit = a.model.var_dim(i as u32).map(|d| a.model.unit_system.unit_for(d).symbol).unwrap_or_default();
                 self.warm.insert(v.name.clone(), (sol.x[i], unit));
             }
@@ -762,6 +793,8 @@ impl DfApp {
     /// project file if any.
     fn reset_warm(&mut self, results: Option<&dfcore::dffile::Results>) {
         self.warm.clear();
+        self.warm_anchor.clear();
+        self.anchor_candidate = None;
         if let Some(r) = results {
             for i in 0..r.names.len() {
                 if r.known.get(i).copied().unwrap_or(false) && r.values[i].is_finite() {
@@ -769,6 +802,8 @@ impl DfApp {
                 }
             }
         }
+        // the results saved with a project are a solution that stood
+        self.warm_anchor = self.warm.clone();
     }
 
     /// File > New: an empty project with the default units (SI model
@@ -2664,7 +2699,7 @@ impl eframe::App for DfApp {
         crate::varname::set_style(self.s.var_names, self.s.var_names_both, self.s.unit_style);
         crate::numfmt::set_decimals(self.s.decimals);
         if let Some(a) = self.worker.poll() {
-            if a.gen >= self.doc_gen && (a.gen == self.gen || a.explicit_solve || self.analysis.is_none()) {
+            if a.gen >= self.doc_gen && !self.worker.superseded(&a) && (a.gen == self.gen || a.explicit_solve || self.analysis.is_none()) {
                 if a.explicit_solve {
                     if let Some(sol) = &a.solution {
                         self.status = sol.message.clone();
@@ -2684,6 +2719,18 @@ impl eframe::App for DfApp {
         dfcore::units::set_ctx(self.analysis.as_ref().map(|a| a.model.units.clone()));
         self.refresh_units();
         self.studies.poll(&mut self.s.tables);
+        // a converged solution that stood (no edit since) becomes the
+        // fallback start of the solves that follow
+        if let Some((g, t)) = self.anchor_candidate {
+            if g != self.gen {
+                self.anchor_candidate = None;
+            } else if t.elapsed() >= ANCHOR_AFTER {
+                self.warm_anchor = self.warm.clone();
+                self.anchor_candidate = None;
+            } else {
+                ctx.request_repaint_after(ANCHOR_AFTER - t.elapsed());
+            }
+        }
         // debounce live analysis
         if let Some(t) = self.last_edit {
             let wait = Duration::from_millis(120);
@@ -2839,7 +2886,14 @@ impl eframe::App for DfApp {
                     if crate::icons::menu_item(ui, "solve", "Solve", "F2").clicked() {
                         self.submit(true);
                     }
-                    ui.checkbox(&mut self.s.live_solve, "Live solve while typing");
+                    ui.checkbox(&mut self.s.live_solve, "Live solve while typing").on_hover_text(
+                        "Solve after every pause in typing. Each solve starts from the last solution that stood \
+                         (5 s with no edit), so values passed through while typing (7 on the way from 630 to 747) \
+                         do not steer the next solves.\n\
+                         On a large or strongly nonlinear model a half-typed value can still be slow or fail to \
+                         solve, and an equation set can have more than one solution: check the result once \
+                         you stop typing, or turn this off and solve with F2.",
+                    );
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Time limit");
@@ -3055,8 +3109,15 @@ impl eframe::App for DfApp {
 
         self.refresh_units();
         if self.tab == Tab::Equations {
-            egui::Panel::right("variables").resizable(true).default_size(420.0).show(ui, |ui| {
-                ui.heading("Variables");
+            // hidden with its chevron or Ctrl+Shift+B, as the side panels of
+            // the cycle and plot windows (Ctrl+B stays with the editor)
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::B)) {
+                crate::sidebar::toggle(ui, "variables");
+            }
+            crate::sidebar::panel(ui, "variables", crate::sidebar::Side::Right, 420.0, |ui| {
+                crate::sidebar::header(ui, "variables", crate::sidebar::Side::Right, |ui| {
+                    ui.heading("Variables");
+                });
                 self.variables_panel(ui);
             });
         }

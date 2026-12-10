@@ -470,7 +470,7 @@ mod tests {
     /// The scripts of these tests are written in the Engineering system.
     fn analyse(s: &str) -> crate::analysis::Analysis {
         let opts = dfcore::CompileOptions { unit_system: Some(UnitSystem::engineering()), ..Default::default() };
-        run(Request { gen: 1, text: s.into(), opts, solve: true, solve_opts: Default::default(), warm: None, init: Default::default() })
+        run(Request { gen: 1, text: s.into(), opts, solve: true, solve_opts: Default::default(), warm: None, fallback: None, init: Default::default() })
     }
 
     fn shown(a: &crate::analysis::Analysis, units: &HashMap<String, String>, name: &str) -> (f64, String) {
@@ -635,7 +635,8 @@ mod tests {
     #[test]
     fn model_units_and_dim_units() {
         let si = "$UnitSystem SI\nT = 730 [C]\nP = 276 [bar]\nh = 1259 [kJ/kg]\nW = 1000 [kW]*2 {kW}\ndT = 7.4 [dK]\n";
-        let a = run(Request { gen: 1, text: si.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
+        let a =
+            run(Request { gen: 1, text: si.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, fallback: None, init: Default::default() });
         assert!(a.solution.as_ref().unwrap().converged);
         let mu = model_units_map(&a.model);
         let (t, tu) = shown(&a, &mu, "T");
@@ -715,7 +716,8 @@ mod tests {
     #[test]
     fn display_system_in_si_model() {
         let src = "$Units W = MW\nT_1 = 300 [K]\nT_2 = T_1 + dT\ndT = 20 [dK]\nP = 2e5 [Pa]\nh = enthalpy(Water, T=T_1, P=P)\nW = 3e6 [W]\nP_2 = 2*P\n";
-        let a = run(Request { gen: 1, text: src.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, init: Default::default() });
+        let a =
+            run(Request { gen: 1, text: src.into(), opts: Default::default(), solve: true, solve_opts: Default::default(), warm: None, fallback: None, init: Default::default() });
         assert!(a.solution.as_ref().unwrap().converged);
         let mut prefs = UnitPrefs { display_system: Some(DisplayPreset::Engineering), ..Default::default() };
         let du = effective_units(&a.model, &HashMap::new(), &prefs);
