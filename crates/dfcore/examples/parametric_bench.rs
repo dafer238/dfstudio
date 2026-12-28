@@ -115,6 +115,8 @@ fn main() {
         let mut peak = 0;
         for _ in 0..repeat {
             drop(std::mem::take(&mut sols));
+            // the work of a first run, not results remembered from the last one
+            dfcore::props::backend::forget_results();
             let live = LIVE.load(Relaxed);
             PEAK.store(live, Relaxed);
             let t = Instant::now();

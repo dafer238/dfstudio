@@ -246,7 +246,9 @@ fn has_conflict(t: Tape, eq: &crate::compile::Equation, dims: &[Option<Dim>]) ->
 /// are skipped: the number may be the conversion factor already.
 pub fn incoherent(m: &Model) -> Vec<(u32, f64)> {
     let us = &m.unit_system;
-    let fac = |d: Dim| us.unit_for(d).factor;
+    // building a unit parses its symbol: once per dimension
+    let known = std::cell::RefCell::new(std::collections::HashMap::new());
+    let fac = |d: Dim| *known.borrow_mut().entry(d).or_insert_with(|| us.unit_for(d).factor);
     let simple = |v: f64| (v * 2.0).fract() == 0.0 && v.abs() <= 10.0 || [std::f64::consts::PI, std::f64::consts::E].contains(&v.abs());
     let mut out = Vec::new();
     for (ei, eq) in m.eqs.iter().enumerate() {
