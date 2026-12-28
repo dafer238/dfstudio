@@ -695,8 +695,7 @@ mod tests {
     #[test]
     fn array_columns_have_one_unit() {
         use crate::cycle::{state_table_with, CycleDiagram, CycleInputs, Link};
-        let mut s = crate::app::Settings::default();
-        s.text = "P[1] = 1 [bar]\nP[2] = 500 [kPa]\nT[1] = 300 [K]\nT[2] = 77 [C]\n".into();
+        let mut s = crate::app::Settings { text: "P[1] = 1 [bar]\nP[2] = 500 [kPa]\nT[1] = 300 [K]\nT[2] = 77 [C]\n".into(), ..Default::default() };
         let link = |k: u32| Link { id: k, from: (90, 0), to: (91, 0), state: Some(k as i64), color: None, fluid: "-".into(), label_t: None, label_off: None };
         s.cycle = CycleDiagram { links: vec![link(1), link(2)], state_vars: vec!["p".into(), "t".into()], ..Default::default() };
         let a = crate::analysis::run(crate::analysis::Request {
