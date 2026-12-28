@@ -83,6 +83,30 @@ fn parametric_results_do_not_depend_on_threads() {
     assert!(bits(&one) == bits(&solve(4)));
 }
 
+/// Rows far from the script's values stay on the solution the table follows:
+/// from there, a = 16 converges to another one, x = -4.
+#[test]
+fn parametric_rows_follow_the_solution_of_the_script() {
+    let m = compile("a = 4\nx^3 = a*x\n$Guess x = 2\n", &CompileOptions::default());
+    let (a, x) = (m.var("a").unwrap(), m.var("x").unwrap() as usize);
+    let alone = parametric(&m, &[a], &[vec![16.0]], &SolveOptions::default(), None).unwrap();
+    assert!(alone[0].converged && alone[0].x[x] < 1.0, "a = 16 no longer leaves the solution: {}", alone[0].x[x]);
+    for n in [2, 9, 12, 13, 100] {
+        let mut rows: Vec<Vec<f64>> = (0..n).map(|i| vec![4.0 + 12.0 * i as f64 / (n - 1) as f64]).collect();
+        if n == 2 {
+            rows[1] = vec![6.0];
+        }
+        for _ in 0..2 {
+            for threads in [1, 3] {
+                for (r, s) in rows.iter().zip(table_on(threads, &m, &[a], &rows)) {
+                    assert!(s.converged && (s.x[x] - r[0].sqrt()).abs() < 1e-7, "{n} rows, a = {}: x = {}", r[0], s.x[x]);
+                }
+            }
+            rows.reverse();
+        }
+    }
+}
+
 /// Blocks that no input changes are solved once: same values, residuals and
 /// warnings as a whole solve, and only for the inputs they were solved for.
 #[test]

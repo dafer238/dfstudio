@@ -525,16 +525,24 @@ refused with a message naming the variables.
 
 Each row is a set of input values. The rows are solved **in parallel**, one
 thread per core, **from coarse to fine**: first at most 17 rows spread over
-the table, from the base point (the model's solution, with the guesses of
-the script), then the row halfway between each two solved ones, and so on.
-A row that lies on the line between its two solved neighbours in the input
-space starts from the linear interpolation of their solutions (continuation
-with a first-order predictor; Allgower and Georg, 2003, ch. 2); otherwise,
-as at the end of a line of a two-input grid, it starts from the nearer one.
-The interpolation, the nearer row and the base point are first tried with
-Newton's method only and at most 20 iterations; a row that fails from all
-three is solved again from the last two with the robust start-up, within the
-project's time limit. A row that fails in an equation computed directly,
+the table, then the row halfway between each two solved ones, and so on.
+
+Of the first rows, only the one nearest the base point (the model's
+solution, with the guesses of the script) starts from it. The others follow
+one another away from that row, in both directions, each from the linear
+extrapolation of the last two solved, or from the last one. Equations may
+have several solutions, for example a trivial one without flow, and a start
+from the base point may lead a row far from it to another solution than that
+of the rows around it. A row that lies on the line between its two solved
+neighbours in the input space starts from the linear interpolation of their
+solutions (continuation with a first-order predictor; Allgower and Georg,
+2003, ch. 2); otherwise, as at the end of a line of a two-input grid, it
+starts from the nearer one.
+
+These starts are first tried with Newton's method only and at most 20
+iterations; a row that fails from them is solved again with the robust
+start-up from the nearest solved row, and at last from the base point,
+within the project's time limit. A row that fails in an equation computed directly,
 with no iteration before it, fails from any start and is not tried again.
 
 The start values of a row depend only on its position in the table, not on

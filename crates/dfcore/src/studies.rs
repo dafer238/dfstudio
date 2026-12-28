@@ -167,14 +167,19 @@ pub fn parametric(model: &Model, inputs: &[VarId], rows: &[Vec<f64>], opts: &Sol
 /// `progress`.
 ///
 /// The rows are solved from coarse to fine ([`schedule`]): first a few rows
-/// spread over the table, from the base point, then the row halfway between
-/// each two solved ones, and so on. A row between two others on a line of
-/// the input space starts from the linear interpolation of their solutions
-/// (continuation with a first-order predictor; Allgower & Georg,
-/// *Introduction to Numerical Continuation Methods*, SIAM 2003, ch. 2),
-/// otherwise from the nearer one. These starts, and the base point, are first
-/// tried with a short Newton run only; a row that fails from all of them is
-/// solved again with the robust start-up.
+/// spread over the table, then the row halfway between each two solved ones,
+/// and so on. Of the first rows, only the one nearest the base point starts
+/// from it. The others follow one another away from that one, each from the
+/// linear extrapolation of the last two solved, otherwise from the last: far
+/// from the base point, a start from it may converge to another solution of
+/// the equations, such as the trivial one without flow. A row between two
+/// others on a line of the input space starts from the linear interpolation
+/// of their solutions, otherwise from the nearer one (continuation with a
+/// first-order predictor; Allgower & Georg, *Introduction to Numerical
+/// Continuation Methods*, SIAM 2003, ch. 2). These starts are first tried
+/// with a short Newton run only; a row that fails from them is solved again
+/// with the robust start-up from the nearest solved row, and at last from
+/// the base point.
 ///
 /// Where a row starts from depends only on its position in the table, never
 /// on the number of threads or on which row finishes first, so neither do
@@ -210,29 +215,78 @@ pub fn parametric_with(
         p.finished = vec![None; rows.len()];
     });
     let scale = InputScale::new(rows);
-    let steps = schedule(rows.len());
+    let steps = schedule(rows.len(), |i| {
+        let base: Vec<f64> = inputs.iter().map(|v| study.base[*v as usize]).collect();
+        scale.dist(&rows[i], &base)
+    });
     let deps: Vec<Vec<usize>> = {
-        let mut at = vec![0; rows.len()];
-        steps.iter().enumerate().for_each(|(k, s)| at[s.row] = k);
-        steps.iter().map(|s| s.between.iter().flat_map(|(a, b)| [at[*a], at[*b]]).collect()).collect()
+        // the job that leaves each row solved, and the one that follows to it
+        let (mut solves, mut follows) = (vec![0; rows.len()], vec![0; rows.len()]);
+        for (k, s) in steps.iter().enumerate() {
+            match s {
+                Step::Follow { row, .. } => follows[*row] = k,
+                Step::Finish { row } | Step::Between { row, .. } => solves[*row] = k,
+            }
+        }
+        let of = |s: &Step| match *s {
+            Step::Follow { after, .. } => after.map(|a| follows[a]).into_iter().collect(),
+            Step::Finish { row } => vec![follows[row]],
+            Step::Between { a, b, .. } => vec![solves[a], solves[b]],
+        };
+        steps.iter().map(of).collect()
     };
     let solved: Vec<OnceLock<Tried>> = rows.iter().map(|_| OnceLock::new()).collect();
+    // the last two rows solved on the way to each of the first rows, itself
+    // included, the nearer first: only these are looked at, never what other
+    // threads may have solved meanwhile
+    let trails: Vec<OnceLock<Vec<usize>>> = rows.iter().map(|_| OnceLock::new()).collect();
     run_jobs(&deps, &|k| {
-        let Step { row, between } = steps[k];
+        let row = steps[k].row();
+        if matches!(steps[k], Step::Finish { .. }) && solved[row].get().is_some() {
+            return;
+        }
         let live: Progress = Default::default();
         let ropts = SolveOptions { progress: Some(live.clone()), ..opts.clone() };
         if !opts.cancelled() {
             report(&mut |p| p.running.push((row, Instant::now(), live.clone())));
         }
-        let near = between.map(|(a, b)| [a, b].map(|i| (i, &solved[i].get().expect("solved before").row)));
-        let t = solve_row(&study, rows, row, near, &scale, &ropts);
+        let at = |i: usize| (i, &*solved[i].get().expect("solved before").row);
+        let trail = |i: usize| trails[i].get().expect("followed before").clone();
+        let t = match steps[k] {
+            Step::Follow { after, .. } => {
+                let mut on = after.map(&trail).unwrap_or_default();
+                let near = Near::new(rows, row, on.iter().map(|i| at(*i)).collect(), &scale);
+                let t = match after {
+                    None => Some(solve_fully(&study, &rows[row], &near, &ropts)),
+                    Some(_) => solve_quickly(&study, rows, row, &near, AHEAD, &ropts),
+                };
+                if t.as_ref().is_some_and(|t| t.row.converged) {
+                    on.insert(0, row);
+                    on.truncate(2);
+                }
+                let _ = trails[row].set(on);
+                t
+            }
+            Step::Finish { .. } => {
+                let near = Near::new(rows, row, trail(row).into_iter().map(at).collect(), &scale);
+                Some(solve_fully(&study, &rows[row], &near, &ropts))
+            }
+            Step::Between { a, b, .. } => {
+                let near = Near::new(rows, row, [a, b].map(at).into_iter().filter(|(_, s)| s.converged).collect(), &scale);
+                Some(solve_quickly(&study, rows, row, &near, BETWEEN, &ropts).unwrap_or_else(|| solve_fully(&study, &rows[row], &near, &ropts)))
+            }
+        };
         report(&mut |p| {
             p.running.retain(|(i, ..)| *i != row);
-            p.done += 1;
-            p.failed += usize::from(!t.row.converged);
-            p.finished[row] = Some(t.row.clone());
+            if let Some(t) = &t {
+                p.done += 1;
+                p.failed += usize::from(!t.row.converged);
+                p.finished[row] = Some(t.row.clone());
+            }
         });
-        let _ = solved[row].set(t);
+        if let Some(t) = t {
+            let _ = solved[row].set(t);
+        }
     });
     let mut out: Vec<Tried> = solved.into_iter().map(|c| c.into_inner().expect("every row is solved")).collect();
     retry_from_neighbours(&study, rows, opts, &scale, &mut out, &report);
@@ -242,26 +296,53 @@ pub fn parametric_with(
 /// Applies an update to the live progress of a table, if any.
 type Report<'a> = dyn Fn(&mut dyn FnMut(&mut ParamProgress)) + Sync + 'a;
 
-/// A row to solve and, but for the first rows, the two rows around it that
-/// are solved before.
+/// A job of a table.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Step {
-    row: usize,
-    between: Option<(usize, usize)>,
+enum Step {
+    /// Solve one of the first rows from the rows solved on the way to
+    /// `after`, with a short Newton run; `None`: from the base point.
+    Follow { row: usize, after: Option<usize> },
+    /// Solve a first row where [`Step::Follow`] did not, with the robust
+    /// start-up. It is a job of its own so that a region without solutions,
+    /// where that takes long, does not hold up the rows that follow.
+    Finish { row: usize },
+    /// Solve a row between two solved ones.
+    Between { row: usize, a: usize, b: usize },
 }
 
-/// Rows solved from the base point, at most (and one more: the last row).
+impl Step {
+    fn row(self) -> usize {
+        match self {
+            Step::Follow { row, .. } | Step::Finish { row } | Step::Between { row, .. } => row,
+        }
+    }
+}
+
+/// Number of first rows, at most (and one more: the last row).
 const FIRST_ROWS: usize = 16;
 
-/// The order in which the `n` rows of a table are solved: every `stride`-th
-/// row and the last, then the rows halfway between them, and so on.
-fn schedule(n: usize) -> Vec<Step> {
+/// The jobs that solve the `n` rows of a table: every `stride`-th row and
+/// the last, one after another in both directions from the one nearest the
+/// base point (`dist`), then the rows halfway between them, and so on.
+fn schedule(n: usize, dist: impl Fn(usize) -> f64) -> Vec<Step> {
     let Some(last) = n.checked_sub(1) else { return Vec::new() };
     let stride = n.div_ceil(FIRST_ROWS).next_power_of_two().max(2);
-    let mut out: Vec<Step> = (0..last).step_by(stride).chain([last]).map(|row| Step { row, between: None }).collect();
+    let first: Vec<usize> = (0..last).step_by(stride).chain([last]).collect();
+    let start = (0..first.len()).min_by(|a, b| dist(first[*a]).total_cmp(&dist(first[*b]))).unwrap_or(0);
+    let mut out = vec![Step::Follow { row: first[start], after: None }];
+    // the two directions in turns, so that both advance
+    for d in 1..first.len() {
+        if let Some(k) = start.checked_sub(d) {
+            out.push(Step::Follow { row: first[k], after: Some(first[k + 1]) });
+        }
+        if let Some(row) = first.get(start + d) {
+            out.push(Step::Follow { row: *row, after: Some(first[start + d - 1]) });
+        }
+    }
+    out.extend(first.iter().map(|row| Step::Finish { row: *row }));
     let mut h = stride / 2;
     while h > 0 {
-        out.extend((h..last).step_by(2 * h).map(|row| Step { row, between: Some((row - h, (row + h).min(last))) }));
+        out.extend((h..last).step_by(2 * h).map(|row| Step::Between { row, a: row - h, b: (row + h).min(last) }));
         h /= 2;
     }
     out
@@ -379,53 +460,70 @@ struct Tried {
     hopeless: bool,
 }
 
-/// Solve row `i`, given the two solved rows around it (`None`: from the base
-/// point only).
-fn solve_row(study: &Study, rows: &[Vec<f64>], i: usize, near: Option<[(usize, &Arc<Row>); 2]>, scale: &InputScale, opts: &SolveOptions) -> Tried {
-    let r = &rows[i];
-    let near: Vec<(usize, &Row)> = near.into_iter().flatten().filter(|(_, s)| s.converged).map(|(k, s)| (k, &**s)).collect();
-    let mut from = f64::INFINITY;
-    let mut nearest: Option<&Row> = None;
-    for (k, s) in &near {
-        let d = scale.dist(r, &rows[*k]);
-        if d < from {
-            (from, nearest) = (d, Some(*s));
+/// The solved rows a row can start from, at most two.
+struct Near<'a> {
+    rows: Vec<(usize, &'a Row)>,
+    /// The nearest of them, and its distance.
+    nearest: Option<&'a Row>,
+    from: f64,
+}
+
+impl<'a> Near<'a> {
+    fn new(rows: &[Vec<f64>], i: usize, near: Vec<(usize, &'a Row)>, scale: &InputScale) -> Near<'a> {
+        let (mut from, mut nearest) = (f64::INFINITY, None);
+        for (k, s) in &near {
+            let d = scale.dist(&rows[i], &rows[*k]);
+            if d < from {
+                (from, nearest) = (d, Some(*s));
+            }
         }
+        Near { rows: near, nearest, from }
     }
-    let between = || match near[..] {
-        [(a, xa), (b, xb)] => interpolate(&rows[a], &xa.x, &rows[b], &xb.x, r),
+    fn tried(&self, s: Solution, hopeless: bool) -> Tried {
+        Tried { row: Arc::new(s.into()), from: self.from, hopeless }
+    }
+}
+
+/// Solve row `i` with short Newton runs: from the solution predicted from
+/// the two rows near it, if it lies within `range` of them ([`predict`]),
+/// then from the nearest. `None` if neither converges.
+fn solve_quickly(study: &Study, rows: &[Vec<f64>], i: usize, near: &Near, range: (f64, f64), opts: &SolveOptions) -> Option<Tried> {
+    let quick = SolveOptions { robust_seconds: 0.0, max_iter: opts.max_iter.min(20), ..opts.clone() };
+    let predicted = || match near.rows[..] {
+        [(a, xa), (b, xb)] => predict(&rows[a], &xa.x, &rows[b], &xb.x, &rows[i], range),
         _ => None,
     };
-    let done = |s: Solution, hopeless: bool| Tried { row: Arc::new(s.into()), from, hopeless };
-    if let Some(near) = nearest {
-        let quick = SolveOptions { robust_seconds: 0.0, max_iter: opts.max_iter.min(20), ..opts.clone() };
-        let starts: [&dyn Fn() -> Option<Vec<f64>>; 3] = [&between, &|| Some(near.x.clone()), &|| Some(study.base.clone())];
-        for mut x in starts.iter().filter_map(|f| f()) {
-            let s = study.eval_with(r, &mut x, &quick);
-            if s.converged || opts.cancelled() {
-                return done(s, false);
-            }
-            if study.fails_from_any_start(&s) {
-                return done(s, true);
-            }
+    let starts: [&dyn Fn() -> Option<Vec<f64>>; 2] = [&predicted, &|| near.nearest.map(|s| s.x.clone())];
+    for mut x in starts.iter().filter_map(|f| f()) {
+        let s = study.eval_with(&rows[i], &mut x, &quick);
+        if s.converged || opts.cancelled() {
+            return Some(near.tried(s, false));
+        }
+        if study.fails_from_any_start(&s) {
+            return Some(near.tried(s, true));
         }
     }
-    // with the robust start-up, from the nearest row, then from the base point
+    None
+}
+
+/// Solve the row of inputs `r` with the robust start-up, from the nearest
+/// solved row, then from the base point.
+fn solve_fully(study: &Study, r: &[f64], near: &Near, opts: &SolveOptions) -> Tried {
     let mut failed: Option<Solution> = None;
-    for start in nearest.map(|s| &s.x).into_iter().chain([&study.base]) {
+    for start in near.nearest.map(|s| &s.x).into_iter().chain([&study.base]) {
         let mut x = start.clone();
         let s = study.eval_with(r, &mut x, opts);
         if s.converged || opts.cancelled() {
-            return done(s, false);
+            return near.tried(s, false);
         }
         let hopeless = study.fails_from_any_start(&s);
         let s = failed.take().unwrap_or(s);
         if hopeless {
-            return done(s, true);
+            return near.tried(s, true);
         }
         failed = Some(s);
     }
-    done(failed.expect("tried from the base point"), false)
+    near.tried(failed.expect("tried from the base point"), false)
 }
 
 /// Passes of [`retry_from_neighbours`] at most.
@@ -499,9 +597,15 @@ fn retry_from_neighbours(study: &Study, rows: &[Vec<f64>], opts: &SolveOptions, 
     }
 }
 
-/// Linear interpolation to the inputs `r` between two solved rows; `None`
-/// unless `r` lies between `ra` and `rb` on the line through them.
-fn interpolate(ra: &[f64], xa: &[f64], rb: &[f64], xb: &[f64], r: &[f64]) -> Option<Vec<f64>> {
+/// Positions between two rows, and ahead of the first of them, seen from
+/// the second, by at most twice their distance ([`predict`]).
+const BETWEEN: (f64, f64) = (0.0, 1.0);
+const AHEAD: (f64, f64) = (-2.0, 0.0);
+
+/// The solution at the inputs `r` on the straight line through two solved
+/// rows; `None` unless `r` lies on the line through `ra` (position 0) and
+/// `rb` (position 1), within `range`.
+fn predict(ra: &[f64], xa: &[f64], rb: &[f64], xb: &[f64], r: &[f64], range: (f64, f64)) -> Option<Vec<f64>> {
     let d: Vec<f64> = rb.iter().zip(ra).map(|(b, a)| b - a).collect();
     let dd: f64 = d.iter().map(|v| v * v).sum();
     if dd == 0.0 || !dd.is_finite() {
@@ -510,7 +614,7 @@ fn interpolate(ra: &[f64], xa: &[f64], rb: &[f64], xb: &[f64], r: &[f64]) -> Opt
     let t = r.iter().zip(ra).zip(&d).map(|((r, a), d)| (r - a) * d).sum::<f64>() / dd;
     // off the line, relative to the distance of the two rows
     let off: f64 = r.iter().zip(ra).zip(&d).map(|((r, a), d)| (r - a - t * d).powi(2)).sum::<f64>();
-    if !(t > 0.0 && t < 1.0) || off > 1e-12 * dd {
+    if !(t > range.0 - 1e-9 && t < range.1 + 1e-9) || t == 0.0 || t == 1.0 || off > 1e-12 * dd {
         return None;
     }
     Some(xa.iter().zip(xb).map(|(a, b)| if a.is_finite() && b.is_finite() { a + t * (b - a) } else { *a }).collect())
@@ -1121,21 +1225,33 @@ mod tests {
 
     #[test]
     fn schedule_solves_each_row_once_after_its_neighbours() {
-        assert!(schedule(0).is_empty());
-        assert_eq!(schedule(1), [Step { row: 0, between: None }]);
+        assert!(schedule(0, |_| 0.0).is_empty());
+        assert_eq!(schedule(1, |_| 0.0), [Step::Follow { row: 0, after: None }, Step::Finish { row: 0 }]);
         for n in 1..700 {
-            let mut done = vec![false; n];
-            let mut first = 0;
-            for s in schedule(n) {
-                assert!(!done[s.row], "{n} rows: row {} twice", s.row);
-                match s.between {
-                    Some((a, b)) => assert!(a < s.row && s.row < b && done[a] && done[b], "{n} rows: {s:?}"),
-                    None => first += 1,
+            for near in [0, n / 3, n - 1] {
+                let dist = |i: usize| i.abs_diff(near) as f64;
+                let (mut followed, mut done) = (vec![false; n], vec![false; n]);
+                let mut first = Vec::new();
+                for s in schedule(n, dist) {
+                    match s {
+                        Step::Follow { row, after } => {
+                            assert!(!followed[row], "{n} rows: {s:?} twice");
+                            assert_eq!(after.is_none(), first.is_empty());
+                            assert!(after.is_none_or(|a| followed[a] && dist(a) <= dist(row)), "{n} rows: {s:?}");
+                            followed[row] = true;
+                            first.push(row);
+                            continue;
+                        }
+                        Step::Finish { row } => assert!(followed[row], "{n} rows: {s:?}"),
+                        Step::Between { row, a, b } => assert!(a < row && row < b && done[a] && done[b], "{n} rows: {s:?}"),
+                    }
+                    assert!(!done[s.row()], "{n} rows: row {} twice", s.row());
+                    done[s.row()] = true;
                 }
-                done[s.row] = true;
+                assert!(done.iter().all(|d| *d), "{n} rows");
+                assert!(first.len() <= FIRST_ROWS + 1);
+                assert!(first.iter().all(|r| dist(first[0]) <= dist(*r)));
             }
-            assert!(done.iter().all(|d| *d), "{n} rows");
-            assert!(first <= FIRST_ROWS + 1);
         }
     }
 
@@ -1156,12 +1272,14 @@ mod tests {
     }
 
     #[test]
-    fn interpolation_only_between_rows_on_a_line() {
+    fn prediction_only_on_the_line_and_within_range() {
         let (a, b) = ([0.0, 0.0], [2.0, 4.0]);
-        let at = |r: &[f64]| interpolate(&a, &[10.0, f64::NAN], &b, &[20.0, 1.0], r);
-        assert_eq!(at(&[1.0, 2.0]).unwrap()[0], 15.0);
-        assert!(at(&[1.0, 2.0]).unwrap()[1].is_nan());
-        assert!(at(&[1.0, 2.1]).is_none() && at(&[3.0, 6.0]).is_none() && at(&[0.0, 0.0]).is_none());
-        assert!(interpolate(&a, &[1.0], &a, &[1.0], &a).is_none());
+        let at = |r: &[f64], range| predict(&a, &[10.0, f64::NAN], &b, &[20.0, 1.0], r, range);
+        assert_eq!(at(&[1.0, 2.0], BETWEEN).unwrap()[0], 15.0);
+        assert!(at(&[1.0, 2.0], BETWEEN).unwrap()[1].is_nan());
+        assert!(at(&[1.0, 2.1], BETWEEN).is_none() && at(&[3.0, 6.0], BETWEEN).is_none() && at(&[0.0, 0.0], BETWEEN).is_none());
+        assert_eq!(at(&[-2.0, -4.0], AHEAD).unwrap()[0], 0.0);
+        assert!(at(&[-5.0, -10.0], AHEAD).is_none() && at(&[1.0, 2.0], AHEAD).is_none() && at(&[-2.0, -4.1], AHEAD).is_none());
+        assert!(predict(&a, &[1.0], &a, &[1.0], &a, BETWEEN).is_none());
     }
 }
