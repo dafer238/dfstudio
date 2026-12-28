@@ -104,6 +104,9 @@ pub struct Source<'a> {
     pub cycle: &'a crate::cycle::CycleDiagram,
     /// Role tag of a variable (`input`, `calc`, ...).
     pub role: &'a dyn Fn(usize) -> &'static str,
+    /// Results of the components ([`crate::components::reports`]) if they
+    /// are at hand; `None`: computed here.
+    pub reports: Option<&'a [crate::components::Report]>,
 }
 
 /// Which groups of tables to include.
@@ -344,8 +347,8 @@ pub fn collect(src: &Source, inc: Include) -> Book {
         }
         if inc.components {
             let mut sh = Sheet { name: "Components".into(), tables: Vec::new() };
-            for (id, _, _) in crate::cycle::component_order(d) {
-                let r = crate::components::report(d, &inp, id, d.path_diagram);
+            let computed = src.reports.is_none().then(|| crate::components::reports(d, &inp));
+            for r in src.reports.or(computed.as_deref()).unwrap_or_default() {
                 let mut t = Table::new(r.title.clone(), vec!["Section".into(), "Quantity".into(), "Value".into(), "Unit".into(), "Note".into()]);
                 t.notes.extend(r.warnings.iter().map(|w| format!("Warning: {w}")));
                 t.notes.extend(r.notes.iter().cloned());
@@ -410,14 +413,6 @@ pub fn collect(src: &Source, inc: Include) -> Book {
 
 // ------------------------------------------------------------------ CSV
 
-/// Text of a number with the decimal separator of `sep`.
-fn local_num(text: &str, sep: Separators) -> String {
-    match sep {
-        Separators::Point => text.to_string(),
-        Separators::Comma => text.replace('.', ","),
-    }
-}
-
 fn list_sep(sep: Separators) -> char {
     match sep {
         Separators::Point => ',',
@@ -425,37 +420,56 @@ fn list_sep(sep: Separators) -> char {
     }
 }
 
-/// A CSV field, quoted when it holds the separator, a quote or a line break.
-fn field(s: &str, ls: char) -> String {
-    if s.contains(ls) || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+/// Append a CSV field, quoted when it holds the separator, a quote or a
+/// line break.
+fn field(out: &mut String, s: &str, ls: char) {
+    if s.contains([ls, '"', '\n', '\r']) {
+        out.push('"');
+        out.push_str(&s.replace('"', "\"\""));
+        out.push('"');
     } else {
-        s.to_string()
+        out.push_str(s);
     }
 }
 
-fn cell_text(c: &Cell, sep: Separators) -> String {
+/// Append a cell, its numbers with the decimal separator of `sep`.
+fn cell_field(out: &mut String, c: &Cell, sep: Separators) {
+    let ls = list_sep(sep);
     match c {
-        Cell::Text(t) => t.clone(),
-        Cell::Num { text, .. } => local_num(text, sep),
-        Cell::Empty => String::new(),
+        Cell::Text(t) => field(out, t, ls),
+        Cell::Num { text, .. } if sep == Separators::Comma => field(out, &text.replace('.', ","), ls),
+        Cell::Num { text, .. } => field(out, text, ls),
+        Cell::Empty => {}
     }
 }
 
 /// One table as CSV lines: header and rows (no title).
 pub fn table_csv(t: &Table, sep: Separators) -> String {
-    let ls = list_sep(sep);
     let mut out = String::new();
-    let line = |cells: Vec<String>| cells.iter().map(|c| field(c, ls)).collect::<Vec<_>>().join(&ls.to_string());
+    push_table(&mut out, t, sep);
+    out
+}
+
+fn push_table(out: &mut String, t: &Table, sep: Separators) {
+    let ls = list_sep(sep);
+    for (j, h) in t.head.iter().enumerate() {
+        if j > 0 {
+            out.push(ls);
+        }
+        field(out, h, ls);
+    }
     if !t.head.is_empty() {
-        out += &line(t.head.clone());
         out.push_str("\r\n");
     }
     for r in &t.rows {
-        out += &line(r.iter().map(|c| cell_text(c, sep)).collect());
+        for (j, c) in r.iter().enumerate() {
+            if j > 0 {
+                out.push(ls);
+            }
+            cell_field(out, c, sep);
+        }
         out.push_str("\r\n");
     }
-    out
 }
 
 /// The whole book as one CSV file: each table under a `# sheet: title`
@@ -471,13 +485,13 @@ pub fn book_csv(book: &Book, sep: Separators) -> String {
                 out.push_str("\r\n");
             }
             first = false;
-            out += &field(&format!("# {}: {}", sh.name, t.title), ls);
+            field(&mut out, &format!("# {}: {}", sh.name, t.title), ls);
             out.push_str("\r\n");
             for n in &t.notes {
-                out += &field(&format!("# {n}"), ls);
+                field(&mut out, &format!("# {n}"), ls);
                 out.push_str("\r\n");
             }
-            out += &table_csv(t, sep);
+            push_table(&mut out, t, sep);
         }
     }
     out
@@ -515,12 +529,7 @@ pub fn book_csv_files(book: &Book, sep: Separators) -> Vec<(String, String)> {
 /// Excel number format showing a number as the app writes it: the same
 /// decimals, scientific notation where the app uses it, a `+` kept.
 fn xl_format(text: &str) -> String {
-    let t = text.trim_start_matches(['+', '-']);
-    let (mant, sci) = match t.find(['e', 'E']) {
-        Some(i) => (&t[..i], true),
-        None => (t, false),
-    };
-    let n = mant.find('.').map(|i| mant.len() - i - 1).unwrap_or(0);
+    let (plus, n, sci) = xl_shape(text);
     let mut f = String::from("0");
     if n > 0 {
         f.push('.');
@@ -529,11 +538,23 @@ fn xl_format(text: &str) -> String {
     if sci {
         f.push_str("E+00");
     }
-    if text.starts_with('+') {
+    if plus {
         format!("+{f};-{f};{f}")
     } else {
         f
     }
+}
+
+/// What the format of a number depends on: a `+` shown, the decimals, and
+/// whether it is in scientific notation.
+fn xl_shape(text: &str) -> (bool, usize, bool) {
+    let t = text.trim_start_matches(['+', '-']);
+    let (mant, sci) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], true),
+        None => (t, false),
+    };
+    let n = mant.find('.').map(|i| mant.len() - i - 1).unwrap_or(0);
+    (text.starts_with('+'), n, sci)
 }
 
 /// Excel sheet name: at most 31 characters, none of `[]:*?/\`, unique.
@@ -564,7 +585,7 @@ pub fn book_xlsx(book: &Book) -> Result<Vec<u8>, String> {
     // text after a number keeps a small gap from it
     let head_l = head_f.clone().set_indent(1);
     let text_l = Format::new().set_indent(1);
-    let mut formats: std::collections::HashMap<String, Format> = std::collections::HashMap::new();
+    let mut formats: std::collections::HashMap<(bool, usize, bool), Format> = std::collections::HashMap::new();
     let mut used: Vec<String> = Vec::new();
     for sh in book {
         let name = sheet_name(&sh.name, &used);
@@ -614,8 +635,7 @@ pub fn book_xlsx(book: &Book) -> Result<Vec<u8>, String> {
                             ws.write_string(row, col, s).map_err(|e| e.to_string())?;
                         }
                         Cell::Num { v, text } => {
-                            let key = xl_format(text);
-                            let f = formats.entry(key.clone()).or_insert_with(|| Format::new().set_num_format(key));
+                            let f = formats.entry(xl_shape(text)).or_insert_with(|| Format::new().set_num_format(xl_format(text)));
                             ws.write_number_with_format(row, col, *v, f).map_err(|e| e.to_string())?;
                         }
                         Cell::Empty => {}
@@ -629,13 +649,24 @@ pub fn book_xlsx(book: &Book) -> Result<Vec<u8>, String> {
         // notes run over the empty cells to their right)
         let mut widths: Vec<usize> = Vec::new();
         for t in &sh.tables {
-            let rows = std::iter::once(t.head.clone()).chain(t.rows.iter().map(|r| r.iter().map(|c| cell_text(c, Separators::Point)).collect()));
-            for r in rows {
+            let mut grow = |j: usize, s: &str| {
+                if widths.len() <= j {
+                    widths.resize(j + 1, 0);
+                }
+                widths[j] = widths[j].max(s.chars().count());
+            };
+            for (j, h) in t.head.iter().enumerate() {
+                grow(j, h);
+            }
+            for r in &t.rows {
                 for (j, c) in r.iter().enumerate() {
-                    if widths.len() <= j {
-                        widths.resize(j + 1, 0);
-                    }
-                    widths[j] = widths[j].max(c.chars().count());
+                    grow(
+                        j,
+                        match c {
+                            Cell::Text(s) | Cell::Num { text: s, .. } => s,
+                            Cell::Empty => "",
+                        },
+                    );
                 }
             }
         }
@@ -723,6 +754,7 @@ mod tests {
             goal: None,
             cycle: &s.cycle,
             role: &role,
+            reports: None,
         };
         let near = |x: f64, y: f64| assert!((x - y).abs() < 1e-9, "{x} != {y}");
         let book = collect(&src, Include::default());
@@ -806,6 +838,7 @@ mod tests {
                 goal: None,
                 cycle: &s.cycle,
                 role: &role,
+                reports: None,
             };
             let book = collect(&src, Include::default());
             let names: Vec<&str> = book.iter().map(|s| s.name.as_str()).collect();

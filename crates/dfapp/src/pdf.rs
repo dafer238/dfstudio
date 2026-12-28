@@ -5,6 +5,7 @@
 //! The API uses top-left page coordinates in points (1/72 in); they are
 //! flipped to the PDF bottom-left system when written.
 
+use crate::figure::f2;
 use crate::varname::{self, Seg};
 use std::fmt::Write as _;
 
@@ -20,8 +21,20 @@ const HELV: [u16; 95] = [
 
 /// Text width in points (bold is approximated as 5 % wider).
 pub fn text_width(s: &str, size: f32, bold: bool) -> f32 {
-    let w: u32 = s.chars().map(|c| if (' '..='~').contains(&c) { HELV[c as usize - 32] as u32 } else { 556 }).sum();
-    w as f32 / 1000.0 * size * if bold { 1.05 } else { 1.0 }
+    advance(s.chars().map(char_units).sum(), size, bold)
+}
+
+/// Advance width of a character (1/1000 em).
+fn char_units(c: char) -> u32 {
+    if (' '..='~').contains(&c) {
+        HELV[c as usize - 32] as u32
+    } else {
+        556
+    }
+}
+
+fn advance(units: u32, size: f32, bold: bool) -> f32 {
+    units as f32 / 1000.0 * size * if bold { 1.05 } else { 1.0 }
 }
 
 /// Encode text for a WinAnsi-encoded standard font as a PDF literal string.
@@ -36,22 +49,18 @@ fn pdf_string(s: &str) -> String {
             ' '..='~' => o.push(c),
             _ => {
                 let code: Option<u8> = match c {
-                    '°' => Some(0xB0),
-                    '·' => Some(0xB7),
-                    '×' => Some(0xD7),
-                    '²' => Some(0xB2),
-                    '³' => Some(0xB3),
-                    'µ' | 'μ' => Some(0xB5),
-                    '±' => Some(0xB1),
+                    // WinAnsi has the codes of Latin-1 here (ISO 32000-1, annex D)
+                    '\u{A0}'..='\u{FF}' => Some(c as u8),
+                    'μ' => Some(0xB5),
+                    '€' => Some(0x80),
+                    '…' => Some(0x85),
+                    '‘' => Some(0x91),
+                    '’' => Some(0x92),
+                    '“' => Some(0x93),
+                    '”' => Some(0x94),
+                    '•' => Some(0x95),
                     '–' => Some(0x96),
                     '—' => Some(0x97),
-                    '…' => Some(0x85),
-                    'é' => Some(0xE9),
-                    'á' => Some(0xE1),
-                    'í' => Some(0xED),
-                    'ó' => Some(0xF3),
-                    'ú' => Some(0xFA),
-                    'ñ' => Some(0xF1),
                     _ => None,
                 };
                 match code {
@@ -66,6 +75,9 @@ fn pdf_string(s: &str) -> String {
                             'ε' => "eps",
                             'ρ' => "rho",
                             '→' => "->",
+                            '\u{2212}' => "-",
+                            '≤' => "<=",
+                            '≥' => ">=",
                             _ => "?",
                         };
                         o.push_str(rep);
@@ -104,14 +116,15 @@ impl Page {
     pub(crate) fn flip(&self, y: f32) -> f32 {
         self.h - y
     }
-    /// The page's operators set opacity with [`alpha_state`].
-    pub(crate) fn use_alpha(&mut self) {
-        self.alpha = true;
+    /// The content stream, to append operators.
+    pub(crate) fn ops_mut(&mut self) -> &mut String {
+        &mut self.ops
     }
-    /// Append content-stream operators (`symbol`: they use the Symbol font).
-    pub(crate) fn raw(&mut self, ops: &str, symbol: bool) {
-        self.ops.push_str(ops);
+    /// The operators appended use the Symbol font, or set opacity with
+    /// [`alpha_state`].
+    pub(crate) fn uses(&mut self, symbol: bool, alpha: bool) {
         self.symbol |= symbol;
+        self.alpha |= alpha;
     }
     fn stroke_col(&mut self, c: Rgb) {
         let _ = writeln!(self.ops, "{:.3} {:.3} {:.3} RG", c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
@@ -137,9 +150,8 @@ impl Page {
         if let Some(c) = fill {
             self.fill_col(c);
         }
-        let _ = writeln!(self.ops, "{:.2} {:.2} m", pts[0][0], self.y(pts[0][1]));
-        for p in &pts[1..] {
-            let _ = writeln!(self.ops, "{:.2} {:.2} l", p[0], self.y(p[1]));
+        for (i, p) in pts.iter().enumerate() {
+            let _ = writeln!(self.ops, "{} {} {}", f2(p[0]), f2(self.h - p[1]), if i == 0 { "m" } else { "l" });
         }
         let op = match (closed || fill.is_some(), stroke.is_some(), fill.is_some()) {
             (_, true, true) => "b",
@@ -203,7 +215,7 @@ impl Page {
     pub fn mono(&mut self, x: f32, y: f32, size: f32, s: &str, c: Rgb) {
         self.fill_col(c);
         self.mono = true;
-        let _ = writeln!(self.ops, "BT /F6 {size:.2} Tf {x:.2} {:.2} Td {} Tj ET", self.y(y), pdf_string(s));
+        let _ = writeln!(self.ops, "BT /F6 {} Tf {} {} Td {} Tj ET", f2(size), f2(x), f2(self.h - y), pdf_string(s));
     }
     /// Text with its baseline at `y`.
     pub fn text(&mut self, x: f32, y: f32, size: f32, s: &str, bold: bool, align: Align, c: Rgb) {
@@ -214,7 +226,7 @@ impl Page {
             Align::Right => x - w,
         };
         self.fill_col(c);
-        let _ = writeln!(self.ops, "BT /{} {size:.2} Tf {x:.2} {:.2} Td {} Tj ET", if bold { "F2" } else { "F1" }, self.y(y), pdf_string(s));
+        let _ = writeln!(self.ops, "BT /{} {} Tf {} {} Td {} Tj ET", if bold { "F2" } else { "F1" }, f2(size), f2(x), f2(self.h - y), pdf_string(s));
     }
 }
 
@@ -291,7 +303,7 @@ fn symbol(c: char) -> Option<(u8, u16)> {
 
 /// Width of text that may hold Greek letters (set in the Symbol font).
 fn mixed_width(s: &str, size: f32, bold: bool) -> f32 {
-    s.chars().map(|c| symbol(c).map(|(_, w)| w as f32 / 1000.0 * size).unwrap_or_else(|| text_width(&c.to_string(), size, bold))).sum()
+    s.chars().map(|c| symbol(c).map(|(_, w)| w as f32 / 1000.0 * size).unwrap_or_else(|| advance(char_units(c), size, bold))).sum()
 }
 
 /// Width of a line with variable names (typeset when names are formatted).
@@ -459,7 +471,9 @@ impl Pdf {
         obj(&mut out, format!("<< /Title {} /Producer (DeltaF Studio) >>", pdf_string(&self.title)).as_bytes());
         obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>");
         obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold /Encoding /WinAnsiEncoding >>");
-        for (i, p) in self.pages.iter().enumerate() {
+        // the content streams, compressed on all cores
+        let packed = dfcore::par::map(&self.pages, |p| dfcore::deflate::zlib(p.ops.as_bytes()));
+        for (i, z) in packed.iter().enumerate() {
             obj(
                 &mut out,
                 format!(
@@ -470,9 +484,8 @@ impl Pdf {
                 )
                 .as_bytes(),
             );
-            let z = miniz_oxide::deflate::compress_to_vec_zlib(p.ops.as_bytes(), 6);
             let mut body = format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", z.len()).into_bytes();
-            body.extend_from_slice(&z);
+            body.extend_from_slice(z);
             body.extend_from_slice(b"\nendstream");
             obj(&mut out, &body);
         }
@@ -569,6 +582,16 @@ impl Canvas for crate::figure::Figure {
     }
 }
 
+#[cfg(test)]
+fn unzlib(z: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    match flate2::read::ZlibDecoder::new(z).read_to_end(&mut out) {
+        Ok(_) => out,
+        Err(_) => z.to_vec(),
+    }
+}
+
 /// The document with its compressed streams inflated, for tests to read.
 #[cfg(test)]
 pub(crate) fn inflated(b: &[u8]) -> String {
@@ -577,7 +600,7 @@ pub(crate) fn inflated(b: &[u8]) -> String {
     while let Some(k) = b[i..].windows(7).position(|w| w == b"stream\n").map(|k| k + i + 7) {
         let end = b[k..].windows(10).position(|w| w == b"\nendstream").unwrap() + k;
         out.extend_from_slice(&b[i..k]);
-        out.extend_from_slice(&miniz_oxide::inflate::decompress_to_vec_zlib(&b[k..end]).unwrap_or_else(|_| b[k..end].to_vec()));
+        out.extend_from_slice(&unzlib(&b[k..end]));
         out.extend_from_slice(b"\nendstream");
         i = end + 10;
     }
@@ -609,6 +632,17 @@ mod tests {
             assert!(b[off..].starts_with(format!("{} 0 obj", k + 1).as_bytes()), "object {}", k + 1);
         }
         assert!((text_width("Hello", 10.0, false) - 22.78).abs() < 0.01);
+    }
+
+    /// The letters of Western European languages are written as such.
+    #[test]
+    fn latin_letters_are_kept() {
+        for c in "ÁÉÍÓÚÑÜáéíóúñü¿¡ºªçÇàèòïß°·×²³µ±«»".chars() {
+            assert_eq!(pdf_string(&c.to_string()), format!("(\\{:03o})", c as u32), "{c}");
+        }
+        assert_eq!(pdf_string("5 € – “x” − y ≤ z"), "(5 \\200 \\226 \\223x\\224 - y <= z)");
+        assert_eq!(pdf_string("a(b)\\"), "(a\\(b\\)\\\\)");
+        assert_eq!(pdf_string("日"), "(?)");
     }
 
     #[test]
