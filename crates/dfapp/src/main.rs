@@ -13,6 +13,7 @@ mod cmap;
 mod colour_ui;
 mod completion;
 mod components;
+mod curves;
 mod cycle;
 mod deps;
 mod editor;

@@ -22,6 +22,9 @@
 //! egui widgets below and the PDF report both use [`typeset`].
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Galley, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Vec2};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -381,11 +384,29 @@ pub fn unit_shown(unit: &str) -> &str {
     }
 }
 
+/// [`parse`], kept: the names on screen are parsed again in every frame.
+fn parsed(raw: &str) -> Rc<Option<Sym>> {
+    thread_local! {
+        static KEPT: RefCell<HashMap<String, Rc<Option<Sym>>>> = RefCell::new(HashMap::new());
+    }
+    KEPT.with_borrow_mut(|m| {
+        if let Some(s) = m.get(raw) {
+            return s.clone();
+        }
+        if m.len() >= 8192 {
+            m.clear();
+        }
+        let s = Rc::new(parse(raw));
+        m.insert(raw.to_string(), s.clone());
+        s
+    })
+}
+
 /// The segments change when typeset with `fmt` (else the plain text is
 /// shown, exactly as before formatting existed).
 pub fn needs(segs: &[Seg], fmt: Fmt) -> bool {
     segs.iter().any(|s| match s {
-        Seg::Name(n) => fmt.names && parse(n).is_some_and(|p| !p.is_plain() || p.text != *n),
+        Seg::Name(n) => fmt.names && parsed(n).as_ref().as_ref().is_some_and(|p| !p.is_plain() || p.text != *n),
         Seg::Unit(u) => fmt.units && (unit_factors(u).is_some() || degree(u).is_some()),
         Seg::Text(_) => false,
     })
@@ -476,10 +497,10 @@ pub fn typeset(segs: &[Seg], size: f32, fmt: Fmt, w: &dyn Fn(&str, f32) -> f32) 
                 }
                 None => plain.push_str(degree(u).unwrap_or(u)),
             },
-            Seg::Name(n) if fmt.names => match parse(n) {
+            Seg::Name(n) if fmt.names => match &*parsed(n) {
                 Some(sym) if !sym.is_plain() => {
                     flush(&mut plain, &mut x, &mut out);
-                    x = set_sym(&sym, x, 0.0, size, size, w, &mut out);
+                    x = set_sym(sym, x, 0.0, size, size, w, &mut out);
                 }
                 Some(sym) => plain.push_str(&sym.text),
                 None => plain.push_str(n),
@@ -517,7 +538,16 @@ fn shape_with(painter: &egui::Painter, segs: &[Seg], font: &FontId, color: Color
     let fam = if fmt.names { FontFamily::Proportional } else { font.family.clone() };
     let prime_ok = painter.fonts_mut(|f| f.has_glyph(&FontId::new(font.size, fam.clone()), '′'));
     let fix = |t: &str| if prime_ok { t.to_string() } else { t.replace('′', "'") };
-    let lay = |t: &str, size: f32| painter.layout_no_wrap(fix(t), FontId::new(size, fam.clone()), color);
+    // each run is measured, then placed: one layout for both
+    let laid: RefCell<Vec<(String, f32, Arc<Galley>)>> = RefCell::new(Vec::new());
+    let lay = |t: &str, size: f32| {
+        if let Some(k) = laid.borrow().iter().find(|k| k.1 == size && k.0 == t) {
+            return k.2.clone();
+        }
+        let g = painter.layout_no_wrap(fix(t), FontId::new(size, fam.clone()), color);
+        laid.borrow_mut().push((t.to_string(), size, g.clone()));
+        g
+    };
     let ts = typeset(segs, font.size, fmt, &|t, s| lay(t, s).size().x);
     // vertical extent relative to the baseline (y down)
     let mut placed = Vec::new();

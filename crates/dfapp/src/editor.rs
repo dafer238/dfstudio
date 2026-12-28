@@ -744,9 +744,11 @@ impl Editor {
                 let mut line: u32 = 1;
                 let mut new_line = true;
                 let small = FontId::monospace(self.font_size * 0.85);
+                // only the lines in view (with a margin of a few lines)
+                let seen = ui.clip_rect().y_range().expand(4.0 * self.font_size);
                 for row in &out.galley.rows {
-                    if new_line {
-                        let y = out.galley_pos.y + row.rect().min.y;
+                    let y = out.galley_pos.y + row.rect().min.y;
+                    if new_line && seen.contains(y) {
                         let st = ectx.analysis.and_then(|a| a.line_status.get(&line).copied());
                         let col = match st {
                             Some(s) => line_color(s, dark),

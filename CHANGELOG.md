@@ -49,6 +49,15 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   rows without a solution are much faster.
 - **Large parametric tables no longer slow the window down**: only the rows
   in view are formatted on each frame (20 000 rows: 0.4 ms instead of 12 ms).
+- **Lighter interface**: the window is drawn again only when something
+  changes (before, it was redrawn without pause, also with nobody at the
+  keyboard). The curves of the property, psychrometric and mixture diagrams
+  are kept between solutions and computed on several threads, and the tables
+  of variables and arrays, the routes of the cycle diagram and the
+  dependency graph are no longer worked out again in every frame. What is
+  drawn does not change. The `ui_bench` benchmark (`cargo test --release -p
+  dfapp --features uibench ui_bench -- --ignored --nocapture`) times a frame
+  of each part of the interface.
 
 ### Fixed
 - **Results that depend on a block that failed** were computed from its
@@ -75,6 +84,12 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   for a gradient computed in parallel could be given another row to solve
   meanwhile, whose time counted against its own limit and whose function
   warnings could mix with its own.
+- An idle window kept a processor core busy.
+- Closing the program could end in a crash (after the project had been
+  saved or the changes discarded): the analysis thread freed its CoolProp
+  states while the library was being unloaded.
+- The Dependencies view could show the tables of an earlier model when a
+  new analysis took the place in memory of an old one.
 
 Results that were wrong without a message:
 - **Negative temperatures with a unit**: `T = -10 [C]` in a K model gave

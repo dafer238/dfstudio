@@ -123,6 +123,72 @@ fn candidate(l: &Label, d: (f32, f32), gap: f32) -> [f32; 4] {
     [x0, y0, x0 + l.w, y0 + l.h]
 }
 
+/// Cost of putting label `l` in the box `r`, from `cost`; `None` as soon as
+/// it reaches `limit` (every term adds, so the rest cannot bring it back).
+#[allow(clippy::too_many_arguments)]
+fn cost(l: &Label, r: [f32; 4], moved: bool, mut cost: f32, limit: f32, placed: &[[f32; 4]], leaders: &[([f32; 2], [f32; 2])], scene: &Scene) -> Option<f32> {
+    let area = l.w * l.h;
+    for p in placed {
+        cost += 1e4 * overlap(r, *p) / area;
+    }
+    for bx in &scene.boxes {
+        cost += 1e4 * overlap(r, *bx) / area;
+    }
+    if cost >= limit {
+        return None;
+    }
+    for (c, rad) in &scene.dots {
+        if dot_hits(*c, *rad, r) {
+            cost += 300.0;
+        }
+    }
+    if cost >= limit {
+        return None;
+    }
+    for s in &scene.segs {
+        if seg_hits(s[0], s[1], r) {
+            cost += 40.0;
+            if cost >= limit {
+                return None;
+            }
+        }
+    }
+    for (a, z) in leaders {
+        if seg_hits(*a, *z, r) {
+            cost += 200.0;
+        }
+    }
+    if moved {
+        // the leader line of a moved label: short, and clear of
+        // other labels, leaders, the legend and curves
+        let (a, z) = leader(l, r);
+        cost += ((z[0] - a[0]).hypot(z[1] - a[1]) / l.h) * 3.0;
+        for p in placed.iter().chain(&scene.boxes) {
+            if seg_hits(a, z, *p) {
+                cost += 200.0;
+            }
+        }
+        for (c, d) in leaders {
+            if cross(a, z, *c, *d) {
+                cost += 150.0;
+            }
+        }
+        if cost >= limit {
+            return None;
+        }
+        for s in &scene.segs {
+            if cross(a, z, s[0], s[1]) {
+                cost += 12.0;
+                if cost >= limit {
+                    return None;
+                }
+            }
+        }
+    }
+    // (the first candidate is taken whatever its cost)
+    (limit == f32::INFINITY || cost < limit).then_some(cost)
+}
+
 /// Place every label; the result is in the same order.
 pub fn place(labels: &[Label], scene: &Scene) -> Vec<Spot> {
     let mut placed: Vec<[f32; 4]> = Vec::new();
@@ -140,53 +206,11 @@ pub fn place(labels: &[Label], scene: &Scene) -> Vec<Spot> {
                 if r[0] < b[0] || r[1] < b[1] || r[2] > b[2] || r[3] > b[3] {
                     continue;
                 }
-                let area = l.w * l.h;
-                let mut cost = ri as f32 * 14.0 + di as f32 * 1.5;
-                for p in &placed {
-                    cost += 1e4 * overlap(r, *p) / area;
-                }
-                for bx in &scene.boxes {
-                    cost += 1e4 * overlap(r, *bx) / area;
-                }
-                for (c, rad) in &scene.dots {
-                    if dot_hits(*c, *rad, r) {
-                        cost += 300.0;
-                    }
-                }
-                for s in &scene.segs {
-                    if seg_hits(s[0], s[1], r) {
-                        cost += 40.0;
-                    }
-                }
-                for (a, z) in &leaders {
-                    if seg_hits(*a, *z, r) {
-                        cost += 200.0;
-                    }
-                }
-                if ri > 0 {
-                    // the leader line of a moved label: short, and clear of
-                    // other labels, leaders, the legend and curves
-                    let (a, z) = leader(l, r);
-                    cost += ((z[0] - a[0]).hypot(z[1] - a[1]) / l.h) * 3.0;
-                    for p in placed.iter().chain(&scene.boxes) {
-                        if seg_hits(a, z, *p) {
-                            cost += 200.0;
-                        }
-                    }
-                    for (c, d) in &leaders {
-                        if cross(a, z, *c, *d) {
-                            cost += 150.0;
-                        }
-                    }
-                    for s in &scene.segs {
-                        if cross(a, z, s[0], s[1]) {
-                            cost += 12.0;
-                        }
-                    }
-                }
-                if best.as_ref().is_none_or(|(c, ..)| cost < *c) {
-                    best = Some((cost, r, ri > 0));
-                }
+                // a candidate already as costly as the best cannot win
+                let limit = best.as_ref().map_or(f32::INFINITY, |(c, ..)| *c);
+                let base = ri as f32 * 14.0 + di as f32 * 1.5;
+                let Some(cost) = cost(l, r, ri > 0, base, limit, &placed, &leaders, scene) else { continue };
+                best = Some((cost, r, ri > 0));
             }
             // a free spot on this ring beats anything farther out
             if best.as_ref().is_some_and(|(c, ..)| *c < (ri as f32 + 1.0) * 14.0) {
@@ -270,6 +294,63 @@ mod tests {
         let s = place(&[lab(50.0, 50.0)], &scene)[0];
         assert_eq!(overlap(s.rect, scene.boxes[0]), 0.0);
         assert!(!seg_hits(scene.segs[0][0], scene.segs[0][1], s.rect), "{s:?}");
+    }
+
+    /// The search that gives up on a candidate early finds the spots of the
+    /// one that costs every candidate in full.
+    #[test]
+    fn giving_up_early_changes_nothing() {
+        let full = |labels: &[Label], scene: &Scene| -> Vec<Spot> {
+            let (mut placed, mut leaders, mut out) = (Vec::new(), Vec::new(), Vec::new());
+            let b = scene.bounds;
+            for l in labels {
+                let mut best: Option<(f32, [f32; 4], bool)> = None;
+                for (ri, ring) in RINGS.iter().enumerate() {
+                    let gap = l.clear + 0.15 * l.h + ring * l.h;
+                    for (di, d) in (if l.above { &ABOVE } else { &BELOW }).iter().enumerate() {
+                        let r = candidate(l, *d, gap);
+                        if r[0] < b[0] || r[1] < b[1] || r[2] > b[2] || r[3] > b[3] {
+                            continue;
+                        }
+                        let c = cost(l, r, ri > 0, ri as f32 * 14.0 + di as f32 * 1.5, f32::INFINITY, &placed, &leaders, scene).unwrap();
+                        if best.is_none_or(|(b, ..)| c < b) {
+                            best = Some((c, r, ri > 0));
+                        }
+                    }
+                    if best.is_some_and(|(c, ..)| c < (ri as f32 + 1.0) * 14.0) {
+                        break;
+                    }
+                }
+                let (_, rect, moved) = best.expect("room for the label");
+                placed.push(rect);
+                if moved {
+                    leaders.push(leader(l, rect));
+                }
+                out.push(Spot { rect, moved });
+            }
+            out
+        };
+        let mut seed = 7u32;
+        let mut rnd = |to: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * to
+        };
+        for n in [5, 40, 120] {
+            let pts: Vec<[f32; 2]> = (0..n).map(|_| [rnd(400.0), rnd(300.0)]).collect();
+            let labels: Vec<Label> = pts.iter().map(|p| Label { anchor: *p, w: 8.0 + rnd(40.0), h: 6.0 + rnd(8.0), clear: 2.0, above: rnd(1.0) > 0.5 }).collect();
+            let scene = Scene {
+                bounds: [0.0, 0.0, 400.0, 300.0],
+                boxes: vec![[300.0, 10.0, 390.0, 60.0]],
+                segs: (0..4 * n)
+                    .map(|_| {
+                        let a = [rnd(400.0), rnd(300.0)];
+                        [a, [a[0] + rnd(60.0) - 30.0, a[1] + rnd(60.0) - 30.0]]
+                    })
+                    .collect(),
+                dots: pts.iter().map(|p| (*p, 2.0)).collect(),
+            };
+            assert_eq!(place(&labels, &scene), full(&labels, &scene), "{n} labels");
+        }
     }
 
     #[test]
