@@ -362,30 +362,24 @@ struct Tried {
 /// point only).
 fn solve_row(study: &Study, rows: &[Vec<f64>], i: usize, near: Option<[(usize, &Arc<Row>); 2]>, scale: &InputScale, opts: &SolveOptions) -> Tried {
     let r = &rows[i];
+    let near: Vec<(usize, &Row)> = near.into_iter().flatten().filter(|(_, s)| s.converged).map(|(k, s)| (k, &**s)).collect();
     let mut from = f64::INFINITY;
-    let mut starts: Vec<Vec<f64>> = Vec::new();
-    if let Some([(ia, a), (ib, b)]) = near {
-        let [da, db] = [ia, ib].map(|k| scale.dist(r, &rows[k]));
-        let nearest = match (a.converged, b.converged) {
-            (true, true) => Some(if db < da { (db, b) } else { (da, a) }),
-            (true, false) => Some((da, a)),
-            (false, true) => Some((db, b)),
-            (false, false) => None,
-        };
-        if a.converged && b.converged {
-            starts.extend(interpolate(&rows[ia], &a.x, &rows[ib], &b.x, r));
-        }
-        if let Some((d, s)) = nearest {
-            from = d;
-            starts.push(s.x.clone());
+    let mut nearest: Option<&Row> = None;
+    for (k, s) in &near {
+        let d = scale.dist(r, &rows[*k]);
+        if d < from {
+            (from, nearest) = (d, Some(*s));
         }
     }
-    let nearest = (from < f64::INFINITY).then(|| starts.last().cloned()).flatten();
+    let between = || match near[..] {
+        [(a, xa), (b, xb)] => interpolate(&rows[a], &xa.x, &rows[b], &xb.x, r),
+        _ => None,
+    };
     let done = |s: Solution, hopeless: bool| Tried { row: Arc::new(s.into()), from, hopeless };
-    if nearest.is_some() {
-        starts.push(study.base.clone());
+    if let Some(near) = nearest {
         let quick = SolveOptions { robust_seconds: 0.0, max_iter: opts.max_iter.min(20), ..opts.clone() };
-        for mut x in starts {
+        let starts: [&dyn Fn() -> Option<Vec<f64>>; 3] = [&between, &|| Some(near.x.clone()), &|| Some(study.base.clone())];
+        for mut x in starts.iter().filter_map(|f| f()) {
             let s = study.eval_with(r, &mut x, &quick);
             if s.converged || opts.cancelled() {
                 return done(s, false);
@@ -397,7 +391,8 @@ fn solve_row(study: &Study, rows: &[Vec<f64>], i: usize, near: Option<[(usize, &
     }
     // with the robust start-up, from the nearest row, then from the base point
     let mut failed: Option<Solution> = None;
-    for mut x in nearest.into_iter().chain([study.base.clone()]) {
+    for start in nearest.map(|s| &s.x).into_iter().chain([&study.base]) {
+        let mut x = start.clone();
         let s = study.eval_with(r, &mut x, opts);
         if s.converged || opts.cancelled() {
             return done(s, false);
