@@ -188,17 +188,20 @@ pub fn collect(src: &Source, inc: Include) -> Book {
         ks.dedup();
         if !bases.is_empty() {
             let mut heads = vec!["i".to_string()];
+            // every element in the unit of its column
+            let mut units = Vec::new();
             for b in &bases {
                 let first = ks.iter().find_map(|k| cell.get(&(b.clone(), *k))).copied().unwrap_or(0);
                 let name = m.vars[first].display.split('[').next().unwrap_or(b).to_string();
-                heads.push(head(&name, &src.unit(first)));
+                units.push(src.unit(first));
+                heads.push(head(&name, units.last().map_or("", |u| u.as_str())));
             }
             let mut t = Table::new("Arrays", heads);
             for k in &ks {
                 let mut r = vec![Cell::Num { v: *k as f64, text: k.to_string() }];
-                for b in &bases {
+                for (b, unit) in bases.iter().zip(&units) {
                     r.push(match cell.get(&(b.clone(), *k)) {
-                        Some(&i) => src.value(i).map(Cell::num).unwrap_or_else(|| Cell::text("—")),
+                        Some(&i) => src.value(i).map(|x| Cell::num(crate::studies_ui::to_shared(m, x, &src.unit(i), unit))).unwrap_or_else(|| Cell::text("—")),
                         None => Cell::Empty,
                     });
                 }
@@ -716,6 +719,59 @@ mod tests {
         assert_eq!(xl_format("+12.30"), "+0.00;-0.00;0.00");
         assert_eq!(sheet_name("a/b:c", &[]), "a_b_c");
         assert_eq!(sheet_name("Cycle", &["cycle".into()]), "Cycle (2)");
+    }
+
+    /// An array whose elements were typed in different units: every table
+    /// gives it in the unit of its heading.
+    #[test]
+    fn array_columns_have_one_unit() {
+        use crate::cycle::{state_table_with, CycleDiagram, CycleInputs, Link};
+        let mut s = crate::app::Settings { text: "P[1] = 1 [bar]\nP[2] = 500 [kPa]\nT[1] = 300 [K]\nT[2] = 77 [C]\n".into(), ..Default::default() };
+        let link = |k: u32| Link { id: k, from: (90, 0), to: (91, 0), state: Some(k as i64), color: None, fluid: "-".into(), label_t: None, label_off: None };
+        s.cycle = CycleDiagram { links: vec![link(1), link(2)], state_vars: vec!["p".into(), "t".into()], ..Default::default() };
+        let a = crate::analysis::run(crate::analysis::Request {
+            gen: 1,
+            text: s.text.clone(),
+            opts: Default::default(),
+            solve: true,
+            solve_opts: Default::default(),
+            warm: None,
+            fallback: None,
+            init: Default::default(),
+        });
+        let du = s.units_for(&a.model);
+        let role = |_: usize| "calc";
+        let src = Source {
+            a: &a,
+            units: &du,
+            unit_prefs: None,
+            script: &s.text,
+            init: &s.init,
+            tables: &s.tables,
+            opt: &s.opt,
+            opt_result: None,
+            opt_vars: &[],
+            goal: None,
+            cycle: &s.cycle,
+            role: &role,
+            reports: None,
+        };
+        let near = |x: f64, y: f64| assert!((x - y).abs() < 1e-9, "{x} != {y}");
+        let book = collect(&src, Include::default());
+        let t = book[0].tables.iter().find(|t| t.title == "Arrays").unwrap();
+        assert_eq!(t.head, vec!["i", "P [bar]", "T [K]"]);
+        let v = |r: usize, c: usize| match &t.rows[r][c] {
+            Cell::Num { v, .. } => *v,
+            c => panic!("{c:?}"),
+        };
+        near(v(1, 1), 5.0);
+        near(v(1, 2), 350.15);
+        let inp = CycleInputs { analysis: &a, display_units: &du, unit_prefs: None, script: &s.text };
+        let st = state_table_with(&s.cycle, &inp, crate::studies_ui::fmt_full);
+        let col = |n: &str| st.heads.iter().position(|h| h.0 == n).unwrap();
+        assert_eq!(st.heads[col("P")].1, "bar");
+        near(st.rows[1].1[col("P")].parse().unwrap(), 5.0);
+        near(st.rows[1].1[col("T")].parse().unwrap(), 350.15);
     }
 
     /// Every template: the tables of its solved model, parametric tables

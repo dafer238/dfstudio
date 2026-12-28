@@ -186,7 +186,9 @@ fn fractions(n: usize, procs: &[(&St, &St)]) -> Vec<f64> {
 /// Main working fluid of a script: the fluid named most often as the first
 /// argument of a property call.
 pub fn main_fluid(script: &str) -> Option<String> {
-    let low = script.to_lowercase();
+    let script = &crate::plots::code_of(script);
+    // ASCII only: the positions found are used in `script`
+    let low = script.to_ascii_lowercase();
     let mut count: BTreeMap<String, usize> = BTreeMap::new();
     for (f, _) in dfcore::props::PROPERTY_FUNCTIONS {
         let pat = format!("{f}(");
@@ -311,7 +313,7 @@ pub fn state_fluids(script: &str, state_bases: &[String]) -> BTreeMap<i64, Strin
             }
         }
     }
-    let prog = dfcore::parser::parse(script).program;
+    let prog = dfcore::parser::parse(&crate::plots::code_of(script)).program;
     let mut votes = BTreeMap::new();
     stmts(&prog.stmts, &mut Vec::new(), state_bases, &mut votes);
     votes.into_iter().filter_map(|(k, v)| v.into_iter().max_by_key(|(_, n)| *n).map(|(f, _)| (k, f))).collect()

@@ -191,7 +191,10 @@ impl<'a> Parser<'a> {
     }
 
     fn trailing_comment(&self, end: Span) -> Option<String> {
-        self.comments.iter().find(|c| c.span.line == self.line_of_end(end) && c.span.start >= end.end).map(|c| c.text.trim().to_string())
+        // the comment belongs to the last equation before it: in
+        // `T1 = 300; P1 = 5 {bar}` it is the unit of P1, not of T1
+        let next = self.toks[self.pos..].iter().find(|t| !matches!(t.tok, Tok::Semicolon)).map_or(usize::MAX, |t| if t.tok == Tok::Newline { usize::MAX } else { t.span.start });
+        self.comments.iter().find(|c| c.span.line == self.line_of_end(end) && c.span.start >= end.end).filter(|c| c.span.start < next).map(|c| c.text.trim().to_string())
     }
     fn line_of_end(&self, s: Span) -> u32 {
         // spans record the starting line; equations are single-line in practice
@@ -643,6 +646,16 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Tok::Minus => {
                 let sp = self.bump().span;
+                // `-10 [C]` is the temperature -10 °C (263.15 K), not the
+                // opposite of 10 °C: the sign belongs to the number that the
+                // unit converts. `-2 [m]^2` stays -(2 m)^2.
+                if let (Tok::Num(v), Tok::Unit(u)) = (self.peek().clone(), self.peek_at(1).clone()) {
+                    if *self.peek_at(2) != Tok::Caret {
+                        self.bump();
+                        self.bump();
+                        return Ok(Expr::Num { value: -v, unit: Some(u), span: sp.to(self.prev_span()) });
+                    }
+                }
                 let a = self.unary()?;
                 let s = sp.to(a.span());
                 Ok(Expr::Neg(Box::new(a), s))
@@ -712,6 +725,17 @@ impl<'a> Parser<'a> {
                 if self.at(&Tok::LParen) {
                     self.bump();
                     let mut args = Vec::new();
+                    // `ifelse(x = 1, a, b)`: the first argument is a condition,
+                    // where `=` compares as in `If x = 1 Then`
+                    if canon(&name) == "ifelse" && !self.at(&Tok::RParen) {
+                        args.push(Arg { name: None, value: self.cond_expr()? });
+                        if self.at(&Tok::Comma) || self.at(&Tok::Semicolon) {
+                            self.bump();
+                        } else {
+                            self.expect(Tok::RParen)?;
+                            return Ok(Expr::Call { name: canon(&name), display: name, args, span: sp.to(self.prev_span()) });
+                        }
+                    }
                     if !self.at(&Tok::RParen) {
                         loop {
                             // named arg?  ident '=' expr   (but not '==')

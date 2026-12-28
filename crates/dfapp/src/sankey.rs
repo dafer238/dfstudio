@@ -200,7 +200,7 @@ fn arc(cx: f64, cy: f64, r: f64, a0: f64, a1: f64, n: usize) -> Vec<[f64; 2]> {
 pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let o = &def.ch.sankey;
     let mut spec = PlotSpec { title: def.title.clone(), legend: false, frameless: true, ..Default::default() };
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units);
     // values
     let mut unit = o.unit.clone();
     let flows: Vec<(usize, f64)> = o

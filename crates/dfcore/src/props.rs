@@ -1000,7 +1000,7 @@ pub mod backend {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::{c_char, c_long, CString};
-    use std::sync::OnceLock;
+    use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
     const BUF: usize = 512;
 
@@ -1010,6 +1010,7 @@ pub mod backend {
     pub mod cplib {
         use coolprop_sys::bindings::CoolProp;
         use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
         #[cfg(target_os = "windows")]
@@ -1031,6 +1032,24 @@ pub mod backend {
             }
             pub fn exclusive_access(&self) -> RwLockWriteGuard<'_, CoolProp> {
                 self.0.write().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+
+        extern "C" {
+            fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+        }
+
+        /// The process is ending: CoolProp must not be called any more.
+        pub static CLOSING: AtomicBool = AtomicBool::new(false);
+
+        /// At the end of the process CoolProp destroys its global tables. A
+        /// thread still using them, or freeing its states because it is ending
+        /// too, would corrupt memory: wait for the calls in progress and
+        /// keep every other thread out for good.
+        extern "C" fn close() {
+            CLOSING.store(true, Ordering::SeqCst);
+            if let Some(lib) = LazyLock::get(&COOLPROP) {
+                std::mem::forget(lib.exclusive_access());
             }
         }
 
@@ -1071,6 +1090,9 @@ pub mod backend {
                         let key = std::ffi::CString::new("ALTERNATIVE_REFPROP_PATH").unwrap();
                         let val = std::ffi::CString::new("").unwrap();
                         unsafe { c.set_config_string(key.as_ptr(), val.as_ptr()) };
+                        // runs before the destructors of the library loaded
+                        // just now, which are called in reverse order
+                        unsafe { atexit(close) };
                         return Lib(RwLock::new(c));
                     }
                     Err(e) => tried.push(format!("{} ({e})", p.display())),
@@ -1198,18 +1220,34 @@ pub mod backend {
 
     /// AbstractState handles of a thread, one per fluid, released when the
     /// thread ends (study workers are short-lived threads).
-    struct Handles(HashMap<String, c_long>);
+    struct Handles(HashMap<String, Handle>);
+
+    #[derive(Clone, Copy)]
+    struct Handle {
+        /// CoolProp's number of the state
+        h: c_long,
+        /// number of the fluid name, the same in every thread
+        fluid: u32,
+    }
+
+    /// The number of a fluid name (in the order of first use).
+    fn fluid_number(fluid: &str) -> u32 {
+        static NAMES: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Mutex::default);
+        let mut m = locked(&NAMES);
+        let n = m.len() as u32;
+        *m.entry(fluid.to_string()).or_insert(n)
+    }
 
     impl Drop for Handles {
         fn drop(&mut self) {
-            if self.0.is_empty() {
+            if self.0.is_empty() || cplib::CLOSING.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
             let cp = COOLPROP.exclusive_access();
             let mut err: c_long = 0;
             let mut buf = [0u8; BUF];
             for h in self.0.values() {
-                unsafe { cp.AbstractState_free(*h, &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
+                unsafe { cp.AbstractState_free(h.h, &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
             }
         }
     }
@@ -1218,7 +1256,7 @@ pub mod backend {
         static STATES: RefCell<Handles> = RefCell::new(Handles(HashMap::new()));
     }
 
-    fn state(fluid: &str) -> Result<c_long, String> {
+    fn state(fluid: &str) -> Result<Handle, String> {
         if let Some(h) = STATES.with(|s| s.borrow().0.get(fluid).copied()) {
             return Ok(h);
         }
@@ -1254,14 +1292,174 @@ pub mod backend {
             if fracs.len() != comps.len() {
                 return Err(format!("fluid '{fluid}': every component needs a fraction"));
             }
+            // CoolProp takes the fractions as given, and its mixture model is
+            // wrong without a message when they do not add up to 1
+            let sum: f64 = fracs.iter().sum();
+            if !(sum > 0.0 && sum.is_finite()) || fracs.iter().any(|x| *x < 0.0) {
+                return Err(format!("fluid '{fluid}': the fractions must be positive"));
+            }
+            if (sum - 1.0).abs() > 1e-12 {
+                fracs.iter_mut().for_each(|x| *x /= sum);
+            }
             let cp = COOLPROP.exclusive_access();
             unsafe { cp.AbstractState_set_fractions(h, fracs.as_ptr(), fracs.len() as c_long, &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
             if err != 0 {
                 return Err(format!("fluid '{fluid}': {}", msg(&buf)));
             }
         }
+        let h = Handle { h, fluid: fluid_number(fluid) };
         STATES.with(|s| s.borrow_mut().0.insert(fluid.to_string(), h));
         Ok(h)
+    }
+
+    /// Hash of a memo key: its words folded by a 128-bit multiplication. The
+    /// keys are bit patterns of numbers, not chosen by an adversary, so the
+    /// (slower) default hash of the standard library is not needed.
+    #[derive(Default, Clone, Copy)]
+    struct Fold(u64);
+    impl std::hash::Hasher for Fold {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for c in bytes.chunks(8) {
+                let mut w = [0u8; 8];
+                w[..c.len()].copy_from_slice(c);
+                self.write_u64(u64::from_le_bytes(w));
+            }
+        }
+        fn write_u64(&mut self, v: u64) {
+            let m = u128::from(self.0 ^ v ^ 0x9E37_79B9_7F4A_7C15) * 0xD6E8_FEB8_6659_FD93_u128;
+            self.0 = (m as u64) ^ ((m >> 64) as u64);
+        }
+    }
+
+    /// Bounded memo of the last results of a pure function: two generations
+    /// of at most [`MEMO`] entries. When the young one is full it replaces
+    /// the old one; an entry found in the old one moves to the young one, so
+    /// the results in use stay.
+    pub(super) struct Memo<K, V> {
+        young: HashMap<K, V, std::hash::BuildHasherDefault<Fold>>,
+        old: HashMap<K, V, std::hash::BuildHasherDefault<Fold>>,
+    }
+
+    /// Entries per generation (of each shard of [`PropMemo`]). A Newton
+    /// iteration, or the finite-difference Jacobian of a tear iteration,
+    /// revisits some hundreds of states.
+    pub(super) const MEMO: usize = 512;
+
+    impl<K: std::hash::Hash + Eq, V: Clone> Memo<K, V> {
+        pub(super) fn new() -> Self {
+            Memo { young: HashMap::default(), old: HashMap::default() }
+        }
+        pub(super) fn get(&mut self, k: &K) -> Option<V> {
+            if let Some(v) = self.young.get(k) {
+                return Some(v.clone());
+            }
+            let (k, v) = self.old.remove_entry(k)?;
+            self.put(k, v.clone());
+            Some(v)
+        }
+        pub(super) fn put(&mut self, k: K, v: V) {
+            if self.young.len() >= MEMO && !self.young.contains_key(&k) {
+                std::mem::swap(&mut self.young, &mut self.old);
+                self.young.clear();
+            }
+            self.young.insert(k, v);
+        }
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.young.len() + self.old.len()
+        }
+    }
+
+    /// A property evaluated before: fluid (its number, [`Handle::fluid`]),
+    /// output, input pair in CoolProp's order (volume as density) and the bits
+    /// of the two values.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct PropKey {
+        fluid: u32,
+        out: Key,
+        inputs: [Key; 2],
+        vals: [u64; 2],
+    }
+
+    impl std::hash::Hash for PropKey {
+        fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
+            s.write_u64(u64::from(self.fluid) << 24 | (self.out as u64) << 16 | (self.inputs[0] as u64) << 8 | self.inputs[1] as u64);
+            s.write_u64(self.vals[0]);
+            s.write_u64(self.vals[1]);
+        }
+    }
+
+    #[derive(Clone)]
+    struct PropVal {
+        /// the value, or CoolProp's message
+        y: Result<f64, Box<str>>,
+        /// partial derivatives with respect to `inputs` (NaN: not available
+        /// analytically), once computed
+        g: Option<[f64; 2]>,
+    }
+
+    /// Outputs that are read from a flashed state at negligible cost.
+    const CHEAP: [Key; 6] = [Key::T, Key::P, Key::H, Key::S, Key::U, Key::D];
+
+    const SHARDS: usize = 16;
+
+    /// Results of the property calls, shared by all threads, and what the
+    /// models ask for. A flash (the iterative solution of the equation of
+    /// state for a pair of inputs) takes 99 % of the time of a solve, and
+    /// Newton's method evaluates each state several times (line search,
+    /// Jacobian, residual of the equations as written) and for several
+    /// outputs. A result depends only on its key, so sharing it between
+    /// threads or solves does not change any number.
+    struct PropMemo {
+        /// by hash of the key, each with its own lock
+        shards: Vec<Mutex<Memo<PropKey, PropVal>>>,
+        /// for each fluid and input pair, the cheap outputs asked for so far
+        /// (bits of the position in [`CHEAP`]), and those asked for with
+        /// derivatives (the same, 8 bits higher)
+        wanted: Mutex<HashMap<(u32, [Key; 2]), u16>>,
+        /// results of the string-based calls (`PropsSI`, `Props1SI`,
+        /// `HAPropsSI`), which build a state from its name in every call
+        #[allow(clippy::type_complexity)]
+        strings: Mutex<Memo<(String, [u64; 3]), Result<f64, String>>>,
+    }
+
+    static PROPS: LazyLock<PropMemo> =
+        LazyLock::new(|| PropMemo { shards: (0..SHARDS).map(|_| Mutex::new(Memo::new())).collect(), wanted: Mutex::new(HashMap::new()), strings: Mutex::new(Memo::new()) });
+
+    fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    impl PropMemo {
+        fn shard(&self, k: &PropKey) -> MutexGuard<'_, Memo<PropKey, PropVal>> {
+            use std::hash::{Hash, Hasher};
+            let mut f = Fold::default();
+            k.hash(&mut f);
+            // bits the shard's own table does not use for its first probe
+            locked(&self.shards[(f.finish() >> 40) as usize % SHARDS])
+        }
+    }
+
+    /// Forget the results kept for repeated calls: for benchmarks, where
+    /// every run must do the work of the first one.
+    pub fn forget_results() {
+        PROPS.shards.iter().for_each(|s| *locked(s) = Memo::new());
+        *locked(&PROPS.strings) = Memo::new();
+    }
+
+    /// `f()`, or its result from an earlier call with the same names and
+    /// values.
+    fn memoised(names: &[&str], vals: [f64; 3], f: impl FnOnce() -> Result<f64, String>) -> Result<f64, String> {
+        let key = (names.join("\u{1}"), vals.map(f64::to_bits));
+        if let Some(r) = locked(&PROPS.strings).get(&key) {
+            return r;
+        }
+        let r = f();
+        locked(&PROPS.strings).put(key, r.clone());
+        r
     }
 
     /// Check a fluid name without evaluating anything.
@@ -1277,7 +1475,7 @@ pub mod backend {
         if let Some(l) = crate::liquids::get(fluid) {
             return Ok(l.limits());
         }
-        let h = state(fluid)?;
+        let h = state(fluid)?.h;
         let ix = idx();
         let cp = COOLPROP.shared_access();
         let mut err: c_long = 0;
@@ -1297,13 +1495,30 @@ pub mod backend {
 
     /// Evaluate several outputs (SI) at one state given by two inputs (SI).
     pub fn state_point(fluid: &str, inputs: [Key; 2], vals: [f64; 2], outs: &[Key]) -> Result<Vec<f64>, String> {
-        let mut r = Vec::with_capacity(outs.len());
-        // the first call performs the flash; later outputs reuse the same inputs
-        for o in outs {
-            let y = props(fluid, *o, &inputs, &vals, None)?;
-            r.push(if *o == Key::V { 1.0 / y } else { y });
+        // one flash gives all the outputs: the first call is told of them
+        if crate::liquids::get(fluid).is_none() {
+            if let Some((_, swap)) = pair_name(inputs[0], inputs[1]) {
+                let pair = if swap { [inputs[1], inputs[0]] } else { inputs }.map(density);
+                want(state(fluid)?.fluid, pair, outs);
+            }
         }
-        Ok(r)
+        outs.iter().map(|o| props(fluid, *o, &inputs, &vals, None).map(|y| if *o == Key::V { 1.0 / y } else { y })).collect()
+    }
+
+    /// Volume is evaluated as density (`Conv` applies the reciprocal).
+    fn density(k: Key) -> Key {
+        if k == Key::V {
+            Key::D
+        } else {
+            k
+        }
+    }
+
+    /// Read these outputs, where cheap, whenever a state of this fluid and
+    /// input pair is flashed.
+    fn want(fluid: u32, pair: [Key; 2], outs: &[Key]) {
+        let bits = CHEAP.iter().enumerate().filter(|(_, k)| outs.iter().any(|o| density(*o) == **k)).fold(0, |m, (b, _)| m | 1 << b);
+        *locked(&PROPS.wanted).entry((fluid, pair)).or_insert(0) |= bits;
     }
 
     /// Evaluate `out(fluid, inputs)` in SI. With `grad`, also return the
@@ -1327,83 +1542,130 @@ pub mod backend {
             return Ok(-(rho(t + eps)? - rho(t - eps)?) / (2.0 * eps * rho(t)?));
         }
         let h = state(fluid)?;
+        // built under the exclusive lock on first use: before any shared one
         let ix = idx();
-        let mut err: c_long = 0;
-        let mut buf = [0u8; BUF];
-        let cp = COOLPROP.shared_access();
-        let p = |k: Key| ix.params[k.coolprop()];
-        // Key::V is evaluated as density; `Conv` applies the reciprocal.
-        let out_param = p(out);
-        let get = |param: c_long, err: &mut c_long, buf: &mut [u8; BUF]| unsafe { cp.AbstractState_keyed_output(h, param, err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
         if inputs.is_empty() {
-            let y = get(out_param, &mut err, &mut buf);
-            if err != 0 {
-                return Err(msg(&buf));
-            }
-            return Ok(y);
+            let mut err: c_long = 0;
+            let mut buf = [0u8; BUF];
+            let cp = COOLPROP.shared_access();
+            let y = unsafe { cp.AbstractState_keyed_output(h.h, ix.params[out.coolprop()], &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
+            return if err != 0 { Err(msg(&buf)) } else { Ok(y) };
         }
         if inputs.len() == 1 {
             return Err("property functions need two independent inputs".into());
         }
-        let (pair, swap) = pair_name(inputs[0], inputs[1]).ok_or("unsupported input pair")?;
-        let (v1, v2) = if swap { (vals[1], vals[0]) } else { (vals[0], vals[1]) };
-        unsafe { cp.AbstractState_update(h, ix.pairs[pair], v1, v2, &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
-        if err != 0 {
-            let m = msg(&buf);
-            // CoolProp has no T-h or T-u flash for HEOS: find the pressure.
-            let t_pos = inputs.iter().position(|k| *k == Key::T);
-            let p_pos = inputs.iter().position(|k| *k == Key::P);
-            if m.contains("not yet supported") && t_pos.is_some() {
-                let tk = t_pos.unwrap();
-                let other = inputs[1 - tk];
-                let (t, target) = (vals[tk], vals[1 - tk]);
-                t_flash(&cp, fluid, h, other, t, target)?;
-                err = 0;
-            } else if let Some(pk) = p_pos.filter(|_| fluid.contains('&') && matches!(inputs[1 - p_pos.unwrap()], Key::H | Key::S | Key::U | Key::D | Key::V)) {
+        // CoolProp's order of the pair
+        let (_, swap) = pair_name(inputs[0], inputs[1]).ok_or("unsupported input pair")?;
+        let (i, j) = if swap { (1, 0) } else { (0, 1) };
+        let (pair, v) = ([density(inputs[i]), density(inputs[j])], [vals[i], vals[j]]);
+        let r = state_props(fluid, h, density(out), pair, v, grad.is_some());
+        if let (Some(g), Some(d)) = (grad, r.g) {
+            (g[i], g[j]) = (d[0], d[1]);
+        }
+        r.y.map_err(String::from)
+    }
+
+    /// `out` at the state of handle `h` given by a pair of inputs in
+    /// CoolProp's order, from the memo or by a flash. One flash gives every
+    /// cheap output the model has asked for so far with this pair.
+    fn state_props(fluid: &str, h: Handle, out: Key, pair: [Key; 2], v: [f64; 2], grad: bool) -> PropVal {
+        let key = |out: Key| PropKey { fluid: h.fluid, out, inputs: pair, vals: v.map(f64::to_bits) };
+        let store = |out: Key, r: PropVal| {
+            let k = key(out);
+            PROPS.shard(&k).put(k, r);
+        };
+        let k = key(out);
+        if let Some(r) = PROPS.shard(&k).get(&k).filter(|r| !grad || r.g.is_some() || r.y.is_err()) {
+            return r;
+        }
+        let wanted = {
+            let mut w = locked(&PROPS.wanted);
+            let w = w.entry((h.fluid, pair)).or_insert(0);
+            if let Some(b) = CHEAP.iter().position(|k| *k == out) {
+                *w |= if grad { 0x101 << b } else { 1 << b };
+            }
+            *w
+        };
+        let cp = COOLPROP.shared_access();
+        let r = match flash(&cp, fluid, h.h, pair, v) {
+            Err(e) => PropVal { y: Err(e.into()), g: None },
+            Ok(()) => {
+                let bit = |b: usize| wanted >> b & 1 == 1;
+                let derivs = |k: Key| CHEAP.iter().position(|c| *c == k).is_some_and(|b| bit(b + 8));
+                let r = read_state(&cp, fluid, h.h, out, pair, grad || derivs(out));
+                for (_, k) in CHEAP.iter().enumerate().filter(|(b, k)| **k != out && bit(*b)) {
+                    let o = read_state(&cp, fluid, h.h, *k, pair, derivs(*k));
+                    if o.y.is_ok() {
+                        store(*k, o);
+                    }
+                }
+                r
+            }
+        };
+        store(out, r.clone());
+        r
+    }
+
+    /// Set state `h` from a pair of inputs in CoolProp's order.
+    fn flash(cp: &cplib::Shared<'_>, fluid: &str, h: c_long, pair: [Key; 2], v: [f64; 2]) -> Result<(), String> {
+        let mut err: c_long = 0;
+        let mut buf = [0u8; BUF];
+        let (name, _) = pair_name(pair[0], pair[1]).ok_or("unsupported input pair")?;
+        unsafe { cp.AbstractState_update(h, idx().pairs[name], v[0], v[1], &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
+        if err == 0 {
+            return Ok(());
+        }
+        let m = msg(&buf);
+        // CoolProp has no T-h or T-u flash for HEOS: find the pressure.
+        if let Some(tk) = pair.iter().position(|k| *k == Key::T).filter(|_| m.contains("not yet supported")) {
+            return t_flash(cp, fluid, h, pair[1 - tk], v[tk], v[1 - tk]);
+        }
+        if let Some(pk) = pair.iter().position(|k| *k == Key::P) {
+            if fluid.contains('&') && matches!(pair[1 - pk], Key::H | Key::S | Key::U | Key::D) {
                 // mixture: CoolProp's HSU_P / DP flash fails above about the
                 // components' T_max; search T on P-T states instead
-                let other = if inputs[1 - pk] == Key::V { Key::D } else { inputs[1 - pk] };
-                p_flash(&cp, h, other, vals[pk], vals[1 - pk]).ok_or_else(|| format!("{fluid}: {m}"))?;
-                err = 0;
-            } else {
-                return Err(format!("{fluid}: {m}"));
+                return p_flash(cp, h, pair[1 - pk], v[pk], v[1 - pk]).ok_or_else(|| format!("{fluid}: {m}"));
             }
         }
+        Err(format!("{fluid}: {m}"))
+    }
+
+    /// Read `out`, and with `grad` its partial derivatives with respect to
+    /// the inputs `pair`, from the state `h` set by [`flash`].
+    fn read_state(cp: &cplib::Shared<'_>, fluid: &str, h: c_long, out: Key, pair: [Key; 2], grad: bool) -> PropVal {
+        let ix = idx();
+        let mut err: c_long = 0;
+        let mut buf = [0u8; BUF];
+        let p = |k: Key| ix.params[k.coolprop()];
+        let get = |param: c_long, err: &mut c_long, buf: &mut [u8; BUF]| unsafe { cp.AbstractState_keyed_output(h, param, err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
         let y = match out {
             // nu = mu/rho, alpha = k/(rho cp)
-            Key::KinVisc => get(out_param, &mut err, &mut buf) / get(ix.params["Dmass"], &mut err, &mut buf),
-            Key::Diffusivity => get(out_param, &mut err, &mut buf) / (get(ix.params["Dmass"], &mut err, &mut buf) * get(ix.params["Cpmass"], &mut err, &mut buf)),
-            _ => get(out_param, &mut err, &mut buf),
+            Key::KinVisc => get(p(out), &mut err, &mut buf) / get(ix.params["Dmass"], &mut err, &mut buf),
+            Key::Diffusivity => get(p(out), &mut err, &mut buf) / (get(ix.params["Dmass"], &mut err, &mut buf) * get(ix.params["Cpmass"], &mut err, &mut buf)),
+            _ => get(p(out), &mut err, &mut buf),
         };
         if err != 0 {
-            return Err(format!("{fluid}: {}", msg(&buf)));
+            return PropVal { y: Err(format!("{fluid}: {}", msg(&buf)).into()), g: None };
         }
-        if let Some(g) = grad {
-            // Analytic partials only in single-phase states and for keys
-            // CoolProp can differentiate.
-            let analytic_ok = matches!(out, Key::T | Key::P | Key::H | Key::S | Key::U | Key::D | Key::V | Key::Cp | Key::Cv | Key::Sound | Key::Z) && !inputs.contains(&Key::Q);
-            let two_phase = if analytic_ok {
-                let ph = get(ix.params["Phase"], &mut err, &mut buf);
-                err != 0 || ph == 6.0
-            } else {
-                true
-            };
-            if analytic_ok && !two_phase {
+        if !grad {
+            return PropVal { y: Ok(y), g: None };
+        }
+        // Analytic partials only in single-phase states and for keys CoolProp
+        // can differentiate.
+        let mut g = [f64::NAN; 2];
+        if matches!(out, Key::T | Key::P | Key::H | Key::S | Key::U | Key::D | Key::Cp | Key::Cv | Key::Sound | Key::Z) && !pair.contains(&Key::Q) {
+            let ph = get(ix.params["Phase"], &mut err, &mut buf);
+            if err == 0 && ph != 6.0 {
                 for k in 0..2 {
-                    let wrt = if inputs[k] == Key::V { Key::D } else { inputs[k] };
-                    let cst = if inputs[1 - k] == Key::V { Key::D } else { inputs[1 - k] };
-                    let of = if out == Key::V { Key::D } else { out };
-                    let d = unsafe { cp.AbstractState_first_partial_deriv(h, p(of), p(wrt), p(cst), &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
-                    g[k] = if err != 0 { f64::NAN } else { d };
+                    let d = unsafe { cp.AbstractState_first_partial_deriv(h, p(out), p(pair[k]), p(pair[1 - k]), &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
+                    if err == 0 {
+                        g[k] = d;
+                    }
                     err = 0;
-                }
-            } else {
-                for gk in g.iter_mut() {
-                    *gk = f64::NAN;
                 }
             }
         }
-        Ok(y)
+        PropVal { y: Ok(y), g: Some(g) }
     }
 
     /// Set state `h` from T and h (or u), which CoolProp's HEOS backend
@@ -1584,31 +1846,37 @@ pub mod backend {
     }
 
     pub fn props_si(out: &str, n1: &str, v1: f64, n2: &str, v2: f64, fluid: &str) -> Result<f64, String> {
-        let cp = COOLPROP.exclusive_access();
-        let y = unsafe { cp.PropsSI(cs(out).as_ptr(), cs(n1).as_ptr(), v1, cs(n2).as_ptr(), v2, cs(fluid).as_ptr()) };
-        if y.is_finite() {
-            Ok(y)
-        } else {
-            Err(last_error(&cp))
-        }
+        memoised(&["PropsSI", out, n1, n2, fluid], [v1, v2, 0.0], || {
+            let cp = COOLPROP.exclusive_access();
+            let y = unsafe { cp.PropsSI(cs(out).as_ptr(), cs(n1).as_ptr(), v1, cs(n2).as_ptr(), v2, cs(fluid).as_ptr()) };
+            if y.is_finite() {
+                Ok(y)
+            } else {
+                Err(last_error(&cp))
+            }
+        })
     }
     pub fn props1_si(fluid: &str, out: &str) -> Result<f64, String> {
-        let cp = COOLPROP.exclusive_access();
-        let y = unsafe { cp.Props1SI(cs(fluid).as_ptr(), cs(out).as_ptr()) };
-        if y.is_finite() {
-            Ok(y)
-        } else {
-            Err(last_error(&cp))
-        }
+        memoised(&["Props1SI", out, fluid], [0.0; 3], || {
+            let cp = COOLPROP.exclusive_access();
+            let y = unsafe { cp.Props1SI(cs(fluid).as_ptr(), cs(out).as_ptr()) };
+            if y.is_finite() {
+                Ok(y)
+            } else {
+                Err(last_error(&cp))
+            }
+        })
     }
     pub fn ha_props_si(out: &str, n1: &str, v1: f64, n2: &str, v2: f64, n3: &str, v3: f64) -> Result<f64, String> {
-        let cp = COOLPROP.exclusive_access();
-        let y = unsafe { cp.HAPropsSI(cs(out).as_ptr(), cs(n1).as_ptr(), v1, cs(n2).as_ptr(), v2, cs(n3).as_ptr(), v3) };
-        if y.is_finite() {
-            Ok(y)
-        } else {
-            Err(last_error(&cp))
-        }
+        memoised(&["HAPropsSI", out, n1, n2, n3], [v1, v2, v3], || {
+            let cp = COOLPROP.exclusive_access();
+            let y = unsafe { cp.HAPropsSI(cs(out).as_ptr(), cs(n1).as_ptr(), v1, cs(n2).as_ptr(), v2, cs(n3).as_ptr(), v3) };
+            if y.is_finite() {
+                Ok(y)
+            } else {
+                Err(last_error(&cp))
+            }
+        })
     }
     fn last_error(cp: &coolprop_sys::bindings::CoolProp) -> String {
         let mut buf = vec![0u8; 1024];
@@ -1674,6 +1942,103 @@ pub mod backend {
         };
         (get("incompressible_list_pure"), get("incompressible_list_solution"))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn memo_is_bounded_and_keeps_what_is_in_use() {
+            let mut m: Memo<u64, u64> = Memo::new();
+            m.put(7, 70);
+            for k in 100..100 + 5 * MEMO as u64 {
+                m.put(k, k);
+                assert_eq!(m.get(&7), Some(70), "an entry in use was dropped");
+                assert!(m.len() <= 2 * MEMO + 1);
+            }
+            assert_eq!(m.get(&100), None);
+        }
+
+        /// The number CoolProp gives for one flash and one output, without
+        /// the memo.
+        fn direct(fluid: &str, out: Key, pair: [Key; 2], v: [f64; 2]) -> (Result<f64, String>, [u64; 2]) {
+            let h = state(fluid).unwrap().h;
+            idx();
+            let cp = COOLPROP.shared_access();
+            match flash(&cp, fluid, h, pair, v) {
+                Err(e) => (Err(e), [0; 2]),
+                Ok(()) => {
+                    let r = read_state(&cp, fluid, h, out, pair, true);
+                    (r.y.map_err(String::from), r.g.unwrap_or([0.0; 2]).map(f64::to_bits))
+                }
+            }
+        }
+
+        /// Values and derivatives are those of a separate flash per call, bit
+        /// by bit, in any order of the calls and of the inputs: single phase,
+        /// two phases, near the critical point, the (T, h) search and errors.
+        #[test]
+        fn remembered_results_are_those_of_a_flash() {
+            let cases: [(&str, [Key; 2], [f64; 2]); 7] = [
+                ("Water", [Key::P, Key::T], [2e5, 450.0]),
+                ("Water", [Key::H, Key::P], [1.5e6, 1e5]),
+                ("CO2", [Key::H, Key::P], [3.3e5, 7.6e6]),
+                ("CO2", [Key::P, Key::S], [2e7, 1.9e3]),
+                ("Water", [Key::H, Key::T], [2.8e6, 450.0]),
+                ("Nitrogen[0.7]&CO2[0.3]", [Key::P, Key::T], [1e5, 400.0]),
+                ("Water", [Key::P, Key::T], [1e5, -5.0]),
+            ];
+            let outs = [Key::T, Key::H, Key::S, Key::D, Key::Cp, Key::P, Key::Visc, Key::T, Key::D, Key::S];
+            for round in 0..3 {
+                for (fluid, pair, v) in cases {
+                    for (n, out) in outs.into_iter().enumerate() {
+                        let swap = (n + round) % 2 == 1;
+                        let (ins, vals) = if swap { ([pair[1], pair[0]], [v[1], v[0]]) } else { (pair, v) };
+                        let mut g = [0.0; 2];
+                        // with and without derivatives, in changing order
+                        let got = if (n + round) % 3 == 0 { props(fluid, out, &ins, &vals, None) } else { props(fluid, out, &ins, &vals, Some(&mut g)) };
+                        let (want, gw) = direct(fluid, out, pair, v);
+                        assert_eq!(got.clone().map(f64::to_bits), want.map(f64::to_bits), "{fluid} {out:?} {pair:?}");
+                        if (n + round) % 3 != 0 && got.is_ok() {
+                            let g = if swap { [g[1], g[0]] } else { g };
+                            assert_eq!(g.map(f64::to_bits), gw, "d {fluid} {out:?} {pair:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn state_point_gives_the_separate_outputs() {
+            let outs = [Key::T, Key::H, Key::S, Key::V, Key::Cp, Key::Q];
+            for (pair, v) in [([Key::P, Key::H], [8e6, 4.1e5]), ([Key::H, Key::P], [3e5, 2e6]), ([Key::P, Key::V], [9e6, 1.0 / 300.0])] {
+                let all = state_point("CO2", pair, if pair[1] == Key::V { [v[0], 1.0 / v[1]] } else { v }, &outs).unwrap();
+                let ([a, b], w) = if pair == [Key::H, Key::P] {
+                    (pair, v)
+                } else if pair[1] == Key::H {
+                    ([Key::H, Key::P], [v[1], v[0]])
+                } else {
+                    ([Key::D, Key::P], [300.0, v[0]])
+                };
+                for (o, y) in outs.iter().zip(all) {
+                    let (d, _) = direct("CO2", density(*o), [a, b], w);
+                    let d = d.unwrap();
+                    let d = if *o == Key::V { 1.0 / d } else { d };
+                    assert!((d - y).abs() <= 1e-12 * d.abs(), "{o:?}: {y} {d}");
+                }
+            }
+        }
+
+        /// Threads that ask for the same states at once get the same numbers.
+        #[test]
+        fn threads_share_results() {
+            let calc = || -> Vec<u64> {
+                (0..60).map(|k| props("CO2", if k % 2 == 0 { Key::T } else { Key::S }, &[Key::P, Key::H], &[8e6 + 1e4 * (k / 2) as f64, 4e5], None).unwrap().to_bits()).collect()
+            };
+            let all: Vec<Vec<u64>> = std::thread::scope(|s| (0..4).map(|_| s.spawn(calc)).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect());
+            assert!(all.iter().all(|v| *v == all[0]));
+        }
+    }
 }
 
 #[cfg(not(feature = "coolprop"))]
@@ -1683,6 +2048,7 @@ pub mod backend {
     pub fn pair_name(_a: Key, _b: Key) -> Option<(&'static str, bool)> {
         Some(("", false))
     }
+    pub fn forget_results() {}
     pub fn check_fluid(f: &str) -> Result<(), String> {
         crate::liquids::get(f).map(|_| ()).ok_or_else(|| NO.into())
     }
