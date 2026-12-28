@@ -20,10 +20,32 @@ pub fn conv(model: &Model, display_units: &HashMap<String, String>, v: u32) -> (
     let name = &model.vars[v as usize].name;
     if let Some(u) = display_units.get(name) {
         if let Ok(du) = parse_unit(u) {
-            return (model.unit_system.unit_for(du.dim), du);
+            let mu = model.unit_system.angle_unit(&du).unwrap_or_else(|| model.unit_system.unit_for(du.dim));
+            return (mu, du);
         }
     }
     model.display_unit(v).unwrap_or_else(|| (Unit::none(), Unit::none()))
+}
+
+/// What the results of a parametric table were solved for, to tell whether
+/// they still hold.
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Solved {
+    /// [`Analysis::system_key`] of the script and the inputs.
+    pub system: u64,
+    /// Hash of the input values of each row (model units).
+    pub rows: Vec<u64>,
+    /// Output columns computed.
+    pub outputs: Vec<String>,
+}
+
+/// Results as solved, with the unit of each output: the source of the values
+/// shown, which follow the display units.
+#[derive(Default, Clone)]
+pub(crate) struct RawResults {
+    values: Vec<Option<Vec<f64>>>,
+    units: Vec<String>,
 }
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -44,6 +66,15 @@ pub struct ParamTable {
     /// Points per input for a full-factorial grid.
     #[serde(default)]
     pub grid_n: usize,
+    /// What `results` were solved for (absent in files before 1.10: taken
+    /// from the script they are opened with).
+    #[serde(default)]
+    pub solved: Option<Solved>,
+    #[serde(skip)]
+    pub(crate) raw: RawResults,
+    /// Units `results` are in now.
+    #[serde(skip)]
+    pub(crate) shown: Vec<String>,
 }
 
 impl ParamTable {
@@ -60,8 +91,8 @@ impl ParamTable {
         }
     }
 
-    /// Add an input column. The results no longer match the table, so
-    /// they are dropped.
+    /// Add an input column. The results are kept, marked out of date
+    /// ([`ParamTable::outdated`]).
     pub fn add_input(&mut self, name: String) {
         if self.inputs.contains(&name) {
             return;
@@ -72,23 +103,132 @@ impl ParamTable {
         }
         self.fill_from.push(String::new());
         self.fill_to.push(String::new());
-        self.clear_results();
     }
 
-    /// Add an output column. Results computed (or loaded from a project)
-    /// before have one value per old output, so they are dropped: drawing
-    /// them under the new column read past the end of each row.
+    /// Add an output column. The results of the others are kept; the new
+    /// column is empty until the table is run.
     pub fn add_output(&mut self, name: String) {
         if self.outputs.contains(&name) {
             return;
         }
         self.outputs.push(name);
-        self.clear_results();
+    }
+
+    pub fn remove_input(&mut self, k: usize) {
+        self.inputs.remove(k);
+        for v in self.cells.iter_mut().chain([&mut self.fill_from, &mut self.fill_to]) {
+            if k < v.len() {
+                v.remove(k);
+            }
+        }
+    }
+
+    /// Remove an output column with its results.
+    pub fn remove_output(&mut self, k: usize) {
+        let name = self.outputs.remove(k);
+        for v in self.results.iter_mut().chain(&mut self.raw.values).flatten() {
+            if k < v.len() {
+                v.remove(k);
+            }
+        }
+        for u in [&mut self.raw.units, &mut self.shown] {
+            if k < u.len() {
+                u.remove(k);
+            }
+        }
+        if let Some(s) = &mut self.solved {
+            s.outputs.retain(|o| *o != name);
+        }
+    }
+
+    /// Set the number of rows; the results of the rows that stay are kept.
+    pub fn set_rows(&mut self, n: usize) {
+        self.cells.resize(n, vec![String::new(); self.inputs.len()]);
+        self.results.truncate(n);
+        self.raw.values.truncate(n);
+        self.converged.truncate(n);
+        if let Some(s) = &mut self.solved {
+            s.rows.truncate(n);
+        }
+    }
+
+    /// Results in the given units, one per output.
+    pub fn set_results(&mut self, results: Vec<Option<Vec<f64>>>, converged: Vec<bool>, units: Vec<String>) {
+        self.raw = RawResults { values: results.clone(), units: units.clone() };
+        self.shown = units;
+        self.results = results;
+        self.converged = converged;
+    }
+
+    /// Show the results in the display units now in effect (they are kept
+    /// in the units they were solved in), and note what results without a
+    /// record (files of earlier versions, examples) belong to.
+    pub fn follow_units(&mut self, a: &Analysis, du: &HashMap<String, String>) {
+        if self.raw.values.is_empty() {
+            return; // none, or being solved
+        }
+        if self.solved.is_none() && !a.model.has_errors() {
+            self.solved = self.solved_for(a, du);
+        }
+        for (j, n) in self.outputs.iter().enumerate() {
+            let (Some(v), Some(from), Some(shown)) = (a.model.var(n), self.raw.units.get(j), self.shown.get_mut(j)) else { continue };
+            let to = conv(&a.model, du, v).1;
+            if *shown == to.symbol {
+                continue;
+            }
+            // (another dimension: the script changed, the values stay as solved)
+            let Some(f) = parse_unit(from).ok().filter(|f| f.dim == to.dim) else { continue };
+            for (r, raw) in self.results.iter_mut().zip(&self.raw.values) {
+                if let (Some(x), Some(y)) = (r.as_mut().and_then(|r| r.get_mut(j)), raw.as_ref().and_then(|r| r.get(j))) {
+                    *x = if *from == to.symbol { *y } else { f.convert(*y, &to) };
+                }
+            }
+            *shown = to.symbol;
+        }
+    }
+
+    /// What a run of the table with the script of `a` would solve; `None`
+    /// if a cell is not a number or an input is not in the script.
+    fn solved_for(&self, a: &Analysis, du: &HashMap<String, String>) -> Option<Solved> {
+        let inputs: Vec<u32> = self.inputs.iter().map(|n| a.model.var(n)).collect::<Option<_>>()?;
+        let units: Vec<(Unit, Unit)> = inputs.iter().map(|v| conv(&a.model, du, *v)).collect();
+        let rows = self.cells.iter().map(|r| row_hash(r, &units)).collect::<Option<_>>()?;
+        Some(Solved { system: a.system_key(&self.inputs), rows, outputs: self.outputs.clone() })
+    }
+
+    /// Why the results do not belong to the script and the table as they
+    /// are now, or `None` when they do (or there are none). The reasons go
+    /// away when the change is undone.
+    pub fn outdated(&self, a: &Analysis, du: &HashMap<String, String>) -> Option<String> {
+        if self.results.iter().all(|r| r.is_none()) {
+            return None;
+        }
+        let s = self.solved.as_ref()?;
+        let mut why = Vec::new();
+        if s.system != a.system_key(&self.inputs) {
+            why.push("the equations or the input columns changed".to_string());
+        } else {
+            let units: Vec<(Unit, Unit)> = self.inputs.iter().filter_map(|n| a.model.var(n)).map(|v| conv(&a.model, du, v)).collect();
+            let changed: Vec<String> =
+                (0..self.rows()).filter(|&i| row_hash(&self.cells[i], &units).is_none_or(|h| s.rows.get(i) != Some(&h))).map(|i| (i + 1).to_string()).collect();
+            if !changed.is_empty() {
+                let more = if changed.len() > 8 { format!(" and {} more", changed.len() - 8) } else { String::new() };
+                why.push(format!("the inputs changed in row{} {}{more}", if changed.len() > 1 { "s" } else { "" }, changed[..changed.len().min(8)].join(", ")));
+            }
+        }
+        let new: Vec<&str> = self.outputs.iter().filter(|o| !s.outputs.contains(o)).map(|o| o.as_str()).collect();
+        if !new.is_empty() {
+            why.push(format!("not computed yet: {}", new.join(", ")));
+        }
+        (!why.is_empty()).then(|| why.join("; "))
     }
 
     pub fn clear_results(&mut self) {
         self.results.clear();
         self.converged.clear();
+        self.raw = RawResults::default();
+        self.shown.clear();
+        self.solved = None;
     }
 
     /// No inputs, outputs or rows.
@@ -118,7 +258,8 @@ impl ParamTable {
         let warm = a.solution.as_ref().map(|s| s.x.clone());
         let sols = parametric(m, &inputs, &rows, &SolveOptions::default(), warm.as_deref())?;
         let outputs: Vec<Option<u32>> = self.outputs.iter().map(|n| m.var(n)).collect();
-        self.results = sols
+        let units = outputs.iter().map(|o| o.map(|v| conv(m, du, v).1.symbol).unwrap_or_default()).collect();
+        let results = sols
             .iter()
             .map(|s| {
                 Some(
@@ -135,7 +276,8 @@ impl ParamTable {
                 )
             })
             .collect();
-        self.converged = sols.iter().map(|s| s.converged).collect();
+        self.set_results(results, sols.iter().map(|s| s.converged).collect(), units);
+        self.solved = self.solved_for(a, du);
         Ok(())
     }
 }
@@ -249,13 +391,89 @@ pub struct StudiesUi {
     /// The table's previous results are to be cleared when the new run
     /// reports its first state.
     param_reset: bool,
+    /// Results just arrived: the display units may have changed during the run.
+    pub param_check: bool,
 }
 
 fn rayon_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
-type ParamOut = (Vec<Option<u32>>, Vec<Option<(Unit, Unit)>>);
+/// Outputs of a running table: their variables and unit conversions, and
+/// what the run solves (with the names of the outputs).
+type ParamOut = (Vec<Option<u32>>, Vec<Option<(Unit, Unit)>>, Option<Solved>);
+
+/// Hash of the input values of a row in model units (`units`: model and
+/// display unit of each input); `None` if a cell is not a number.
+fn row_hash(cells: &[String], units: &[(Unit, Unit)]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if cells.len() != units.len() {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (c, (mu, d)) in cells.iter().zip(units) {
+        d.convert(c.trim().parse::<f64>().ok()?, mu).to_bits().hash(&mut h);
+    }
+    Some(h.finish())
+}
+
+/// The values of a run, one per output it had, in the output columns the
+/// table has now (columns may be added or removed while it runs).
+fn in_columns(vals: Vec<f64>, solved: &[String], now: &[String]) -> Vec<f64> {
+    if solved == now {
+        return vals;
+    }
+    now.iter().map(|n| solved.iter().position(|o| o == n).and_then(|k| vals.get(k).copied()).unwrap_or(f64::NAN)).collect()
+}
+
+/// Notice that results are out of date.
+pub fn outdated_label(ui: &mut egui::Ui, why: &str) {
+    ui.label(RichText::new(format!("⚠ Results of an earlier version of the model: {why}.")).color(Color32::from_rgb(200, 120, 0)))
+        .on_hover_text("The results are kept as they were computed. Run the table to update them, or undo the change: this notice goes away when the equations and inputs are again those the table was solved for.");
+}
+
+/// Results of a table kept with the session: values (null: not known),
+/// converged flags and units.
+type StoredResults = (Vec<Option<Vec<Option<f64>>>>, Vec<bool>, Vec<String>);
+
+/// Signature of what [`store_results`] writes.
+pub fn results_sig(tables: &[ParamTable]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in tables {
+        for r in &t.raw.values {
+            r.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>()).hash(&mut h);
+        }
+        (t.raw.values.len(), &t.converged, &t.raw.units).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Results of the tables as text, for the session.
+pub fn store_results(tables: &[ParamTable]) -> String {
+    let all: Vec<StoredResults> = tables
+        .iter()
+        .map(|t| {
+            let v = t.raw.values.iter().map(|r| r.as_ref().map(|r| r.iter().map(|x| x.is_finite().then_some(*x)).collect())).collect();
+            (v, t.converged.clone(), t.raw.units.clone())
+        })
+        .collect();
+    serde_json::to_string(&all).unwrap_or_default()
+}
+
+/// Put back what [`store_results`] wrote, in the tables with as many rows.
+pub fn restore_results(tables: &mut [ParamTable], text: &str) {
+    let Ok(all) = serde_json::from_str::<Vec<StoredResults>>(text) else { return };
+    if all.len() != tables.len() {
+        return;
+    }
+    for (t, (v, conv, units)) in tables.iter_mut().zip(all) {
+        if !v.is_empty() && v.len() <= t.rows() {
+            let v = v.into_iter().map(|r| r.map(|r| r.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect())).collect();
+            t.set_results(v, conv, units);
+        }
+    }
+}
 
 /// Output values of a solved row, in display units (NaN where not known).
 fn row_values(s: &Solution, outputs: &[Option<u32>], conv: &[Option<(Unit, Unit)>]) -> Vec<f64> {
@@ -327,16 +545,22 @@ impl StudiesUi {
 
     pub fn poll(&mut self, tables: &mut [ParamTable]) {
         // rows finished so far go into the table while the others are solved
-        if let (Some(p), Some((outputs, conv))) = (&self.param_progress, &self.param_out) {
+        if let (Some(p), Some((outputs, conv, solved))) = (&self.param_progress, &self.param_out) {
             if let (Ok(g), Some(table)) = (p.lock(), tables.get_mut(self.param_table)) {
                 let n = g.total;
                 if n > 0 && (std::mem::take(&mut self.param_reset) || table.results.len() != n || table.converged.len() != n) {
                     table.results = vec![None; n];
                     table.converged = vec![false; n];
+                    table.raw = RawResults::default();
+                    table.solved = solved.clone();
                 }
                 for (i, s) in g.finished.iter().enumerate() {
                     if let (Some(s), None) = (s, &table.results[i]) {
-                        table.results[i] = Some(row_values(s, outputs, conv));
+                        let vals = row_values(s, outputs, conv);
+                        table.results[i] = Some(match solved {
+                            Some(o) => in_columns(vals, &o.outputs, &table.outputs),
+                            None => vals,
+                        });
                         table.converged[i] = s.converged;
                     }
                 }
@@ -348,14 +572,22 @@ impl StudiesUi {
             self.rx = None;
             let stopped = self.param_cancel.take().is_some_and(|c| c.load(Ordering::Relaxed));
             self.param_progress = None;
-            self.param_out = None;
+            let out = self.param_out.take();
             match r {
                 JobResult::Param(Ok((vals, conv)), ms) => {
                     let n_ok = conv.iter().filter(|c| **c).count();
                     self.param_msg = format!("{} rows solved ({} converged) in {:.0} ms{}", conv.len(), n_ok, ms, if stopped { ", stopped by the user" } else { "" });
                     if let Some(table) = tables.get_mut(self.param_table) {
-                        table.results = vals.into_iter().map(Some).collect();
-                        table.converged = conv;
+                        if let Some((_, units, Some(solved))) = out {
+                            let units: Vec<String> = units.into_iter().map(|u| u.map(|u| u.1.symbol).unwrap_or_default()).collect();
+                            let now = table.outputs.iter().map(|n| solved.outputs.iter().position(|o| o == n).map(|k| units[k].clone()).unwrap_or_default()).collect();
+                            let vals = vals.into_iter().map(|v| Some(in_columns(v, &solved.outputs, &table.outputs))).collect();
+                            table.set_results(vals, conv, now);
+                            table.solved = Some(solved);
+                            // rows removed while the table was solved
+                            table.set_rows(table.rows());
+                            self.param_check = true;
+                        }
                     }
                 }
                 JobResult::Param(Err(e), _) => self.param_msg = format!("Parametric table: {e}"),
@@ -450,8 +682,7 @@ impl StudiesUi {
             }
             ui.add(egui::DragValue::new(&mut self.new_rows).range(1..=10000).prefix("rows "));
             if ui.button("Set rows").clicked() {
-                t.cells.resize(self.new_rows, vec![String::new(); t.inputs.len()]);
-                t.results.clear();
+                t.set_rows(self.new_rows);
             }
             if ui.button("Clear").clicked() {
                 *t = ParamTable { name: std::mem::take(&mut t.name), ..Default::default() };
@@ -508,8 +739,7 @@ impl StudiesUi {
                                 cells
                             })
                             .collect();
-                        t.results.clear();
-                        t.converged.clear();
+                        t.clear_results();
                     }
                 }
             });
@@ -550,6 +780,10 @@ impl StudiesUi {
                 ui.label(&self.param_msg);
             }
         });
+        let running = self.running == Some("param") && self.param_table == index;
+        if let Some(why) = t.outdated(a, du).filter(|_| !running) {
+            outdated_label(ui, &why);
+        }
         ui.separator();
         // header units
         let unit_of = |name: &str| m.var(name).map(|v| conv(m, du, v).1.symbol).unwrap_or_default();
@@ -592,7 +826,9 @@ impl StudiesUi {
                                     remove_out = Some(k);
                                 }
                             });
-                            varname::unit_label(ui, &unit_of(n));
+                            // the unit the values are in, also while the script has an error
+                            let u = t.shown.get(k).filter(|u| !u.is_empty()).cloned().unwrap_or_else(|| unit_of(n));
+                            varname::unit_label(ui, &u);
                         });
                     });
                 }
@@ -627,17 +863,10 @@ impl StudiesUi {
             });
         });
         if let Some(k) = remove_in {
-            t.inputs.remove(k);
-            for r in &mut t.cells {
-                if k < r.len() {
-                    r.remove(k);
-                }
-            }
-            t.clear_results();
+            t.remove_input(k);
         }
         if let Some(k) = remove_out {
-            t.outputs.remove(k);
-            t.clear_results();
+            t.remove_output(k);
         }
     }
 
@@ -720,7 +949,7 @@ impl StudiesUi {
         let cancel = Arc::new(AtomicBool::new(false));
         self.param_progress = Some(progress.clone());
         self.param_cancel = Some(cancel.clone());
-        self.param_out = Some((outputs.clone(), out_conv.clone()));
+        self.param_out = Some((outputs.clone(), out_conv.clone(), t.solved_for(a, du)));
         self.param_reset = true;
         let opts = SolveOptions { robust_seconds: self.time_limit, cancel: Some(cancel), ..SolveOptions::default() };
         std::thread::spawn(move || {
@@ -781,23 +1010,14 @@ impl StudiesUi {
                 |r: &GoalRow| m.var(&r.target).is_some() && m.var(&r.vary).is_some() && if r.matching { m.var(&r.other).is_some() } else { r.value.trim().parse::<f64>().is_ok() };
             let can = self.running.is_none() && g.rows.iter().all(valid);
             if ui.add_enabled(can, egui::Button::new(RichText::new("Run").strong())).clicked() {
-                // matching conditions become `__match_k = (y1) - (y2)` driven to zero
-                let mut src = script.to_string();
-                for (k, r) in g.rows.iter().enumerate().filter(|(_, r)| r.matching) {
-                    src.push_str(&format!("\n__match_{k} = ({}) - ({})\n", r.target, r.other));
-                }
-                let m2 = Arc::new(dfcore::compile(&src, &dfcore::CompileOptions { unit_system: Some(m.unit_system.clone()), check_fluids: false, files: Default::default() }));
-                let mut targets = Vec::new();
-                for (k, r) in g.rows.iter().enumerate() {
-                    if r.matching {
-                        targets.push((m2.var(&format!("__match_{k}")).unwrap(), 0.0));
-                    } else {
-                        let tv = m.var(&r.target).unwrap();
-                        let (mu, d) = conv(&m, du, tv);
-                        targets.push((m2.var(&r.target).unwrap(), d.convert(r.value.trim().parse::<f64>().unwrap(), &mu)));
+                let (m2, targets) = match goal_model(a, &g.rows, du, script) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.goal_msg = format!("Goal seek: {e}");
+                        return;
                     }
-                }
-                let vary: Vec<u32> = g.rows.iter().map(|r| m2.var(&r.vary).unwrap()).collect();
+                };
+                let vary: Vec<u32> = g.rows.iter().filter_map(|r| m2.var(&r.vary)).collect();
                 let names: Vec<String> = g.rows.iter().map(|r| r.vary.clone()).collect();
                 // warm start mapped by name (the augmented model has extra variables)
                 let warm = a.solution.as_ref().map(|s| m2.vars.iter().map(|v| m.var(&v.name).map(|i| s.x[i as usize]).unwrap_or(f64::NAN)).collect::<Vec<f64>>());
@@ -955,6 +1175,41 @@ impl StudiesUi {
     }
 }
 
+/// Model and targets (variable, value in model units) of a goal seek. A
+/// matching condition `y1 equal to y2` becomes `__match_k = (y1) - (y2)`
+/// driven to zero, in a copy of the script compiled with the same files and
+/// initial values.
+fn goal_model(a: &Analysis, rows: &[GoalRow], du: &HashMap<String, String>, script: &str) -> Result<(Arc<Model>, Vec<(u32, f64)>), String> {
+    let m = &a.model;
+    let m2 = if rows.iter().any(|r| r.matching) {
+        let mut src = script.to_string();
+        for (k, r) in rows.iter().enumerate().filter(|(_, r)| r.matching) {
+            src.push_str(&format!("\n__match_{k} = ({}) - ({})\n", r.target, r.other));
+        }
+        let mut m2 = dfcore::compile(&src, &dfcore::CompileOptions { unit_system: Some(m.unit_system.clone()), check_fluids: false, files: a.files.clone() });
+        let _units = dfcore::units::enter_ctx(&m2.units.clone());
+        crate::analysis::apply_init(&mut m2, &a.init);
+        Arc::new(m2)
+    } else {
+        m.clone()
+    };
+    // the script may have changed since it was analysed
+    let var = |n: &str| m2.var(n).ok_or_else(|| format!("{n} is not in the script now"));
+    let mut targets = Vec::new();
+    for (k, r) in rows.iter().enumerate() {
+        var(&r.vary)?;
+        if r.matching {
+            targets.push((var(&format!("__match_{k}"))?, 0.0));
+        } else {
+            let v = var(&r.target)?;
+            let (mu, d) = conv(&m2, du, v);
+            let x: f64 = r.value.trim().parse().map_err(|_| format!("'{}' is not a number", r.value))?;
+            targets.push((v, d.convert(x, &mu)));
+        }
+    }
+    Ok((m2, targets))
+}
+
 /// Number with ~9 significant digits, trailing zeros removed (enough to
 /// reproduce goal-seek and optimisation results to their tolerance).
 pub fn fmt_full(x: f64) -> String {
@@ -996,7 +1251,7 @@ pub fn apply_values(text: &mut String, model: &Model, vals: &[(u32, f64)]) -> Re
         let unit = rhs_src.rfind('[').and_then(|i| rhs_src[i + 1..].find(']').map(|j| rhs_src[i + 1..i + 1 + j].trim().to_string()));
         let rhs = match unit.as_deref().and_then(|u| parse_unit(u).ok().map(|pu| (u.to_string(), pu))) {
             Some((u, pu)) if !src.trim_end().ends_with(name.as_str()) => {
-                let mu = model.unit_system.unit_for(pu.dim);
+                let mu = model.unit_system.angle_unit(&pu).unwrap_or_else(|| model.unit_system.unit_for(pu.dim));
                 format!("{} [{u}]", fmt_full(mu.convert(x, &pu)))
             }
             _ => fmt_full(x),
@@ -1048,19 +1303,135 @@ mod tests {
         let mut t = ParamTable { inputs: vec!["x".into()], outputs: vec!["y".into()], cells: vec![vec!["1".into()], vec!["2".into()]], ..Default::default() };
         t.solve_now(&a, &HashMap::new()).unwrap();
         assert_eq!(t.results, vec![Some(vec![3.0]), Some(vec![6.0])]);
+        assert_eq!(t.outdated(&a, &HashMap::new()), None);
+        // a new output keeps the others and is reported as not computed
         t.add_output("z".into());
-        assert!(t.results.is_empty() && t.converged.is_empty());
+        assert_eq!(t.results, vec![Some(vec![3.0]), Some(vec![6.0])]);
+        assert_eq!(t.outdated(&a, &HashMap::new()).unwrap(), "not computed yet: z");
         draw(&mut t, &a);
         // results a run started before the column was added deliver are short
         t.results = vec![Some(vec![3.0]), Some(vec![6.0])];
         draw(&mut t, &a);
         t.solve_now(&a, &HashMap::new()).unwrap();
         assert_eq!(t.results, vec![Some(vec![3.0, 4.0]), Some(vec![6.0, 8.0])]);
-        // inputs too: the results were for the old columns
+        // a new input keeps them too, out of date
         t.add_input("y".into());
-        assert!(t.results.is_empty() && t.cells.iter().all(|r| r.len() == 2) && t.fill_from.len() == 2);
+        assert!(t.results.len() == 2 && t.outdated(&a, &HashMap::new()).is_some());
+        assert!(t.cells.iter().all(|r| r.len() == 2) && t.fill_from.len() == 2);
         t.add_input("y".into());
         assert_eq!(t.inputs.len(), 2);
+    }
+
+    fn analyse(text: &str) -> Analysis {
+        crate::analysis::run(crate::analysis::Request {
+            gen: 1,
+            text: text.into(),
+            opts: dfcore::CompileOptions::default(),
+            solve: true,
+            solve_opts: SolveOptions::default(),
+            warm: None,
+            fallback: None,
+            init: Default::default(),
+        })
+    }
+
+    /// Results stay when the script changes, with a notice that goes away
+    /// when the equations are again those the table was solved for.
+    #[test]
+    fn results_are_marked_out_of_date() {
+        let du = HashMap::new();
+        let src = "x = 2 [bar]\ny = 3*x\n";
+        let a = analyse(src);
+        let mut t = ParamTable { inputs: vec!["x".into()], outputs: vec!["y".into()], cells: vec![vec!["1".into()], vec!["2".into()]], ..Default::default() };
+        t.solve_now(&a, &du).unwrap();
+        let solved = t.results.clone();
+        let stale = |t: &ParamTable, s: &str| t.outdated(&analyse(s), &du);
+        // layout, comments, guesses and the value of the input itself do not matter
+        for same in [src, "x = 2 [bar] // inlet\n\n  Y = 3 * x; ", "x = 7 [bar]\ny = 3*x\n$Guess y = 4\n"] {
+            assert_eq!(stale(&t, same), None, "{same}");
+        }
+        for other in ["x = 2 [bar]\ny = 4*x\n", "x = 2 [bar]\ny = 3*x\nz = 1\n", "$UnitSystem Eng\nx = 2 [bar]\ny = 3*x\n", "x = 2 [bar]\ny = 3*\n"] {
+            assert!(stale(&t, other).is_some(), "{other}");
+        }
+        // the inputs of a row
+        t.cells[1][0] = "5".into();
+        assert_eq!(t.outdated(&a, &du).unwrap(), "the inputs changed in row 2");
+        t.cells[1][0] = "2.0".into();
+        assert_eq!(t.outdated(&a, &du), None);
+        // more rows, then fewer: the others keep their results
+        t.set_rows(3);
+        assert!(t.outdated(&a, &du).unwrap().contains("row 3"));
+        t.set_rows(2);
+        assert_eq!((t.outdated(&a, &du), &t.results), (None, &solved));
+        t.set_rows(1);
+        assert_eq!((t.outdated(&a, &du), t.results.len()), (None, 1));
+        // removing an output keeps the others in place
+        t.add_output("x".into());
+        t.solve_now(&a, &du).unwrap();
+        t.remove_output(0);
+        assert_eq!(t.outdated(&a, &du), None);
+        assert_eq!(t.results.len(), 1);
+        assert_eq!(t.results[0].as_ref().unwrap().len(), 1);
+    }
+
+    /// The values follow the display unit of their column (they used to
+    /// keep the numbers of the old unit under the new one), and come back
+    /// exactly.
+    #[test]
+    fn results_follow_the_display_units() {
+        let a = analyse("p = 2e5 [Pa]\nq = 3*p\n");
+        let mut t = ParamTable { inputs: vec!["p".into()], outputs: vec!["q".into()], cells: vec![vec!["1e5".into()], vec!["2e5".into()]], ..Default::default() };
+        let pa = HashMap::from([("q".to_string(), "Pa".to_string())]);
+        let bar = HashMap::from([("q".to_string(), "bar".to_string())]);
+        t.solve_now(&a, &pa).unwrap();
+        let before = t.results.clone();
+        t.follow_units(&a, &bar);
+        let v: Vec<f64> = t.results.iter().map(|r| r.as_ref().unwrap()[0]).collect();
+        assert!((v[0] - 3.0).abs() < 1e-12 && (v[1] - 6.0).abs() < 1e-12, "{v:?}");
+        assert_eq!(t.outdated(&a, &bar), None);
+        t.follow_units(&a, &pa);
+        assert_eq!(t.results, before);
+    }
+
+    /// The results are part of the session kept between runs.
+    #[test]
+    fn results_survive_a_restart() {
+        let a = analyse("x = 2\ny = 3*x\n");
+        let mut t = ParamTable { inputs: vec!["x".into()], outputs: vec!["y".into()], cells: vec![vec!["1".into()], vec!["2".into()]], ..Default::default() };
+        t.solve_now(&a, &HashMap::new()).unwrap();
+        t.results[1] = Some(vec![f64::NAN]);
+        t.raw.values[1] = Some(vec![f64::NAN]);
+        let text = store_results(std::slice::from_ref(&t));
+        let mut back: Vec<ParamTable> = vec![serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap()];
+        assert!(back[0].results.is_empty());
+        restore_results(&mut back, &text);
+        assert_eq!(back[0].results[0], Some(vec![3.0]));
+        assert!(back[0].results[1].as_ref().unwrap()[0].is_nan());
+        assert_eq!(back[0].outdated(&a, &HashMap::new()), None);
+    }
+
+    /// Parameter matching compiles a copy of the script: with the files it
+    /// reads, and without failing when the script changed meanwhile.
+    #[test]
+    fn matching_reads_the_files_of_the_script() {
+        let mut r = crate::analysis::Request {
+            gen: 1,
+            text: "$Include lib.dfs\nx = 2\ny = a_lib*x\nz = 12\n".into(),
+            opts: dfcore::CompileOptions::default(),
+            solve: true,
+            solve_opts: SolveOptions::default(),
+            warm: None,
+            fallback: None,
+            init: Default::default(),
+        };
+        r.opts.files = dfcore::compile::Files::new(|n| (n == "lib.dfs").then(|| "a_lib = 3\n".to_string()));
+        let text = r.text.clone();
+        let a = crate::analysis::run(r);
+        let rows = [GoalRow { target: "y".into(), matching: true, other: "z".into(), vary: "x".into(), ..Default::default() }];
+        let (m, targets) = goal_model(&a, &rows, &HashMap::new(), &text).unwrap();
+        let g = goal_seek_multi(&m, &[m.var("x").unwrap()], &targets, &SolveOptions::default(), None).unwrap();
+        assert!((g.values[0] - 4.0).abs() < 1e-9);
+        assert!(goal_model(&a, &rows, &HashMap::new(), "y = 1\n").is_err());
     }
 
     #[test]

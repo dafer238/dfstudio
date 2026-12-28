@@ -1313,7 +1313,7 @@ fn pts(c: &[[f64; 2]], lx: bool, ly: bool) -> Vec<[f64; 2]> {
 /// `.df` project keeps the results of the last run; a `.dfs` script does
 /// not).
 fn parametric_hint(def: &PlotDef, inp: &PlotInputs) -> Option<&'static str> {
-    if def.source != Source::Parametric || !reads_columns(def) {
+    if !uses_parametric(def) {
         return None;
     }
     let Some(t) = inp.tables.get(def.table).or(inp.tables.first()) else {
@@ -1329,6 +1329,11 @@ fn parametric_hint(def: &PlotDef, inp: &PlotInputs) -> Option<&'static str> {
         return Some("No row of the parametric table converged. Check the inputs in Analysis > Parametric table and run it again.");
     }
     None
+}
+
+/// The plot draws columns of a parametric table.
+pub fn uses_parametric(def: &PlotDef) -> bool {
+    def.source == Source::Parametric && reads_columns(def)
 }
 
 /// The plot reads table columns (else typed values or the solution).

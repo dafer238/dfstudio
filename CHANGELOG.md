@@ -6,6 +6,51 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Changed
+- **Parametric tables keep their results** when the script, the columns or
+  the rows change, with a notice above the table and its plots that they are
+  out of date and why. The notice goes away when the equations and inputs are
+  again those the table was solved for.
+
+### Fixed
+Results that were wrong without a message:
+- **Negative temperatures with a unit**: `T = -10 [C]` in a K model gave
+  -283.15 K instead of 263.15 K (and `-40 [F]` in a °C model, -4.44 °C instead of -40 °C); the
+  same in `$Guess`, `$Bounds` and `$Constant`. Literals in the model's own
+  unit were right.
+- **`ifelse(x = 1, a, b)`** gave `a` whatever `x` was.
+- **Real mixtures whose fractions do not add up to 1**
+  (`'Methane[90]&Ethane[10]'`) are normalised, as documented.
+- **Edited functions**: after changing a `Function`, a call with the same
+  arguments could return the value of the old version.
+- **Degrees mode** (`$UnitSystem ... deg`): `sin(30 [deg])` gave 0.00914;
+  `atan2` answered in radians.
+- **Units with powers without `^`** (`h-1`, `kJ kg-1 K-1`) lost the sign of
+  the power; `mPa-s` was read as MPa·s.
+- **`t_sat(Water, T=...)` and `p_sat(Water, P=...)`** took the value as the
+  other quantity: now an error.
+- **Arguments given by name to a user function** were taken by position.
+- **A name a function reads but never sets** (a typing mistake) is reported.
+- **Studies that vary the range of a `Duplicate` or `Sum`** kept the range of
+  the script: now an error.
+- **Changing the display unit of a parametric output** left the numbers in
+  the old unit under the new heading.
+- **Removing an output while its table runs** put values under the wrong
+  heading.
+- `T1 = 300; P1 = 5 {bar}` gave the unit to both equations.
+
+Lost data and crashes:
+- **Closing and opening the program** lost the parametric results, and the
+  next save of the `.df` dropped its attached files and study results.
+- Scripts and CSV files in Windows-1252 (ANSI) lost their accents, and a CSV
+  file with a byte order mark (Excel "CSV UTF-8") its first column name.
+- A function that calls itself without end, `$Bounds` with the lower bound
+  above the upper one, a malformed `$Control`, a huge `Sum` range, and a goal
+  seek after the script changed closed the program.
+- Parameter matching did not read the files of `$Include` and lookup tables,
+  and ignored the Initial values table.
+- A failed auto-save was reported as saved.
+
 ## [1.9.1] - 2026-12-10
 
 ### Added
