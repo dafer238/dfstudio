@@ -6,6 +6,15 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Fixed
+- **Parametric tables: rows far from the script's values could converge to
+  another solution of the equations**, such as the trivial one with zero
+  flow, although the rows around them did not (1.10.0; in 1.9.1 it depended
+  on the number of processor cores). The first rows of a table, among them
+  the last one, started from the solution of the script; now only the one
+  nearest to it does, and the others continue from one another. Run again
+  the tables made with 1.10.0 that have such rows.
+
 ## [1.10.0] - 2026-12-28
 
 A faster version, with the same solutions as 1.9.1 except where 1.9.1 was
