@@ -75,8 +75,8 @@ fn main() -> ExitCode {
                 opts.files = dfcore::compile::Files::new(move |name| {
                     let base = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or(n).to_ascii_lowercase();
                     match attached.iter().find(|(n, _)| base(n) == base(name)) {
-                        Some((_, d)) => Some(String::from_utf8_lossy(d).into_owned()),
-                        None => std::fs::read_to_string(dir2.join(name)).ok(),
+                        Some((_, d)) => Some(dfcore::compile::read_text(d)),
+                        None => std::fs::read(dir2.join(name)).ok().map(|b| dfcore::compile::read_text(&b)),
                     }
                 });
                 project = Some(f);
@@ -96,7 +96,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        String::from_utf8_lossy(&raw).to_string()
+        dfcore::compile::read_text(&raw)
     };
     match cmd {
         "info" => return info(path, &raw),

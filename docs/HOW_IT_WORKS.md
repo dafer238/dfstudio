@@ -262,6 +262,11 @@ of the Newton form (Dennis and Schnabel, 1996, ch. 6; Nocedal and Wright,
    step) or f(t) < f·(1 − 10⁻⁴·t). Trial points where a property call
    fails (outside the fluid's range) are rejected like any other bad point.
    If no t is accepted, the step is discarded and the damping λ increased.
+   A trial point is given up as soon as the residuals evaluated so far make
+   f exceed the limit (or one cannot be evaluated): the equations of
+   arithmetic alone go first, then those with property calls and functions,
+   shared between the processor cores when they are costly. This saves
+   time and does not change which points are accepted.
 5. Stop when the largest scaled residual of the *original* equations
    is ≤ 1e-10 (converged); or when the iterations run out, the line search
    fails at λ = 1e6, or the iterates stagnate (relative step < 1e-15). A
@@ -443,6 +448,16 @@ CoolProp *flash* (P–T, P–h, P–s, h–s, T–x, ...). Fluid names are CoolP
 names or aliases (`Water`, `CO2`, `R134a`, `IF97::Water`,
 `'CO2[0.9]&Argon[0.1]'`).
 
+A flash is an iterative solution of the equation of state and takes nearly
+all the time of a solve, while Newton's method needs each state several
+times (line search, Jacobian, residual of the equations as written) and
+often several properties of it. The results are therefore kept in memory
+(up to some 16 000, the oldest not in use are dropped) and shared by all threads: a
+call with exactly the same fluid and input values, to the last bit, returns
+the number CoolProp gave before. After a flash, the other common properties
+(T, P, h, s, u, density) that the model has asked for with the same kind of
+inputs are read from the same state.
+
 **Temperature with enthalpy or internal energy.** CoolProp cannot flash
 from (T, h) or (T, u). DeltaF Studio solves these by a one-dimensional search in
 pressure along the isotherm, on three branches: vapour (from 1 Pa to the
@@ -501,32 +516,44 @@ All studies (`studies.rs`) work the same way: they **fix** some variables
 (the inputs chosen by the study) and **deactivate** the equations that set
 those variables to constants in the script (for example `P[2] = 150`). The
 structural plan of §4 is computed once for that set of fixed variables and
-reused, so each evaluation of a study is exactly one block-wise solve. A
+reused, and the blocks that none of the inputs changes are solved once: each
+evaluation of a study is one block-wise solve of the blocks that do change. A
 study whose inputs would leave the system over- or under-specified is
 refused with a message naming the variables.
 
 ### 7.1 Parametric tables
 
-Each row is a set of input values. Rows are split into contiguous chunks
-that are solved **in parallel** (one chunk per core, `rayon`); inside a
-chunk, each row starts from the solution of the previous row (continuation),
-which makes sweeps robust and fast. After two converged rows, the next row
-first starts from the linear extrapolation of their solutions along the
-line of their inputs (a first-order predictor; Allgower and Georg, 2003,
-ch. 2), with Newton's method only and at most 20 iterations; if that fails
-it is solved from the previous row as usual, then from the model's
-solution. Each row is reported as it finishes (the app fills the table row
-by row and shows the rows being solved, the state of the slowest one's
-solver, and a *Stop* button); once stopped, the rows not started are left
-unsolved. Each row's robust start-up has the project's time limit.
+Each row is a set of input values. The rows are solved **in parallel**, one
+thread per core, **from coarse to fine**: first at most 17 rows spread over
+the table, from the base point (the model's solution, with the guesses of
+the script), then the row halfway between each two solved ones, and so on.
+A row that lies on the line between its two solved neighbours in the input
+space starts from the linear interpolation of their solutions (continuation
+with a first-order predictor; Allgower and Georg, 2003, ch. 2); otherwise,
+as at the end of a line of a two-input grid, it starts from the nearer one.
+The interpolation, the nearer row and the base point are first tried with
+Newton's method only and at most 20 iterations; a row that fails from all
+three is solved again from the last two with the robust start-up, within the
+project's time limit. A row that fails in an equation computed directly,
+with no iteration before it, fails from any start and is not tried again.
+
+The start values of a row depend only on its position in the table, not on
+the number of cores or on which row finishes first. The results are
+therefore the same, to the last bit, on any number of cores; the exception
+is a row that reaches the time limit, which depends on the speed of the
+machine.
+
+Each row is reported as it finishes (the app fills the table row by row and
+shows the rows being solved, the state of the slowest one's solver, and a
+*Stop* button); once stopped, the rows not started are left unsolved.
 
 When all rows are done, each row that did not converge is solved again
 from the solution of the nearest converged row (distance over the inputs,
-each scaled by its range in the table), in parallel, and the pass repeats
-while it converges new rows, three passes at most; a row is tried again only from a closer neighbour, so an infeasible region costs little more time. This
-matters for grids of two or more inputs: a chunk may begin far from the
-base point, or the row after a jump in the outer input may start far from
-the one before, while a neighbour across the grid is close.
+each scaled by its range in the table), if it is nearer than those already
+tried, in parallel, and the pass repeats while it converges new rows, three
+passes at most, so an infeasible region costs little more time. This
+matters for grids of two or more inputs, where the closest solved row over
+the inputs may be far away in the table.
 
 ### 7.2 Goal seek and parameter matching
 

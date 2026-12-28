@@ -10,7 +10,7 @@ use crate::parser::{canon, parse, Diagnostic, Severity};
 use crate::props::{self, Key, PropCall, RawCall, RawKind};
 use crate::tape::{Op, Tape, VarId, F1, F2};
 use crate::units::{parse_unit, parse_unit_known, Dim, Unit, UnitCtx, UnitSystem};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -87,6 +87,11 @@ pub struct Model {
     /// Custom base units used without a `$CustomUnits` declaration, in order
     /// of first use (the editor offers to declare them).
     pub undeclared_units: Vec<String>,
+    /// Variables set to a constant that the script also uses to lay out its
+    /// equations (`Duplicate` and `Sum` ranges, array indices), directly or
+    /// through other constants. Their value is fixed when the script is
+    /// compiled, so a study cannot vary them.
+    pub structural: std::collections::HashSet<VarId>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,7 +124,7 @@ impl Model {
     fn display_unit_in(&self, v: VarId) -> Option<(Unit, Unit)> {
         if let Some(s) = self.display_units.get(&v).or(self.vars[v as usize].unit_hint.as_ref()) {
             if let Ok(du) = parse_unit(s) {
-                let mu = self.unit_system.unit_for(du.dim);
+                let mu = self.unit_system.angle_unit(&du).unwrap_or_else(|| self.unit_system.unit_for(du.dim));
                 return Some((mu, du));
             }
         }
@@ -164,13 +169,23 @@ impl Files {
     }
     /// Files in a directory (and its parent's names relative to it).
     pub fn dir(dir: std::path::PathBuf) -> Files {
-        Files::new(move |name| std::fs::read_to_string(dir.join(name)).ok())
+        Files::new(move |name| std::fs::read(dir.join(name)).ok().map(|b| read_text(&b)))
     }
     /// Text of a file, trying `name` as written, then with `.csv`, `.txt`, `.dfs`.
     pub fn read(&self, name: &str) -> Option<String> {
         let f = self.0.as_ref()?;
         let name = name.trim().trim_matches(['\'', '"']);
         f(name).or_else(|| [".csv", ".txt", ".dfs", ".lib"].iter().find_map(|e| f(&format!("{name}{e}"))))
+    }
+}
+
+/// Text of a file: UTF-8, or Windows-1252 (what Windows editors call ANSI)
+/// when it is not valid UTF-8, without the byte order mark.
+pub fn read_text(bytes: &[u8]) -> String {
+    let t = crate::ees::cp1252(bytes);
+    match t.strip_prefix('\u{feff}') {
+        Some(r) => r.to_string(),
+        None => t,
     }
 }
 
@@ -181,6 +196,8 @@ impl std::fmt::Debug for Files {
 }
 
 const MAX_UNROLL: i64 = 1_000_000;
+/// Iterations of all `Sum` / `Product` calls of a script together.
+const MAX_UNROLL_SUM: i64 = 10_000_000;
 
 struct Builder<'s> {
     src: &'s str,
@@ -203,6 +220,13 @@ struct Builder<'s> {
     /// `in_unit(P, MPa)` on a bare variable: (variable, unit, call), checked
     /// against the variable's inferred dimension after unit inference
     unit_args: Vec<(VarId, crate::units::Unit, String, Span)>,
+    /// Constants of the script used in a range or an index, and the
+    /// constants each constant is computed from (see [`Model::structural`])
+    layout_consts: std::cell::RefCell<HashSet<String>>,
+    const_deps: HashMap<String, Vec<String>>,
+    /// Iterations of `Sum` / `Product` and `Duplicate` written out so far
+    unrolled: i64,
+    unrolled_dup: i64,
 }
 
 fn err(msg: impl Into<String>, span: Span) -> Diagnostic {
@@ -408,6 +432,10 @@ fn compile_program_in(src: &str, prog: &Program, diags: Vec<Diagnostic>, opts: &
         module_depth: 0,
         eq_units: Vec::new(),
         unit_args: Vec::new(),
+        layout_consts: Default::default(),
+        const_deps: HashMap::new(),
+        unrolled: 0,
+        unrolled_dup: 0,
     };
     b.m.diagnostics = diags;
     b.m.unit_system = opts.unit_system.clone().unwrap_or_default();
@@ -467,7 +495,7 @@ fn compile_program_in(src: &str, prog: &Program, diags: Vec<Diagnostic>, opts: &
             b.m.diagnostics.push(err(format!("function '{}' defined twice", f.display), f.span));
             continue;
         }
-        let cell = Arc::new(FuncCell { name: f.display.clone(), def: Default::default(), source: Some(f.clone()) });
+        let cell = Arc::new(FuncCell::new(f.display.clone(), Some(f.clone())));
         b.func_map.insert(f.name.clone(), cell.clone());
         b.m.funcs.push(cell);
     }
@@ -490,6 +518,7 @@ fn compile_program_in(src: &str, prog: &Program, diags: Vec<Diagnostic>, opts: &
     for s in &prog.stmts {
         b.stmt(s, &env);
     }
+    b.mark_structural();
     // 5. remaining directives
     for s in &prog.stmts {
         if let Stmt::Directive { name, args, span } = s {
@@ -510,6 +539,17 @@ fn compile_program_in(src: &str, prog: &Program, diags: Vec<Diagnostic>, opts: &
                     severity: Severity::Warning,
                 }),
             }
+        }
+    }
+    // 5c. `[mPa]`, `[mW]`, `[mJ]`: units ignore case, so these are mega
+    for t in crate::lexer::lex(src).tokens {
+        let crate::lexer::Tok::Unit(u) = &t.tok else { continue };
+        if let Some((w, mega, milli)) = crate::units::read_as_mega(u) {
+            b.m.diagnostics.push(Diagnostic {
+                msg: format!("[{u}]: {w} is read as {mega} (units ignore case); write {mega}, or 0.001 {milli} for the small unit"),
+                span: t.span,
+                severity: Severity::Warning,
+            });
         }
     }
     b.m.strings = std::mem::take(&mut b.strings);
@@ -623,6 +663,9 @@ impl<'s> Builder<'s> {
                             if let Ok(key) = self.var_key(a, &HashMap::new()) {
                                 if !self.consts.contains_key(&key.0) {
                                     if let Some(v) = self.const_eval(b, &HashMap::new()) {
+                                        let mut used = Vec::new();
+                                        self.consts_in(b, &HashMap::new(), &mut used);
+                                        self.const_deps.insert(key.0.clone(), used);
                                         self.consts.insert(key.0, v);
                                         changed = true;
                                     }
@@ -695,6 +738,10 @@ impl<'s> Builder<'s> {
             None => Ok(value),
             Some(u) => {
                 let un = parse_unit(u).map_err(|e| err(e, span))?;
+                if let Some(a) = self.m.unit_system.angle_unit(&un) {
+                    // in the unit the trigonometric functions take
+                    return Ok(if a.symbol.eq_ignore_ascii_case(un.symbol.trim()) || a.factor == un.factor { value } else { un.convert(value, &a) });
+                }
                 if un.dim.is_none() {
                     return Ok(un.to_si(value));
                 }
@@ -755,10 +802,49 @@ impl<'s> Builder<'s> {
         })
     }
 
+    /// Constants of the script (variables, not `$Constant`) an expression uses.
+    fn consts_in(&self, e: &Expr, env: &HashMap<String, f64>, out: &mut Vec<String>) {
+        match e {
+            Expr::Var { name, idx, .. } => {
+                let fixed = idx.is_empty() && (env.contains_key(name) || builtin_const(name, &self.m.unit_system).is_some() || self.user_consts.contains_key(name));
+                if let (false, Ok((k, ..))) = (fixed, self.var_key(e, env)) {
+                    if self.consts.contains_key(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+            Expr::Neg(a, _) | Expr::Not(a, _) => self.consts_in(a, env, out),
+            Expr::Bin(_, a, b, _) | Expr::Cmp(_, a, b, _) => {
+                self.consts_in(a, env, out);
+                self.consts_in(b, env, out);
+            }
+            Expr::Call { args, .. } => args.iter().for_each(|a| self.consts_in(&a.value, env, out)),
+            Expr::Num { .. } | Expr::Str { .. } => {}
+        }
+    }
+
+    /// Fill [`Model::structural`] once the equations are laid out.
+    fn mark_structural(&mut self) {
+        let mut todo: Vec<String> = self.layout_consts.take().into_iter().collect();
+        let mut seen = HashSet::new();
+        while let Some(k) = todo.pop() {
+            if let Some(&v) = self.m.var_index.get(&k) {
+                self.m.structural.insert(v);
+            }
+            todo.extend(self.const_deps.get(&k).into_iter().flatten().filter(|d| !seen.contains(*d)).cloned());
+            seen.insert(k);
+        }
+    }
+
     fn int_eval(&self, e: &Expr, env: &HashMap<String, f64>) -> Result<i64, Diagnostic> {
         let v = self.const_eval(e, env).ok_or_else(|| err("index/range must be a constant (a number, a loop index or a variable set to a constant)", e.span()))?;
-        if (v - v.round()).abs() > 1e-9 {
+        if !v.is_finite() || (v - v.round()).abs() > 1e-9 {
             return Err(err(format!("index must be an integer, got {v}"), e.span()));
+        }
+        if !matches!(e, Expr::Num { .. }) {
+            let mut used = Vec::new();
+            self.consts_in(e, env, &mut used);
+            self.layout_consts.borrow_mut().extend(used);
         }
         Ok(v.round() as i64)
     }
@@ -814,12 +900,20 @@ impl<'s> Builder<'s> {
                         return;
                     }
                 };
-                if b - a > MAX_UNROLL {
+                if b.saturating_sub(a) > MAX_UNROLL {
                     self.m.diagnostics.push(err("Duplicate range too large", *span));
                     return;
                 }
                 let mut env2 = env.clone();
                 for i in a..=b {
+                    // nested ranges multiply: count the iterations of all
+                    self.unrolled_dup += 1;
+                    if self.unrolled_dup > MAX_UNROLL {
+                        if self.unrolled_dup == MAX_UNROLL + 1 {
+                            self.m.diagnostics.push(err(format!("Duplicate blocks write out more than {MAX_UNROLL} iterations"), *span));
+                        }
+                        return;
+                    }
                     env2.insert(var.clone(), i as f64);
                     for st in body {
                         self.stmt(st, &env2);
@@ -989,6 +1083,21 @@ impl<'s> Builder<'s> {
         let narrays = lw.arrays.len();
         let slots = lw.slots.take().unwrap();
         let out_slots = out_names.iter().map(|o| slots[o]).collect();
+        // a name that is read but never set is always "no value" (NaN), and
+        // comparisons with it are false: mostly a typing mistake
+        let (mut read, mut set) = (HashSet::new(), HashSet::new());
+        slots_used(&body, &mut read, &mut set);
+        let mut unset: Vec<&String> =
+            slots.iter().filter(|(n, s)| **s >= f.params.len() as u32 && !n.starts_with('\u{1}') && read.contains(*s) && !set.contains(*s)).map(|(n, _)| n).collect();
+        unset.sort();
+        if !unset.is_empty() {
+            let names = unset.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
+            self.m.diagnostics.push(Diagnostic {
+                msg: format!("'{}' uses {names}, which it never sets: a function only knows its arguments and the variables it assigns", f.display),
+                span: f.span,
+                severity: Severity::Warning,
+            });
+        }
         let cell = self.func_map[&f.name].clone();
         let _ = cell.def.set(CompiledFunc { name: f.display.clone(), nparams: f.params.len(), nslots: slots.len(), narrays, out_slots, body });
         Ok(())
@@ -1038,6 +1147,10 @@ impl<'s> Builder<'s> {
                         self.m.diagnostics.push(err("bounds must be constants", span));
                         continue;
                     };
+                    if l.is_nan() || h.is_nan() || l > h {
+                        self.m.diagnostics.push(err(format!("$Bounds {}: the lower bound ({l}) is above the upper one ({h})", lhs.trim()), span));
+                        continue;
+                    }
                     for id in self.match_vars(lhs.trim()) {
                         self.m.bounds.insert(id, (l, h));
                     }
@@ -1064,8 +1177,9 @@ impl<'s> Builder<'s> {
             }
             "control" => {
                 // $Control vary a, b to make expr = expr
-                let l = args.to_lowercase();
-                let (Some(v0), Some(t0)) = (l.find("vary"), l.find(" to make ")) else {
+                // (ASCII case only: the offsets must hold in `args`)
+                let l = args.to_ascii_lowercase();
+                let (Some(v0), Some(t0)) = (l.find("vary"), l.find(" to make ").filter(|t| l.find("vary").is_some_and(|v| v + 4 <= *t))) else {
                     self.m.diagnostics.push(err("expected `$Control vary x[, y] to make expr = target`", span));
                     return;
                 };
@@ -1104,6 +1218,49 @@ impl<'s> Builder<'s> {
             return self.m.vars.iter().enumerate().filter(|(_, v)| v.base == base && !v.index.is_empty()).map(|(i, _)| i as VarId).collect();
         }
         self.m.var_index.get(&p).map(|v| vec![*v]).unwrap_or_default()
+    }
+}
+
+/// Local slots read and set by a function body.
+fn slots_used(body: &[IStmt], read: &mut HashSet<u32>, set: &mut HashSet<u32>) {
+    fn ex(e: &Expr1, read: &mut HashSet<u32>, set: &mut HashSet<u32>) {
+        read.extend(e.tape.ops.iter().filter_map(|op| if let Op::Var(s) = op { Some(*s) } else { None }));
+        for l in &e.loads {
+            set.insert(l.slot);
+            l.idx.iter().for_each(|i| ex(i, read, set));
+        }
+    }
+    for s in body {
+        match s {
+            IStmt::Assign(slot, e) => {
+                set.insert(*slot);
+                ex(e, read, set);
+            }
+            IStmt::AssignIdx(_, idx, e) => {
+                idx.iter().for_each(|i| ex(i, read, set));
+                ex(e, read, set);
+            }
+            IStmt::If(c, a, b) => {
+                ex(c, read, set);
+                slots_used(a, read, set);
+                slots_used(b, read, set);
+            }
+            IStmt::Repeat(b, c) | IStmt::While(c, b) => {
+                ex(c, read, set);
+                slots_used(b, read, set);
+            }
+            IStmt::For { slot, from, to, step, body } => {
+                set.insert(*slot);
+                [Some(from), Some(to), step.as_ref()].into_iter().flatten().for_each(|e| ex(e, read, set));
+                slots_used(body, read, set);
+            }
+            IStmt::Call(_, ins, outs) => {
+                ins.iter().for_each(|e| ex(e, read, set));
+                set.extend(outs);
+            }
+            IStmt::Warning(_, x) | IStmt::Error(_, x) => x.iter().for_each(|e| ex(e, read, set)),
+            IStmt::Return => {}
+        }
     }
 }
 
@@ -1645,7 +1802,38 @@ impl Lower<'_, '_> {
         if args.len() != n {
             return Err(err(format!("{display}() takes {n} argument(s), got {}", args.len()), span));
         }
+        if let Some(a) = args.iter().find(|a| a.name.is_some()) {
+            let n = a.name.as_deref().unwrap_or_default();
+            self.warn(format!("{display}() takes its arguments by position: the name '{n} =' is ignored"), a.value.span());
+        }
         args.iter().map(|a| self.expr(&a.value, t)).collect()
+    }
+
+    fn warn(&mut self, msg: String, span: Span) {
+        self.b.m.diagnostics.push(Diagnostic { msg, span, severity: Severity::Warning });
+    }
+
+    /// Arguments of a user function in the order of its parameters: those
+    /// given by name (`f(b=1, a=5)`) go to the parameter of that name, the
+    /// others fill the remaining ones in order.
+    fn by_name(&mut self, args: &[Arg], params: &[String], display: &str, span: Span) -> Result<Vec<Arg>, Diagnostic> {
+        if args.len() != params.len() || args.iter().all(|a| a.name.is_none()) {
+            return Ok(args.to_vec());
+        }
+        let mut out: Vec<Option<Arg>> = vec![None; params.len()];
+        for a in args.iter() {
+            let Some(n) = &a.name else { continue };
+            let Some(k) = params.iter().position(|p| *p == canon(n)) else {
+                self.warn(format!("{display}: no argument is called '{n}' (they are {}): the arguments are taken by position", params.join(", ")), a.value.span());
+                return Ok(args.iter().map(|a| Arg { name: None, value: a.value.clone() }).collect());
+            };
+            if out[k].is_some() {
+                return Err(err(format!("{display}: the argument '{n}' is given twice"), span));
+            }
+            out[k] = Some(Arg { name: None, value: a.value.clone() });
+        }
+        let mut rest = args.iter().filter(|a| a.name.is_none()).cloned();
+        Ok(out.into_iter().filter_map(|o| o.or_else(|| rest.next())).collect())
     }
 
     fn call(&mut self, name: &str, display: &str, args: &[Arg], span: Span, t: &mut Tape) -> Result<u32, Diagnostic> {
@@ -1793,6 +1981,12 @@ impl Lower<'_, '_> {
             let bnd = self.b.int_eval(&args[2].value, &self.env)?;
             let mut acc: Option<u32> = None;
             let saved = self.env.get(&var).copied();
+            // each term is written out: a huge range would take all memory
+            let n = bnd.saturating_sub(a).max(-1).saturating_add(1);
+            if n > MAX_UNROLL || self.b.unrolled + n > MAX_UNROLL_SUM {
+                return Err(err(format!("{display}: range too large ({n} terms)"), span));
+            }
+            self.b.unrolled += n;
             for i in a..=bnd {
                 self.env.insert(var.clone(), i as f64);
                 let v = self.expr(&args[0].value, t)?;
@@ -1847,7 +2041,12 @@ impl Lower<'_, '_> {
                     "atan2" => F2::Atan2,
                     _ => F2::Mod,
                 };
-                return Ok(t.push(Op::F2(f, a[0], a[1])));
+                let r = t.push(Op::F2(f, a[0], a[1]));
+                if name == "atan2" && self.b.m.unit_system.degrees {
+                    let k = t.constant(180.0 / std::f64::consts::PI);
+                    return Ok(t.push(Op::F2(F2::Mul, r, k)));
+                }
+                return Ok(r);
             }
             "ifelse" => {
                 let a = self.positional(args, 3, display, span, t)?;
@@ -1877,7 +2076,8 @@ impl Lower<'_, '_> {
             if src.is_procedure {
                 return Err(err(format!("'{}' is a Procedure; use `Call {}(...)`", src.display, src.display), span));
             }
-            let a = self.positional(args, src.params.len(), display, span, t)?;
+            let args = self.by_name(args, &src.params, display, span)?;
+            let a = self.positional(&args, src.params.len(), display, span, t)?;
             let f = Arc::new(UserFn { cell: cell.clone(), index: 0, label: src.display.clone() });
             return Ok(ext(t, f, &a));
         }
@@ -2071,6 +2271,11 @@ impl Lower<'_, '_> {
         if let Some((out, inp)) = sat {
             if args.len() != 2 {
                 return Err(err(format!("{display}(Fluid, {}=...) takes 2 arguments", if inp == Key::P { "P" } else { "T" }), span));
+            }
+            if let Some(k) = args[1].name.as_deref().and_then(Key::from_input).filter(|k| *k != inp) {
+                let (want, other) = if inp == Key::P { ("P", "p_sat") } else { ("T", "t_sat") };
+                let hint = if matches!(k, Key::T | Key::P) { format!(" (for the other one use {other})") } else { String::new() };
+                return Err(err(format!("{display}(Fluid, {want}=...) does not take {}{hint}", args[1].name.as_deref().unwrap_or_default()), args[1].value.span()));
             }
             let fluid = self.fluid_arg(&args[0])?;
             self.check_fluid(&fluid, span)?;

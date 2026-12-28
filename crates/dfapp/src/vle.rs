@@ -141,7 +141,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let m = &inp.analysis.model;
     let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::PRESSURE, crate::units_ui::Kind::Plain, &m.unit_system);
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units).axis(&tu).axis(&pu);
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, log_x: def.log_x, log_y: def.log_y, ..Default::default() };
     let v = scope.num(&o.at);
     let at_si = match o.mode {
@@ -232,7 +232,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
     let m = &inp.analysis.model;
     let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::PRESSURE, crate::units_ui::Kind::Plain, &m.unit_system);
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units).axis(&tu).axis(&pu);
     let o = &mut def.ch.vle;
     ui.horizontal(|ui| {
         ui.label("Fluids");

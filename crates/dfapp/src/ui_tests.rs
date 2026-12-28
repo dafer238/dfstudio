@@ -187,6 +187,8 @@ fn kept_rows_follow_what_they_show() {
     let t = r.app.array_rows.clone().unwrap();
     assert_eq!((t.bases.as_slice(), t.idxs.len()), (["t".to_string()].as_slice(), 12));
     assert_eq!(t.heads[0], ("T".to_string(), "C".to_string()));
+    // T[2] has K for its own unit: shown in that of the heading
+    assert!(t.cols[0][1].trim().parse::<f64>().is_ok_and(|x| (x - 28.85).abs() < 1e-9), "{:?}", t.cols);
     r.app.s.text = script.replace("T[2] = 302", "T[2] = 402");
     r.app.submit(true);
     let s = Instant::now();
@@ -197,7 +199,42 @@ fn kept_rows_follow_what_they_show() {
     let u = r.app.array_rows.clone().unwrap();
     assert!(!Rc::ptr_eq(&t, &u));
     assert_ne!(t.cols[0][1], u.cols[0][1]);
-    assert_eq!(t.cols[0][2], u.cols[0][2]);
+    // (128.85 is wider: the column is aligned again)
+    assert_eq!(t.cols[0][2].trim(), u.cols[0][2].trim());
+}
+
+/// A parametric table keeps its results after an edit of the script, says
+/// that they are out of date until the edit is undone, and does not keep an
+/// idle window drawing.
+#[test]
+fn an_outdated_table_is_marked_and_the_window_rests() {
+    let script = "$UnitSystem SI\nx = 5\ny = 2*x";
+    let mut r = Run::new(script);
+    let a = r.app.analysis.clone().unwrap();
+    let units = r.app.units.clone();
+    let t = &mut r.app.s.tables[0];
+    (t.inputs, t.outputs) = (vec!["x".into()], vec!["y".into()]);
+    t.cells = vec![vec!["1".into()], vec!["2".into()]];
+    t.solve_now(&a, &units).unwrap();
+    r.app.tab = Tab::Analysis;
+    r.step(vec![key()]);
+    let outdated = |r: &Run| r.app.s.tables[0].outdated(r.app.analysis.as_ref().unwrap(), &r.app.units).is_some();
+    let solve = |r: &mut Run, text: &str| {
+        r.app.s.text = text.into();
+        r.app.submit(true);
+        let s = Instant::now();
+        while r.app.worker.busy && s.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+            r.step(vec![]);
+        }
+    };
+    assert!(!outdated(&r));
+    solve(&mut r, "$UnitSystem SI\nx = 5\ny = 3*x");
+    assert!(outdated(&r));
+    assert_eq!(r.app.s.tables[0].results, [Some(vec![2.0]), Some(vec![4.0])]);
+    r.alone(REST, |_| false);
+    solve(&mut r, script);
+    assert!(!outdated(&r));
 }
 
 /// The dependency tables of a dropped analysis never pass for those of

@@ -42,12 +42,16 @@
 //! Unknown sections are kept and written back unchanged.
 
 use crate::{Model, Solution};
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::Path;
 
 pub const MAGIC: [u8; 8] = [0x89, b'D', b'F', b'\r', b'\n', 0x1A, b'\n', 0];
 pub const VERSION: (u16, u16) = (1, 0);
 const HEADER: usize = 32;
+/// Uncompressed size from which the sections are packed and unpacked on
+/// several threads (below it, starting them costs more than it saves).
+const PARALLEL: usize = 256 << 10;
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
@@ -272,15 +276,10 @@ fn decode_table(name: &str, b: &[u8]) -> Result<Table, String> {
     Ok(Table { name: name.into(), columns, rows, data })
 }
 
-fn zlib(data: &[u8]) -> Vec<u8> {
-    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
-    e.write_all(data).expect("in-memory write");
-    e.finish().expect("in-memory write")
-}
-
 fn unzlib(data: &[u8], raw_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(raw_len.min(1 << 30));
-    flate2::read::ZlibDecoder::new(data).take(raw_len as u64 + 1).read_to_end(&mut out).map_err(|e| format!("decompression failed: {e}"))?;
+    // deflate expands at most 1032 times: a damaged length reserves no more
+    let mut out = Vec::with_capacity(raw_len.min(data.len().saturating_mul(1032)));
+    flate2::read::ZlibDecoder::new(data).take((raw_len as u64).saturating_add(1)).read_to_end(&mut out).map_err(|e| format!("decompression failed: {e}"))?;
     Ok(out)
 }
 
@@ -291,22 +290,25 @@ impl DfFile {
         DfFile { script: script.into(), ..Default::default() }
     }
 
-    fn sections(&self) -> Result<Vec<([u8; 4], String, Vec<u8>)>, String> {
-        let mut s = vec![(*b"META", String::new(), serde_json::to_vec(&self.meta).map_err(|e| e.to_string())?), (*b"SCRP", String::new(), self.script.as_bytes().to_vec())];
+    /// Tag, name and payload of each section, in file order.
+    #[allow(clippy::type_complexity)]
+    fn sections(&self) -> Result<Vec<([u8; 4], &str, Cow<'_, [u8]>)>, String> {
+        let mut s: Vec<([u8; 4], &str, Cow<[u8]>)> =
+            vec![(*b"META", "", serde_json::to_vec(&self.meta).map_err(|e| e.to_string())?.into()), (*b"SCRP", "", self.script.as_bytes().into())];
         if let Some(p) = &self.project {
-            s.push((*b"PROJ", String::new(), p.as_bytes().to_vec()));
+            s.push((*b"PROJ", "", p.as_bytes().into()));
         }
         if let Some(r) = &self.results {
-            s.push((*b"RSLT", String::new(), encode_results(r)?));
+            s.push((*b"RSLT", "", encode_results(r)?.into()));
         }
         for t in &self.tables {
-            s.push((*b"TABL", t.name.clone(), encode_table(t)?));
+            s.push((*b"TABL", &t.name, encode_table(t)?.into()));
         }
         for f in &self.files {
-            s.push((*b"FILE", f.name.clone(), f.data.clone()));
+            s.push((*b"FILE", &f.name, f.data.as_slice().into()));
         }
         for u in &self.unknown {
-            s.push((u.tag, u.name.clone(), u.data.clone()));
+            s.push((u.tag, &u.name, u.data.as_slice().into()));
         }
         Ok(s)
     }
@@ -315,12 +317,13 @@ impl DfFile {
         let secs = self.sections()?;
         let mut body = W(Vec::new());
         let mut table = W(Vec::new());
-        for (tag, name, raw) in &secs {
-            let crc = crc32fast::hash(raw);
-            let z = if raw.len() > 128 { Some(zlib(raw)) } else { None };
+        // checksum and compress the sections, on all cores for a large project
+        let pack = |(_, _, raw): &([u8; 4], &str, Cow<[u8]>)| (crc32fast::hash(raw), (raw.len() > 128).then(|| crate::deflate::zlib(raw)));
+        let packed = if secs.iter().map(|s| s.2.len()).sum::<usize>() > PARALLEL { crate::par::map(&secs, pack) } else { secs.iter().map(pack).collect() };
+        for ((tag, name, raw), (crc, z)) in secs.iter().zip(packed) {
             let (codec, stored) = match &z {
                 Some(z) if z.len() < raw.len() => (1u8, z.as_slice()),
-                _ => (0u8, raw.as_slice()),
+                _ => (0u8, raw.as_ref()),
             };
             let offset = (HEADER + body.0.len()) as u64;
             body.0.extend_from_slice(stored);
@@ -395,17 +398,26 @@ impl DfFile {
     pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
         let mut f = DfFile::default();
         let mut have_script = false;
-        for (tag, name, codec, off, stored, raw_len, crc) in Self::toc(b)? {
-            let label = String::from_utf8_lossy(&tag).to_string();
-            let payload = &b[off..off + stored];
+        let toc = Self::toc(b)?;
+        // decompress and check each section, on all cores for a large project
+        #[allow(clippy::type_complexity)]
+        let unpack = |(tag, name, codec, off, stored, raw_len, crc): &([u8; 4], String, u8, usize, usize, usize, u32)| -> Result<Vec<u8>, String> {
+            let label = String::from_utf8_lossy(tag);
+            let payload = &b[*off..off + stored];
             let raw = match codec {
                 0 => payload.to_vec(),
-                1 => unzlib(payload, raw_len)?,
+                1 => unzlib(payload, *raw_len)?,
                 c => return Err(format!("section {label}: unknown codec {c}")),
             };
-            if raw.len() != raw_len || crc32fast::hash(&raw) != crc {
+            if raw.len() != *raw_len || crc32fast::hash(&raw) != *crc {
                 return Err(format!("damaged .df file (checksum mismatch in section {label}{})", if name.is_empty() { String::new() } else { format!(" '{name}'") }));
             }
+            Ok(raw)
+        };
+        let raws: Vec<_> = if toc.iter().fold(0usize, |n, s| n.saturating_add(s.5)) > PARALLEL { crate::par::map(&toc, unpack) } else { toc.iter().map(unpack).collect() };
+        for ((tag, name, ..), raw) in toc.into_iter().zip(raws) {
+            let raw = raw?;
+            let label = String::from_utf8_lossy(&tag).to_string();
             let text = |v: Vec<u8>| String::from_utf8(v).map_err(|_| format!("section {label}: invalid UTF-8"));
             match &tag {
                 b"META" => f.meta = serde_json::from_slice(&raw).map_err(|e| format!("META: {e}"))?,
@@ -468,6 +480,32 @@ impl DfFile {
     }
 }
 
+/// Save a text script as [`DfFile::save`] saves a project: a crash or a
+/// full disk leaves the previous version whole. A link keeps pointing to
+/// its file. Where the folder takes no new file, or the file cannot be
+/// replaced, it is written in place.
+pub fn save_script(path: impl AsRef<Path>, text: &str) -> Result<(), String> {
+    let p = std::fs::canonicalize(&path).unwrap_or_else(|_| path.as_ref().to_path_buf());
+    let tmp = p.with_extension("dfs.tmp");
+    let old = std::fs::metadata(&p).map(|m| m.permissions()).ok();
+    // a read-only file is not replaced: writing to it fails below
+    let read_only = old.as_ref().is_some_and(|m| m.readonly());
+    if let (false, Ok(mut f)) = (read_only, std::fs::File::create(&tmp)) {
+        let written = f.write_all(text.as_bytes()).and_then(|()| old.map_or(Ok(()), |m| f.set_permissions(m)));
+        drop(f);
+        let replaced = written.is_ok() && std::fs::rename(&tmp, &p).is_ok();
+        if !replaced {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        // not in place after a failed write: a full disk would lose both
+        written.map_err(|e| e.to_string())?;
+        if replaced {
+            return Ok(());
+        }
+    }
+    std::fs::write(&p, text).map_err(|e| e.to_string())
+}
+
 /// True if the bytes start with the `.df` signature.
 pub fn is_df(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[..8] == MAGIC
@@ -498,6 +536,56 @@ mod tests {
         f.files.push(Artifact { name: "data/pump.csv".into(), data: b"q,h\n1,2\n".to_vec() });
         f.unknown.push(RawSection { tag: *b"XTRA", name: "future".into(), data: vec![1, 2, 3] });
         f
+    }
+
+    /// A project large enough to be packed on several threads reads back
+    /// the same, with its sections in order, and damage is still found.
+    #[test]
+    fn large_project_round_trip() {
+        let mut f = sample();
+        let noise = |k: u32| (0..150_000u32).map(|i| (i.wrapping_mul(2_654_435_761 + k) >> 24) as u8).collect::<Vec<u8>>();
+        for k in 0..6 {
+            f.files.push(Artifact { name: format!("f{k}.bin"), data: noise(k) });
+        }
+        f.files.push(Artifact { name: "zeros".into(), data: vec![0; 3_000_000] });
+        let b = f.to_bytes().unwrap();
+        assert_eq!(b, f.to_bytes().unwrap());
+        let mut g = DfFile::from_bytes(&b).unwrap();
+        // the results hold a NaN, not equal to itself
+        assert_eq!(g.results.take().map(|r| r.names), f.results.take().map(|r| r.names));
+        assert!(g == f);
+        let names: Vec<String> = DfFile::inspect(&b).unwrap().iter().map(|s| s.tag.clone()).collect();
+        assert_eq!(names[..5], ["META", "SCRP", "PROJ", "RSLT", "TABL"]);
+        let mut c = b.clone();
+        c[b.len() / 2] ^= 1;
+        assert!(DfFile::from_bytes(&c).is_err());
+    }
+
+    #[test]
+    fn script_saved_whole() {
+        let dir = std::env::temp_dir().join(format!("dfcore-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.dfs");
+        save_script(&p, "x = 1").unwrap();
+        save_script(&p, "x = 2").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "x = 2");
+        #[cfg(unix)]
+        {
+            let l = dir.join("link.dfs");
+            std::os::unix::fs::symlink(&p, &l).unwrap();
+            save_script(&l, "x = 3").unwrap();
+            assert!(std::fs::symlink_metadata(&l).unwrap().is_symlink());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "x = 3");
+            std::fs::remove_file(&l).unwrap();
+            // the permissions of the file are kept
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            save_script(&p, "x = 4").unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(save_script(dir.join("none/m.dfs"), "x").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::curves;
 use crate::editor::fmt_num;
 use crate::figplot::{owned, Lbl, PatchSpec, PlotSpec, SeriesSpec, TextSpec};
 use crate::plotstyle::{PlotStyle, SCREEN_PX_PER_PT};
-use crate::studies_ui::{conv, ParamTable, StudiesUi};
+use crate::studies_ui::{conv, to_shared, ParamTable, StudiesUi};
 use crate::varname::{self, Seg};
 use dfcore::props::{backend, coolprop_fluid, Key, PROPERTY_FUNCTIONS};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
@@ -921,11 +921,12 @@ pub(crate) fn columns(src: Source, table: usize, inp: &PlotInputs) -> Vec<Column
                         if !sol.known[v as usize] {
                             return f64::NAN;
                         }
+                        // every element in the unit of the first
                         let (mu, d) = conv(m, du, v);
                         if unit.is_empty() {
                             unit = d.symbol.clone();
                         }
-                        mu.convert(sol.x[v as usize], &d)
+                        to_shared(m, mu.convert(sol.x[v as usize], &d), &d.symbol, &unit)
                     })
                     .collect();
                 cols.push(Column { name: disp, unit, values });
@@ -948,9 +949,25 @@ fn find<'a>(cols: &'a [Column], name: &str) -> Option<&'a Column> {
     cols.iter().find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
+/// The script in point form with its comments blanked: what a search for
+/// calls reads, so that a commented-out line does not count.
+pub(crate) fn code_of(script: &str) -> String {
+    use dfcore::locale::{detect, to_us, Separators};
+    let mut s = if detect(script) == Separators::Comma { to_us(script) } else { script.to_string() };
+    let spans: Vec<_> = dfcore::lexer::lex(&s).comments.iter().map(|c| (c.span.start, c.span.end)).collect();
+    for (a, b) in spans {
+        if s.is_char_boundary(a) && s.is_char_boundary(b) && a < b {
+            s.replace_range(a..b, &" ".repeat(b - a));
+        }
+    }
+    s
+}
+
 /// First fluid named in a property call of the script, e.g. `h(Water, ...)`.
 pub fn detect_fluid(script: &str) -> Option<String> {
-    let low = script.to_lowercase();
+    let script = &code_of(script);
+    // ASCII only: the positions found are used in `script`
+    let low = script.to_ascii_lowercase();
     let mut best: Option<(usize, String)> = None;
     for (f, _) in PROPERTY_FUNCTIONS {
         let pat = format!("{f}(");
@@ -959,7 +976,7 @@ pub fn detect_fluid(script: &str) -> Option<String> {
             let at = from + p;
             from = at + pat.len();
             // whole-word match only
-            if at > 0 && low.as_bytes()[at - 1].is_ascii_alphanumeric() {
+            if at > 0 && (low.as_bytes()[at - 1].is_ascii_alphanumeric() || low.as_bytes()[at - 1] == b'_') {
                 continue;
             }
             let arg = script[from..].split([',', ')']).next().unwrap_or("").trim().trim_matches(['\'', '"', '$']).to_string();
@@ -1337,7 +1354,7 @@ fn pts(c: &[[f64; 2]], lx: bool, ly: bool) -> Vec<[f64; 2]> {
 /// `.df` project keeps the results of the last run; a `.dfs` script does
 /// not).
 fn parametric_hint(def: &PlotDef, inp: &PlotInputs) -> Option<&'static str> {
-    if def.source != Source::Parametric || !reads_columns(def) {
+    if !uses_parametric(def) {
         return None;
     }
     let Some(t) = inp.tables.get(def.table).or(inp.tables.first()) else {
@@ -1353,6 +1370,11 @@ fn parametric_hint(def: &PlotDef, inp: &PlotInputs) -> Option<&'static str> {
         return Some("No row of the parametric table converged. Check the inputs in Analysis > Parametric table and run it again.");
     }
     None
+}
+
+/// The plot draws columns of a parametric table.
+pub fn uses_parametric(def: &PlotDef) -> bool {
+    def.source == Source::Parametric && reads_columns(def)
 }
 
 /// The plot reads table columns (else typed values or the solution).
@@ -2889,9 +2911,13 @@ pub(crate) fn nice_ticks(lo: f64, hi: f64) -> Vec<f64> {
     let step = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(raw);
     let mut t = (lo / step).ceil() * step;
     let mut v = Vec::new();
-    while t <= hi + 1e-9 * step {
+    // a range of a few units in the last place: the step no longer changes `t`
+    while t <= hi + 1e-9 * step && t + step > t {
         v.push(t);
         t += step;
+    }
+    if v.is_empty() {
+        v.push(lo);
     }
     v
 }
@@ -3112,6 +3138,25 @@ mod tests {
         // other data sources never get the hint
         def.source = Source::Arrays;
         assert_eq!(hint(&[], &def), None);
+    }
+
+    #[test]
+    fn fluid_search_reads_code_only() {
+        // decimal-comma script, a commented-out call, a character whose lower
+        // case has another length (the Kelvin sign), a longer name
+        let s = "// h = enthalpy(R134a; P=1; T=2)\n\"\u{212A}\u{212A}\u{212A}\"\nh = enthalpy(Water; P=1,5 [bar]; T=300 [K])\n";
+        assert_eq!(detect_fluid(s).as_deref(), Some("Water"));
+        assert_eq!(crate::components::main_fluid(s).as_deref(), Some("Water"));
+        assert_eq!(detect_fluid("y = my_enthalpy(Air, 2)\nT_\u{212A} = 1\nh = enthalpy(CO2, P=1, T=2)").as_deref(), Some("CO2"));
+        let st = crate::components::state_fluids("h[2] = enthalpy(Water; P=1,5; T=T[2])", &["t".into()]);
+        assert_eq!(st.get(&2).map(String::as_str), Some("Water"));
+    }
+
+    #[test]
+    fn ticks_of_a_range_of_round_off() {
+        // two results equal but for the last digit
+        assert!(nice_ticks(300.0, 300.0 + 6e-14).len() < 10);
+        assert_eq!(nice_ticks(0.0, 4.0), vec![0.0, 1.0, 2.0, 3.0, 4.0]);
     }
 
     /// Builds every plot kind from the Rankine example and checks the

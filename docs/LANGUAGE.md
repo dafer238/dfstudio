@@ -14,11 +14,16 @@ P[1] = 10 [bar]               // a literal with a unit is converted to the model
 dT = 5 [dK]                   // temperature difference: [dK] or [deltaC], never [K]/[C]
 h[1] = enthalpy(CarbonDioxide, P=P[1], T=T[1])     {kJ/kg}  <- a trailing unit comment sets the display unit
 eta = (h[1] - h[2]) / (h[1] - h_s[2])               // any order, any side
+T = -10 [C]                   // the sign belongs to the literal: 263.15 K
 a = b - c/d + e [bar]         // a unit after an equation: unit of the variable it computes (here d)
 a = 1; b = 2                  // ';' separates equations on one line
 ```
 
 Operators: `+ - * / ^` (also `**`), comparisons `< <= > >= <>`, `and`, `or`, `not`.
+
+Powers may be written without `^`: `m2`, `kJ kg-1 K-1`. Letter case is
+ignored in unit names, so `mPa`, `mW` and `mJ` are MPa, MW and MJ (with a
+warning), except in `mPa-s`, the millipascal second.
 
 Unit symbols: after the first `/` everything is in the denominator
 (`kJ/kg/K` is `kJ/(kg K)`); `-`, `*`, `·` or blanks separate factors, unit
@@ -63,7 +68,10 @@ indices, or variables set to a constant somewhere in the model).
 Math: `sin cos tan asin acos atan atan2 sinh cosh tanh exp ln log10 sqrt abs
 sign floor ceil round trunc step min max mod pow`, `ifelse(cond, a, b)`,
 `if(a, b, x, y, z)` (x if a<b, y if a=b, z if a>b), `sum`, `product`,
-`average(a, b, ...)`.
+`average(a, b, ...)`. In the condition of `ifelse`, `=` compares:
+`ifelse(x = 1, a, b)`. With `$UnitSystem ... deg`, the trigonometric
+functions take degrees and the inverse ones, `atan2` included, give degrees;
+`30 [deg]` and `0.5 [rad]` are converted to the angle unit in use.
 
 Integral: `integral(f, x, a, b)` is ∫ f dx from a to b by 20-point
 Gauss–Legendre quadrature (exact for polynomials up to degree 39; Press et
@@ -256,6 +264,10 @@ value (`XXXF2`: two decimals, `XXXE3`: exponent form, as in EES).
 
 `Call Warning('x = XXXF2 is out of range', x)` lists the message after the
 solve and goes on.
+
+Arguments go by position, or by name: `lmtd(dT2=5, dT1=10)`. A function knows
+only its arguments and the variables it assigns; any other name in its body
+is reported. A function may call itself, up to 200 calls deep.
 
 Arrays are local to a function or procedure: `T[i] := 10 + i^2` creates
 them, and reading an element never assigned is an error. A procedure can

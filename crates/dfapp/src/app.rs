@@ -255,6 +255,9 @@ pub fn default_unit_prefs() -> UnitPrefs {
     UnitPrefs { display_system: Some(DisplayPreset::Engineering), ..Default::default() }
 }
 
+/// Storage key of the parametric results of the session.
+const RESULTS_KEY: &str = "dfstudio_results";
+
 /// How long a converged solution must stand, with no edit after it, to
 /// become the fallback start of later solves ([`DfApp::warm_anchor`]).
 const ANCHOR_AFTER: Duration = Duration::from_secs(5);
@@ -400,6 +403,11 @@ pub struct DfApp {
     cycle: CycleUi,
     /// Files attached to the project (saved inside the .df file).
     files: Vec<Artifact>,
+    /// Sections of the open project written by a newer version, kept on save.
+    unknown: Vec<dfcore::dffile::RawSection>,
+    /// Part of the project file could not be read: it is not overwritten,
+    /// Save asks for another file.
+    partial: bool,
     meta: Meta,
     show_files: bool,
     /// File > Export simplified script: the exported text while its window is open.
@@ -460,6 +468,8 @@ pub struct DfApp {
     units_src: Option<(Option<Arc<Analysis>>, UnitPrefs, HashMap<String, String>)>,
     /// File > Open recent.
     recent: crate::recent::Recent,
+    /// Signature of the parametric results last stored with the session.
+    stored_results: Option<u64>,
 }
 
 impl DfApp {
@@ -513,6 +523,8 @@ impl DfApp {
             plots: PlotsUi::default(),
             cycle: CycleUi::default(),
             files: Vec::new(),
+            unknown: Vec::new(),
+            partial: false,
             meta: Meta::default(),
             show_files: false,
             export: None,
@@ -543,6 +555,7 @@ impl DfApp {
             init_all: false,
             init_edit: None,
             recent: cc.storage.and_then(|st| eframe::get_value(st, crate::recent::KEY)).unwrap_or_default(),
+            stored_results: None,
         };
         match file {
             Some(f) => {
@@ -552,7 +565,10 @@ impl DfApp {
                 // a restored session without a file is work from scratch:
                 // unsaved if it holds anything
                 app.fresh = app.s.path.is_none();
-                app.saved_hash = app.state_hash();
+                if let Some(r) = cc.storage.and_then(|st| eframe::get_value::<String>(st, RESULTS_KEY)) {
+                    crate::studies_ui::restore_results(&mut app.s.tables, &r);
+                }
+                app.saved_hash = app.reattach().unwrap_or_else(|| app.state_hash());
                 if app.fresh && (!app.s.text.trim().is_empty() || !app.s.cycle.comps.is_empty()) {
                     app.saved_hash = app.saved_hash.wrapping_add(1);
                 }
@@ -639,15 +655,7 @@ impl DfApp {
     /// Files a script can name (`$Include`, lookup tables): the files
     /// attached to the project first, then the files next to it on disk.
     fn script_files(&self) -> dfcore::compile::Files {
-        let attached: Vec<(String, Vec<u8>)> = self.files.iter().map(|f| (f.name.clone(), f.data.clone())).collect();
-        let dir = self.s.path.as_ref().and_then(|p| p.parent()).map(|d| d.to_path_buf());
-        dfcore::compile::Files::new(move |name| {
-            let base = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or(n).to_ascii_lowercase();
-            if let Some((_, d)) = attached.iter().find(|(n, _)| base(n) == base(name)) {
-                return Some(String::from_utf8_lossy(d).into_owned());
-            }
-            std::fs::read_to_string(dir.as_ref()?.join(name)).ok()
-        })
+        crate::project::script_files(&self.files, self.s.path.as_ref().and_then(|p| p.parent()))
     }
 
     /// Fingerprint of everything a save writes (script, settings, studies
@@ -675,7 +683,7 @@ impl DfApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.modified = self.state_hash() != self.saved_hash;
-        if !self.modified || !self.auto_save || self.s.path.is_none() {
+        if !self.modified || !self.auto_save || self.partial || self.s.path.is_none() {
             self.changed_at = None;
             return;
         }
@@ -683,7 +691,10 @@ impl DfApp {
             None => self.changed_at = Some(t),
             Some(c) if t - c >= Duration::from_secs(3) && self.last_edit.is_none() => {
                 self.save(false);
-                self.status = format!("Auto-saved {}", self.status.trim_start_matches("Saved "));
+                // (a failed save keeps its own message)
+                if let Some(p) = self.status.strip_prefix("Saved ") {
+                    self.status = format!("Auto-saved {p}");
+                }
                 self.changed_at = None;
             }
             _ => {}
@@ -801,6 +812,8 @@ impl DfApp {
         let ctx = self.ctx.clone();
         self.editor.clear_history(&ctx);
         self.files.clear();
+        self.unknown.clear();
+        self.partial = false;
         self.meta = Meta::default();
         self.analysis = None;
         self.doc_gen = self.gen + 1;
@@ -1004,10 +1017,12 @@ impl DfApp {
                     self.reset_document();
                     self.meta = f.meta.clone();
                     self.reset_warm(f.results.as_ref());
+                    self.unknown = f.unknown.clone();
                     let n_unknown = f.unknown.len();
-                    let (files, studies) = crate::project::apply_df(f, &mut self.s);
+                    let (files, studies, lost) = crate::project::apply_df(f, &mut self.s);
                     self.files = files;
                     self.studies.restore(studies);
+                    self.partial = !lost.is_empty();
                     self.status = format!(
                         "Opened project {} ({} attached file{}){}",
                         p.display(),
@@ -1015,6 +1030,9 @@ impl DfApp {
                         if self.files.len() == 1 { "" } else { "s" },
                         if n_unknown > 0 { format!(" · {n_unknown} section(s) from a newer version kept") } else { String::new() }
                     );
+                    if self.partial {
+                        self.status += &format!(" · could not read: {} (left empty; Save asks for a new file, to keep this one)", lost.join(", "));
+                    }
                 }
                 Err(e) => {
                     self.status = format!("Cannot open {}: {e}", p.display());
@@ -1044,7 +1062,7 @@ impl DfApp {
             }
         } else {
             self.reset_document();
-            self.s.text = String::from_utf8_lossy(&bytes).to_string();
+            self.s.text = dfcore::compile::read_text(&bytes);
             self.status = format!("Opened {}", p.display());
         }
         self.recent.push(&p);
@@ -1055,6 +1073,34 @@ impl DfApp {
         self.mark_saved();
         self.submit(self.s.live_solve);
         true
+    }
+
+    /// The session of the last time holds the script and the settings, not
+    /// what a `.df` file has besides them: its attached files, study
+    /// results and last solution are read again, and the parametric results
+    /// of tables that lost theirs, or the next save would drop them from
+    /// the file. Returns the fingerprint of the project as it is on disk.
+    fn reattach(&mut self) -> Option<u64> {
+        let bytes = std::fs::read(self.s.path.as_ref()?).ok()?;
+        if !dfcore::dffile::is_df(&bytes) {
+            return None;
+        }
+        let f = DfFile::from_bytes(&bytes).ok()?;
+        self.meta = f.meta.clone();
+        self.reset_warm(f.results.as_ref());
+        let mut disk = self.s.clone();
+        self.unknown = f.unknown.clone();
+        let (files, studies, lost) = crate::project::apply_df(f, &mut disk);
+        self.partial = !lost.is_empty();
+        for (t, d) in self.s.tables.iter_mut().zip(&disk.tables) {
+            if t.results.is_empty() && t.inputs == d.inputs && t.outputs == d.outputs && t.cells == d.cells {
+                *t = d.clone();
+            }
+        }
+        let on_disk = crate::project::fingerprint(&disk, &studies, &files);
+        self.files = files;
+        self.studies.restore(studies);
+        Some(on_disk)
     }
 
     /// File > Open recent: open a listed file; one that cannot be opened
@@ -1069,7 +1115,7 @@ impl DfApp {
         let is_script = |p: &PathBuf| p.extension().is_some_and(|e| e == "dfs" || e == "txt");
         let is_df = |p: &PathBuf| p.extension().is_some_and(|e| e == "df");
         let path = match (&self.s.path, as_new) {
-            (Some(p), false) if is_df(p) || is_script(p) => Some(p.clone()),
+            (Some(p), false) if !self.partial && (is_df(p) || is_script(p)) => Some(p.clone()),
             _ => {
                 let stem = self.s.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
                 rfd::FileDialog::new()
@@ -1087,9 +1133,10 @@ impl DfApp {
             self.format_script();
         }
         let r = if is_script(&p) {
-            std::fs::write(&p, &self.s.text).map_err(|e| e.to_string())
+            dfcore::dffile::save_script(&p, &self.s.text)
         } else {
             let mut f = crate::project::to_df(&self.s, &self.studies.results(), self.analysis.as_deref(), &self.files, &self.meta);
+            f.unknown = self.unknown.clone();
             let r = f.save(&p);
             self.meta = f.meta;
             r
@@ -1099,6 +1146,7 @@ impl DfApp {
                 self.status = format!("Saved {}", p.display());
                 self.recent.push(&p);
                 self.s.path = Some(p);
+                self.partial = false;
                 if self.fresh {
                     // first save of a project started from scratch
                     self.fresh = false;
@@ -1360,6 +1408,7 @@ impl DfApp {
             goal: self.studies.goal_result.as_deref(),
             cycle: &self.s.cycle,
             role: &role,
+            reports: None,
         };
         Some(crate::tables::collect(&src, self.s.tables_include))
     }
@@ -1421,6 +1470,10 @@ impl DfApp {
         let (units, prefs) = if opts.model_units { (crate::units_ui::model_units_map(&a.model), None) } else { (self.units.clone(), Some(&self.s.unit_prefs)) };
         let st = self.s.plots.style.clone();
         let size = (mm_to_pt(st.width_mm), mm_to_pt(st.height_mm));
+        let has_cycle = self.s.cycle.comps.iter().any(|c| c.kind != crate::cycle::Kind::Label) && a.solution.is_some();
+        let inp = CycleInputs { analysis: &a, display_units: &units, unit_prefs: prefs, script: &self.s.text };
+        // computed once, for the tables and the charts
+        let reports = if opts.components && has_cycle { crate::components::reports(&self.s.cycle, &inp) } else { Vec::new() };
         let book = {
             let role = |i: usize| Role::of(&a, i).tag();
             let src = crate::tables::Source {
@@ -1436,6 +1489,7 @@ impl DfApp {
                 goal: self.studies.goal_result.as_deref(),
                 cycle: &self.s.cycle,
                 role: &role,
+                reports: Some(&reports),
             };
             crate::tables::collect(&src, opts.include())
         };
@@ -1478,13 +1532,10 @@ impl DfApp {
             }),
             _ => None,
         };
-        let has_cycle = self.s.cycle.comps.iter().any(|c| c.kind != crate::cycle::Kind::Label) && a.solution.is_some();
-        let inp = CycleInputs { analysis: &a, display_units: &units, unit_prefs: prefs, script: &self.s.text };
         let diagram = if opts.cycle && has_cycle { crate::cycle::diagram_figure(&self.s.cycle, &inp, 1.0) } else { None };
         let mut charts = Vec::new();
-        if opts.components && opts.component_charts && has_cycle {
-            for (id, _, _) in crate::cycle::component_order(&self.s.cycle) {
-                let r = crate::components::report(&self.s.cycle, &inp, id, self.s.cycle.path_diagram);
+        if opts.component_charts {
+            for r in &reports {
                 let figs: Vec<crate::figure::Figure> =
                     r.charts.iter().filter(|c| c.missing.is_empty()).map(|ch| render(&crate::components::chart_spec(ch, &st), &st, size.0, size.1)).collect();
                 if !figs.is_empty() {
@@ -1855,6 +1906,11 @@ impl DfApp {
         };
         self.units_rev += 1;
         self.units_src = Some((self.analysis.clone(), self.s.unit_prefs.clone(), self.s.display_units.clone()));
+        if let Some(a) = &self.analysis {
+            for t in &mut self.s.tables {
+                t.follow_units(a, &self.units);
+            }
+        }
     }
 
     fn focus_id(&self, a: &Analysis) -> Option<u32> {
@@ -2488,6 +2544,13 @@ impl DfApp {
         self.var_table(ui, &a, &rows, "vars_solution");
     }
 
+    /// Value `x` of variable `i` in the unit of the column it is shown in
+    /// (that of the first element of its array).
+    fn in_column(&self, a: &Analysis, i: usize, x: f64, unit: &str) -> f64 {
+        let (x, u) = self.display(a, i, x);
+        crate::studies_ui::to_shared(&a.model, x, &u, unit)
+    }
+
     /// Contents of the arrays table.
     fn array_rows(&self, a: &Arc<Analysis>) -> Rc<ArrayRows> {
         let decimals = crate::numfmt::decimals();
@@ -2519,16 +2582,17 @@ impl DfApp {
                 let unit = idxs.iter().find_map(|k| cell.get(&(b.clone(), *k))).map(|&i| self.display(a, i, 0.0).1).unwrap_or_default();
                 (disp[b].clone(), unit)
             })
-            .collect();
-        // each column in display units, aligned on the decimal point (empty
-        // where an array has no such index)
+            .collect::<Vec<(String, String)>>();
+        // each column in the unit of its heading, aligned on the decimal point
+        // (empty where an array has no such index)
         let cols: Vec<Vec<String>> = bases
             .iter()
-            .map(|b| {
+            .zip(&heads)
+            .map(|(b, (_, unit))| {
                 let c: Vec<String> = idxs
                     .iter()
                     .map(|k| match (cell.get(&(b.clone(), *k)), &a.solution) {
-                        (Some(&i), Some(sol)) if sol.known[i] => crate::numfmt::fmt(self.display(a, i, sol.x[i]).0),
+                        (Some(&i), Some(sol)) if sol.known[i] => crate::numfmt::fmt(self.in_column(a, i, sol.x[i], unit)),
                         (Some(_), _) => "—".into(),
                         (None, _) => String::new(),
                     })
@@ -2551,7 +2615,6 @@ impl DfApp {
             return;
         }
         // export: the table as shown (display units), full precision
-        let du = &self.units;
         let table = |sep: char| -> String {
             let q = |t: &str| {
                 if sep == ',' && (t.contains(',') || t.contains('"')) {
@@ -2569,11 +2632,11 @@ impl DfApp {
             out.push('\n');
             for k in idxs {
                 out += &k.to_string();
-                for b in bases {
+                for (b, (_, unit)) in bases.iter().zip(heads) {
                     out.push(sep);
                     if let (Some(&i), Some(sol)) = (cell.get(&(b.clone(), *k)), &a.solution) {
                         if sol.known[i] {
-                            out += &format!("{}", display_in(du, &a, i, sol.x[i]).0);
+                            out += &format!("{}", self.in_column(&a, i, sol.x[i], unit));
                         }
                     }
                 }
@@ -2803,6 +2866,12 @@ impl eframe::App for DfApp {
         self.s.font_size = self.editor.font_size;
         eframe::set_value(storage, "dfstudio", &self.s);
         eframe::set_value(storage, crate::recent::KEY, &self.recent);
+        // written again only when they change: they can be large
+        let sig = crate::studies_ui::results_sig(&self.s.tables);
+        if self.stored_results != Some(sig) {
+            self.stored_results = Some(sig);
+            eframe::set_value(storage, RESULTS_KEY, &crate::studies_ui::store_results(&self.s.tables));
+        }
         self.session_dirty = false;
     }
 
@@ -2832,6 +2901,11 @@ impl eframe::App for DfApp {
         dfcore::units::set_ctx(self.analysis.as_ref().map(|a| a.model.units.clone()));
         self.refresh_units();
         self.studies.poll(&mut self.s.tables);
+        if std::mem::take(&mut self.studies.param_check) {
+            if let Some(a) = &self.analysis {
+                self.s.tables.iter_mut().for_each(|t| t.follow_units(a, &self.units));
+            }
+        }
         // a converged solution that stood (no edit since) becomes the
         // fallback start of the solves that follow
         if let Some((g, t)) = self.anchor_candidate {
@@ -3327,6 +3401,13 @@ impl eframe::App for DfApp {
             }
             Tab::Plots => {
                 if let Some(a) = self.analysis.clone() {
+                    // the plot on screen draws a table solved for another script
+                    let used = self.s.plots.plots.get(self.s.plots.sel).filter(|p| crate::plots::uses_parametric(p)).map(|p| p.table);
+                    if let Some(t) = used.and_then(|k| self.s.tables.get(k).or(self.s.tables.first())) {
+                        if let Some(why) = t.outdated(&a, &self.units) {
+                            crate::studies_ui::outdated_label(ui, &why);
+                        }
+                    }
                     let inp = PlotInputs {
                         analysis: &a,
                         tables: &self.s.tables,
@@ -3456,7 +3537,7 @@ fn display_in_model(units: &HashMap<String, String>, a: &Analysis, i: usize, x: 
     let m = &a.model;
     if let Some(u) = units.get(&m.vars[i].name) {
         if let Ok(du) = parse_unit(u) {
-            let mu = m.unit_system.unit_for(du.dim);
+            let mu = m.unit_system.angle_unit(&du).unwrap_or_else(|| m.unit_system.unit_for(du.dim));
             return (mu.convert(x, &du), u.clone());
         }
     }
@@ -3519,3 +3600,40 @@ mod uibench;
 #[cfg(test)]
 #[path = "ui_tests.rs"]
 mod ui_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a newer version wrote in a project is still there after it is
+    /// opened and saved, and is left behind with the project.
+    #[test]
+    fn sections_of_a_newer_version_are_kept() {
+        let mut app = DfApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), None);
+        let p = std::env::temp_dir().join(format!("dfstudio-newer-{}.df", std::process::id()));
+        let mut f = DfFile::new("x = 1");
+        f.unknown.push(dfcore::dffile::RawSection { tag: *b"NEWS", name: "future".into(), data: vec![1, 2, 3] });
+        f.save(&p).unwrap();
+        assert!(app.load_path(p.clone()));
+        app.s.text = "x = 2".into();
+        app.save(false);
+        let g = DfFile::load(&p).unwrap();
+        assert_eq!(g.script.trim(), "x = 2");
+        assert_eq!(g.unknown, f.unknown);
+        // a project that cannot be read in full is not auto-saved over
+        let mut v: serde_json::Value = serde_json::from_str(g.project.as_ref().unwrap()).unwrap();
+        v["cycle"] = serde_json::json!("from the future");
+        f.project = Some(v.to_string());
+        f.save(&p).unwrap();
+        assert!(app.load_path(p.clone()));
+        assert!(app.partial && app.status.contains("cycle"), "{}", app.status);
+        // nor when the session is restored: the file is read again
+        (app.partial, app.unknown) = (false, Vec::new());
+        app.reattach().unwrap();
+        assert!(app.partial);
+        assert_eq!(app.unknown, f.unknown);
+        app.reset_document();
+        assert!(app.unknown.is_empty() && !app.partial);
+        std::fs::remove_file(&p).unwrap();
+    }
+}

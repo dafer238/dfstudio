@@ -186,7 +186,9 @@ fn fractions(n: usize, procs: &[(&St, &St)]) -> Vec<f64> {
 /// Main working fluid of a script: the fluid named most often as the first
 /// argument of a property call.
 pub fn main_fluid(script: &str) -> Option<String> {
-    let low = script.to_lowercase();
+    let script = &crate::plots::code_of(script);
+    // ASCII only: the positions found are used in `script`
+    let low = script.to_ascii_lowercase();
     let mut count: BTreeMap<String, usize> = BTreeMap::new();
     for (f, _) in dfcore::props::PROPERTY_FUNCTIONS {
         let pat = format!("{f}(");
@@ -311,7 +313,7 @@ pub fn state_fluids(script: &str, state_bases: &[String]) -> BTreeMap<i64, Strin
             }
         }
     }
-    let prog = dfcore::parser::parse(script).program;
+    let prog = dfcore::parser::parse(&crate::plots::code_of(script)).program;
     let mut votes = BTreeMap::new();
     stmts(&prog.stmts, &mut Vec::new(), state_bases, &mut votes);
     votes.into_iter().filter_map(|(k, v)| v.into_iter().max_by_key(|(_, n)| *n).map(|(f, _)| (k, f))).collect()
@@ -1036,6 +1038,19 @@ pub fn ua_pinch(pr: &[(f64, f64, f64)]) -> (f64, f64) {
 }
 
 const TQ_TITLE: &str = "T-Q diagram (counter-flow)";
+
+/// The report of every component, in the order of [`component_order`], on
+/// all cores.
+///
+/// [`component_order`]: crate::cycle::component_order
+pub fn reports(d: &CycleDiagram, inp: &CycleInputs) -> Vec<Report> {
+    let units = dfcore::units::current_ctx();
+    dfcore::par::map(&crate::cycle::component_order(d), |(id, _, _)| {
+        // the custom units are those of the calling thread
+        let _units = units.as_ref().map(dfcore::units::enter_ctx);
+        report(d, inp, *id, d.path_diagram)
+    })
+}
 
 /// Compute the report of component `id`.
 pub fn report(d: &CycleDiagram, inp: &CycleInputs, id: u32, diag: PathDiagram) -> Report {

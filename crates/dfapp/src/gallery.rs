@@ -256,6 +256,7 @@ mod tests {
                 goal: None,
                 cycle: &s.cycle,
                 role: &role,
+                reports: None,
             };
             let book = crate::tables::collect(&src, opts.include());
             let inp =

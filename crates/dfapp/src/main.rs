@@ -3,6 +3,8 @@
 
 mod analysis;
 mod app;
+#[cfg(all(test, feature = "bench-io"))]
+mod bench_io;
 mod chartpy;
 mod charts;
 mod chartview;
@@ -62,16 +64,19 @@ fn report(args: &[String]) -> std::process::ExitCode {
         }
     };
     let mut s = app::Settings::default();
-    let _ = project::apply_df(f, &mut s);
+    let (files, _, lost) = project::apply_df(f, &mut s);
+    if !lost.is_empty() {
+        eprintln!("{src}: could not read: {}", lost.join(", "));
+    }
     let a = analysis::run(analysis::Request {
         gen: 1,
         text: s.text.clone(),
-        opts: dfcore::CompileOptions { unit_system: Some(s.unit_system.clone()), check_fluids: true, files: Default::default() },
+        opts: dfcore::CompileOptions { unit_system: Some(s.unit_system.clone()), check_fluids: true, files: project::script_files(&files, std::path::Path::new(src).parent()) },
         solve: true,
         solve_opts: Default::default(),
         warm: None,
         fallback: None,
-        init: Default::default(),
+        init: s.init.clone().into(),
     });
     let converged = a.solution.as_ref().is_some_and(|x| x.converged);
     let _units = dfcore::units::enter_ctx(&a.model.units);

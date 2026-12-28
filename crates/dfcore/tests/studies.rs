@@ -46,6 +46,110 @@ fn parametric_progress_predictor_and_stop() {
     assert!(sols.iter().all(|s| !s.converged));
 }
 
+/// The table solved with `n` threads.
+fn table_on(n: usize, m: &dfcore::Model, inputs: &[u32], rows: &[Vec<f64>]) -> Vec<std::sync::Arc<Row>> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+    pool.install(|| parametric(m, inputs, rows, &SolveOptions::default(), None).unwrap())
+}
+
+/// The results do not depend, to the last bit, on the number of threads.
+#[test]
+fn parametric_results_do_not_depend_on_threads() {
+    let bits =
+        |v: &[std::sync::Arc<Row>]| -> Vec<(bool, Vec<bool>, Vec<u64>)> { v.iter().map(|s| (s.converged, s.known.clone(), s.x.iter().map(|x| x.to_bits()).collect())).collect() };
+    let recuperated = include_str!("../../../examples/brayton_recuperated.dfs");
+    let line: Vec<Vec<f64>> = (0..30).map(|i| vec![2.0 + 0.4 * i as f64]).collect();
+    let grid: Vec<Vec<f64>> = (0..8).flat_map(|i| (0..7).map(move |j| vec![20.0 + 25.0 * i as f64, 450.0 + 30.0 * j as f64])).collect();
+    // b > a has no solution; the block of x and y needs iterations
+    let half = "a = 1\nb = 1\nx + y = a\nx*y = b\n";
+    let region: Vec<Vec<f64>> = (0..5).flat_map(|i| (0..5).map(move |j| vec![1.0 + i as f64, 0.1 + 0.5 * j as f64])).collect();
+    let opts = SolveOptions { robust_seconds: 0.0, ..SolveOptions::default() };
+    for (src, inputs, rows) in [(recuperated, vec!["r_p"], &line), (RANKINE, vec!["P[2]", "T[3]"], &grid)] {
+        let m = compile(src, &CompileOptions::default());
+        let inputs: Vec<u32> = inputs.iter().map(|n| m.var(n).unwrap()).collect();
+        let one = table_on(1, &m, &inputs, rows);
+        assert!(one.iter().all(|s| s.converged));
+        for n in [2, 3, 8] {
+            assert!(bits(&one) == bits(&table_on(n, &m, &inputs, rows)), "{n} threads");
+        }
+    }
+    let m = compile(half, &CompileOptions::default());
+    let inputs = [m.var("a").unwrap(), m.var("b").unwrap()];
+    let solve = |n: usize| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| parametric(&m, &inputs, &region, &opts, None).unwrap());
+    let one = solve(1);
+    for (r, s) in region.iter().zip(&one) {
+        assert_eq!(s.converged, r[0] * r[0] >= 4.0 * r[1], "{r:?}: {}", s.message);
+    }
+    assert!(bits(&one) == bits(&solve(4)));
+}
+
+/// Blocks that no input changes are solved once: same values, residuals and
+/// warnings as a whole solve, and only for the inputs they were solved for.
+#[test]
+fn blocks_common_to_all_rows() {
+    use dfcore::solver::{initial_values, solve_common, solve_with_common, Plan};
+    let src = "Function check(x)\n  If x > 3 Then\n    Call Warning('large value')\n  EndIf\n  check := 2*x\nEnd\n\
+               a = 1\nb = 4\nc = check(b)\nx + y = b\nx*y = 3\nz = a*x + c\nw^3 + w = z\nv = check(w + 4)\n$Guess x = 5\n";
+    let m = compile(src, &CompileOptions::default());
+    assert!(!m.has_errors(), "{:?}", m.diagnostics);
+    let a = m.var("a").unwrap();
+    let opts = SolveOptions::default();
+    let plan = Plan::with_inactive(&m, &[a], &constant_eqs_of(&m, a));
+    let x0 = initial_values(&m, &opts);
+    let common = solve_common(&m, &plan, &[a], &x0, &opts);
+    assert_eq!(common.len(), 3, "b, c and the block of x and y");
+    for v in [1.0, 2.5, -7.0] {
+        let run = |c| {
+            let mut x = x0.clone();
+            x[a as usize] = v;
+            solve_with_common(&m, &plan, c, &mut x, &opts)
+        };
+        let (part, whole) = (run(Some(&common)), run(None));
+        assert!(part.converged && whole.converged);
+        assert_eq!((&part.x, &part.known, &part.message), (&whole.x, &whole.known, &whole.message));
+        assert_eq!(part.residuals.iter().map(|r| r.to_bits()).collect::<Vec<_>>(), whole.residuals.iter().map(|r| r.to_bits()).collect::<Vec<_>>());
+        assert_eq!(part.blocks.len(), whole.blocks.len());
+        assert_eq!(part.message.matches("large value").count(), 1, "{}", part.message);
+    }
+    // a block that fails is left to each evaluation
+    let m = compile("a = 1\nb = -1\nc = sqrt(b)\nd = a + 1\n", &CompileOptions::default());
+    let a = m.var("a").unwrap();
+    let plan = Plan::with_inactive(&m, &[a], &constant_eqs_of(&m, a));
+    let x0 = initial_values(&m, &opts);
+    let common = solve_common(&m, &plan, &[a], &x0, &opts);
+    let mut x = x0.clone();
+    let s = solve_with_common(&m, &plan, Some(&common), &mut x, &opts);
+    assert!(!s.converged && s.message.contains("did not converge") && !s.known[m.var("c").unwrap() as usize]);
+}
+
+/// The property library gives the same values, to the last bit, when many
+/// threads use it at once, whatever each of them computed before.
+#[test]
+fn property_calls_are_safe_to_run_concurrently() {
+    use dfcore::props::{backend::props, Key};
+    let fluids = ["Water", "CarbonDioxide", "R134a", "Air", "Ammonia", "IF97::Water"];
+    let jobs: Vec<(&str, f64, f64)> = fluids.iter().flat_map(|f| (0..40).map(move |i| (*f, 310.0 + 7.0 * (i % 20) as f64, if i < 20 { 2e5 } else { 9e6 }))).collect();
+    let eval = |(f, t, p): (&str, f64, f64)| -> Vec<Result<u64, String>> {
+        let h = props(f, Key::H, &[Key::T, Key::P], &[t, p], None);
+        let s = h.clone().and_then(|h| props(f, Key::S, &[Key::P, Key::H], &[p, h], None));
+        let back = s.clone().and_then(|s| props(f, Key::T, &[Key::P, Key::S], &[p, s], None));
+        [h, s, back].map(|r| r.map(f64::to_bits)).to_vec()
+    };
+    let one: Vec<_> = jobs.iter().map(|j| eval(*j)).collect();
+    assert!(one.iter().filter(|r| r.iter().all(|v| v.is_ok())).count() > jobs.len() * 9 / 10);
+    std::thread::scope(|s| {
+        for k in 0..8 {
+            let (jobs, one) = (&jobs, &one);
+            s.spawn(move || {
+                for i in 0..jobs.len() {
+                    let i = (i * (2 * k + 1) * 7 + 31 * k) % jobs.len();
+                    assert_eq!(eval(jobs[i]), one[i], "{:?}", jobs[i]);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn goal_seek_turbine_exit_quality() {
     let m = compile(RANKINE, &CompileOptions::default());

@@ -547,6 +547,11 @@ fn header(c: &Column) -> String {
     }
 }
 
+/// Values of a column on an axis (or in a stack) in `unit`.
+fn in_unit(inp: &PlotInputs, c: &Column, unit: &str) -> Vec<f64> {
+    c.values.iter().map(|x| crate::studies_ui::to_shared(&inp.analysis.model, *x, &c.unit, unit)).collect()
+}
+
 fn user_or(user: &str, auto: &str) -> Vec<Lbl> {
     let s = if user.is_empty() { auto } else { user };
     owned(&varname::label_segs(s))
@@ -626,7 +631,7 @@ struct Table {
 
 fn bar_table(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> Table {
     let ch = &def.ch;
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units);
     match ch.data {
         DataMode::Values => {
             let cats: Vec<String> = ch.items.iter().map(|i| i.label.clone()).collect();
@@ -667,7 +672,7 @@ fn bar_table(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> Table {
                     unit = c.unit.clone();
                 }
                 series.push((if s.label.is_empty() { header(c) } else { s.label.clone() }, s.color, s.alpha));
-                vals.push(c.values.clone());
+                vals.push(in_unit(inp, c, &unit));
             }
             let item_colors = (0..cats.len()).map(|i| (st.cat_color(i, cats.len()), 1.0)).collect();
             Table { cats, series, vals, unit, item_colors }
@@ -812,7 +817,7 @@ fn value_text(horizontal: bool, mid: f64, lo: f64, hi: f64, v: f64, pos: LabelPo
 
 fn waterfall_spec(def: &PlotDef, inp: &PlotInputs) -> PlotSpec {
     let o = &def.ch.waterfall;
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units);
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, ..Default::default() };
     let mut unit = String::new();
     let mut run = 0.0f64;
@@ -919,7 +924,7 @@ fn pie_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, frameless: true, ..Default::default() };
     let (labels, vals, colors, explode, unit): (Vec<String>, Vec<f64>, Vec<([u8; 3], f32)>, Vec<f32>, String) = match def.ch.data {
         DataMode::Values => {
-            let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+            let scope = Scope::new(inp.analysis, inp.display_units);
             let mut unit = String::new();
             let vals = def
                 .ch
@@ -1063,7 +1068,10 @@ fn scatter_spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
         s.line = LineKind::Solid;
         spec.series.push(s);
     }
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let mut scope = Scope::new(inp.analysis, inp.display_units);
+    if let Some(u) = cc.and_then(|c| inp.analysis.model.parse_unit(&c.unit).ok()) {
+        scope = scope.axis(&u);
+    }
     let lim = |s: &str| if s.trim().is_empty() { None } else { scope.eval(s).ok().map(|r| r.0).filter(|v| v.is_finite()) };
     let cvals: Vec<f64> = cc.map(|c| c.values.clone()).unwrap_or_default();
     let (mut lo, mut hi) = cvals.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
@@ -1163,6 +1171,10 @@ fn bin_edges(all: &[f64], o: &DistOpts) -> Vec<f64> {
             let mut e = vec![a];
             while *e.last().unwrap() < hi {
                 let next = e.last().unwrap() + w;
+                if next <= *e.last().unwrap() {
+                    // the width is below the resolution of the values
+                    break;
+                }
                 e.push(next);
             }
             return e;
@@ -1196,7 +1208,7 @@ fn dist_data(def: &PlotDef, inp: &PlotInputs) -> (Vec<(String, [u8; 3], f32, Vec
             if unit.is_empty() {
                 unit = c.unit.clone();
             }
-            out.push((if s.label.is_empty() { c.name.clone() } else { s.label.clone() }, s.color, s.alpha, c.values.clone()));
+            out.push((if s.label.is_empty() { c.name.clone() } else { s.label.clone() }, s.color, s.alpha, in_unit(inp, c, &unit)));
         }
     }
     (out, unit)
@@ -1579,8 +1591,16 @@ fn band(tri: [[f64; 3]; 3], lo: f64, hi: f64) -> Vec<[f64; 2]> {
     p.into_iter().map(|q| [q[0], q[1]]).collect()
 }
 
-/// Segments of the level line z = l through a triangle.
+/// Segments of the level line z = l through a triangle. A side that lies on
+/// the level (z constant along a row of the grid) belongs to the triangle
+/// above it, so that the two sharing the side do not both draw it.
 fn iso(tri: [[f64; 3]; 3], l: f64) -> Option<[[f64; 2]; 2]> {
+    for i in 0..3 {
+        let (a, b, c) = (tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]);
+        if a[2] == l && b[2] == l {
+            return (c[2] > l).then_some([[a[0], a[1]], [b[0], b[1]]]);
+        }
+    }
     let mut pts = Vec::new();
     for i in 0..3 {
         let (a, b) = (tri[i], tri[(i + 1) % 3]);
@@ -1594,7 +1614,11 @@ fn iso(tri: [[f64; 3]; 3], l: f64) -> Option<[[f64; 2]; 2]> {
 
 /// Join segments that share ends into polylines.
 fn join(segs: Vec<[[f64; 2]; 2]>) -> Vec<Vec<[f64; 2]>> {
-    let key = |p: [f64; 2]| ((p[0] * 1e9).round() as i64, (p[1] * 1e9).round() as i64);
+    // ends agree to 1e-9 of the size of the coordinates (a pressure axis in
+    // Pa and a mole fraction alike)
+    let size = |k: usize| segs.iter().flatten().map(|p| p[k].abs()).fold(0.0, f64::max).max(1e-300);
+    let (sx, sy) = (1e9 / size(0), 1e9 / size(1));
+    let key = |p: [f64; 2]| ((p[0] * sx).round() as i64, (p[1] * sy).round() as i64);
     let mut used = vec![false; segs.len()];
     let mut by: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
     for (i, s) in segs.iter().enumerate() {
@@ -1936,7 +1960,7 @@ fn items_ui(ui: &mut egui::Ui, def: &mut PlotDef, scope: &Scope, st: &PlotStyle,
 
 /// Side panel of the chart types of this module and the others built on it.
 pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs, st: &PlotStyle) {
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units);
     match def.kind {
         PlotKind::Bar => {
             ui.horizontal(|ui| {
@@ -2343,6 +2367,67 @@ mod tests {
         let (fx, _, fz) = refine(&g.0, &g.1, &g.2, 2);
         assert_eq!(fx.len(), 3);
         assert!((fz[1][1] - 2.5).abs() < 1e-12);
+    }
+
+    /// z constant along the rows of the grid, at a level: the line lies on
+    /// the sides of the triangles.
+    #[test]
+    fn level_on_grid_line() {
+        let (lo, hi) = ([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 1.0]], [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 2.0, 2.0]]);
+        assert_eq!(iso(lo, 1.0), None);
+        assert_eq!(iso(hi, 1.0), Some([[0.0, 1.0], [1.0, 1.0]]));
+        assert_eq!(iso([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]], 1.0), None, "drawn once, by the triangle above");
+    }
+
+    #[test]
+    fn joins_large_and_small_coordinates() {
+        for k in [1e-12, 1.0, 1e7, 1e12] {
+            // the shared end differs in the last digits, as interpolated from either side
+            let s = vec![[[1.0 * k, 0.1], [2.0 * k, 0.2]], [[2.0 * k * (1.0 + 4e-16), 0.2], [3.0 * k, 0.3]], [[5.0 * k, 0.1], [6.0 * k, 0.1]]];
+            assert_eq!(join(s).len(), 2, "{k}");
+        }
+    }
+
+    #[test]
+    fn bins_narrower_than_the_resolution() {
+        let o = DistOpts { bins: BinRule::Width, bin_width: 0.0, ..Default::default() };
+        assert!(bin_edges(&[300.0, 300.0 + 6e-14], &o).len() < 10);
+    }
+
+    /// Powers shown in kW and MW in one chart are drawn in one unit.
+    #[test]
+    fn mixed_units_share_the_scale() {
+        let a = crate::analysis::run(crate::analysis::Request {
+            gen: 1,
+            text: "W_1 = 500 [kW]\nW_2 = 2 [MW]\nP[1] = 1 [bar]\nP[2] = 500 [kPa]\nT_1 = 300 [K]\nT_2 = 77 [C]\nm_dot = 7200 [kg/h]\n".into(),
+            opts: Default::default(),
+            solve: true,
+            solve_opts: Default::default(),
+            warm: None,
+            fallback: None,
+            init: Default::default(),
+        });
+        let (tables, studies, du) = (Vec::new(), crate::studies_ui::StudiesUi::default(), Default::default());
+        let inp = PlotInputs { analysis: &a, tables: &tables, studies: &studies, display_units: &du, unit_prefs: None, script: "", cycle: None };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9 * b.abs(), "{a} != {b}");
+        // terms of an expression
+        let s = Scope::new(&a, &du);
+        near(s.num("W_1 + W_2"), 2500.0);
+        near(s.num("T_2 - T_1"), 50.15);
+        near(s.num("P[2]/P[1]"), 5.0);
+        // a value typed for an axis is read in the unit of the axis
+        near(Scope::new(&a, &du).axis(&dfcore::units::Unit::si(dfcore::units::Dim::MASS_FLOW)).num("m_dot"), 2.0);
+        // items of a chart
+        let mut def = PlotDef::new("p".into(), PlotKind::Pie);
+        def.ch.data = DataMode::Values;
+        def.ch.items = vec![Item::new("a", "W_1"), Item::new("b", "W_2")];
+        let sp = pie_spec(&def, &inp, &PlotStyle::default());
+        assert!(sp.patches[1].tip.contains("80.0 %") && sp.patches[1].tip.contains("2000"), "{}", sp.patches[1].tip);
+        // elements of an array
+        let cols = crate::plots::columns(crate::plots::Source::Arrays, 0, &inp);
+        let p = find(&cols, "P").unwrap();
+        assert_eq!(p.unit, "bar");
+        near(p.values[1], 5.0);
     }
 
     #[test]
