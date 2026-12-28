@@ -10,6 +10,10 @@ license.workspace = true
 name = "dfstudio"
 path = "src/main.rs"
 
+[features]
+# input/output benchmark (src/bench_io.rs): counts memory, tests only
+bench-io = []
+
 [dependencies]
 dfcore.workspace = true
 serde.workspace = true
@@ -24,8 +28,6 @@ rfd = "0.15"
 resvg = { version = "0.45", default-features = false, features = ["text"] }
 png = "0.17"
 ttf-parser = "0.25"
-# PDF content streams (FlateDecode)
-miniz_oxide = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rust_xlsxwriter = { version = "0.105", default-features = false }
 
@@ -35,3 +37,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+# reading back the streams of a PDF
+flate2.workspace = true

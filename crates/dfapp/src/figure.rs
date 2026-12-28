@@ -250,18 +250,16 @@ pub fn text_outline(at: [f32; 2], rot: bool, runs: &[Run], family: Family, bold:
     out
 }
 
-/// SVG path data of an outline.
-fn svg_path_data(cmds: &[Cmd]) -> String {
-    let mut d = String::new();
+/// SVG path data of an outline, appended to `d`.
+fn svg_path_data(d: &mut String, cmds: &[Cmd]) {
     for c in cmds {
         let _ = match c {
-            Cmd::M(p) => write!(d, "M{:.2} {:.2}", p[0], p[1]),
-            Cmd::L(p) => write!(d, "L{:.2} {:.2}", p[0], p[1]),
-            Cmd::Q(c, p) => write!(d, "Q{:.2} {:.2} {:.2} {:.2}", c[0], c[1], p[0], p[1]),
+            Cmd::M(p) => write!(d, "M{} {}", f2(p[0]), f2(p[1])),
+            Cmd::L(p) => write!(d, "L{} {}", f2(p[0]), f2(p[1])),
+            Cmd::Q(c, p) => write!(d, "Q{} {} {} {}", f2(c[0]), f2(c[1]), f2(p[0]), f2(p[1])),
             Cmd::Z => write!(d, "Z"),
         };
     }
-    d
 }
 
 /// Font database of the rasteriser: the bundled fonts only, so a PNG looks
@@ -278,6 +276,51 @@ fn fontdb() -> Arc<resvg::usvg::fontdb::Database> {
         Arc::new(db)
     })
     .clone()
+}
+
+// ------------------------------------------------------------------ numbers
+
+/// A coordinate written with `D` decimals, the same text as `{:.D}`. The
+/// files hold one for every point and glyph: this skips the general
+/// formatter. A single has 24 significant bits, so its product with 100 or
+/// 1000 is exact as a double, and the one rounding is that of the formatter
+/// (half to even).
+pub(crate) struct Dec<const D: u32>(pub f32);
+
+pub(crate) fn f2(v: f32) -> Dec<2> {
+    Dec(v)
+}
+pub(crate) fn f3(v: f32) -> Dec<3> {
+    Dec(v)
+}
+
+impl<const D: u32> std::fmt::Display for Dec<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        const { assert!(D >= 1 && D <= 3) };
+        let v = self.0;
+        if !(v.abs() < 1e9) {
+            return write!(f, "{v:.*}", D as usize);
+        }
+        let mut n = (v.abs() as f64 * 10f64.powi(D as i32)).round_ties_even() as u64;
+        let mut b = [0u8; 16];
+        let mut i = b.len();
+        let mut k = 0;
+        while n > 0 || k <= D {
+            i -= 1;
+            b[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            k += 1;
+            if k == D {
+                i -= 1;
+                b[i] = b'.';
+            }
+        }
+        if v.is_sign_negative() {
+            i -= 1;
+            b[i] = b'-';
+        }
+        f.write_str(std::str::from_utf8(&b[i..]).unwrap_or_default())
+    }
 }
 
 // ------------------------------------------------------------------ building
@@ -499,28 +542,25 @@ fn svg_paint(s: &mut String, stroke: &Option<Stroke>, fill: &Option<Rgb>) {
 
 /// The figure as an SVG document (sizes in points).
 pub fn to_svg(fig: &Figure) -> String {
-    svg_doc(fig, fig.svg_text)
+    svg_doc(fig, fig.svg_text, fig.bg)
 }
 
-fn svg_doc(fig: &Figure, editable: bool) -> String {
+fn svg_doc(fig: &Figure, editable: bool, bg: Option<Rgb>) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     let _ = writeln!(s, "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{:.2}pt\" height=\"{:.2}pt\" viewBox=\"0 0 {:.2} {:.2}\">", fig.w, fig.h, fig.w, fig.h);
     let _ = writeln!(s, "<!-- DeltaF Studio -->");
-    if let Some(bg) = fig.bg {
+    if let Some(bg) = bg {
         let _ = writeln!(s, "<rect x=\"0\" y=\"0\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\"/>", fig.w, fig.h, hex(bg));
     }
     for p in &fig.prims {
         match p {
             Prim::Path { pts, closed, stroke, fill, alpha } => {
-                let mut d = String::new();
+                s.push_str("<path d=\"");
                 for (i, q) in pts.iter().enumerate() {
-                    let _ = write!(d, "{}{:.2} {:.2}", if i == 0 { "M" } else { " L" }, q[0], q[1]);
+                    let _ = write!(s, "{}{} {}", if i == 0 { "M" } else { " L" }, f2(q[0]), f2(q[1]));
                 }
-                if *closed {
-                    d.push_str(" Z");
-                }
-                let _ = write!(s, "<path d=\"{d}\"");
+                s.push_str(if *closed { " Z\"" } else { "\"" });
                 if *alpha < 1.0 {
                     let _ = write!(s, " opacity=\"{alpha:.3}\"");
                 }
@@ -528,7 +568,7 @@ fn svg_doc(fig: &Figure, editable: bool) -> String {
                 s.push_str("/>\n");
             }
             Prim::Circle { c, r, stroke, fill, alpha } => {
-                let _ = write!(s, "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.3}\"", c[0], c[1], r);
+                let _ = write!(s, "<circle cx=\"{}\" cy=\"{}\" r=\"{}\"", f2(c[0]), f2(c[1]), f3(*r));
                 if *alpha < 1.0 {
                     let _ = write!(s, " opacity=\"{alpha:.3}\"");
                 }
@@ -536,7 +576,9 @@ fn svg_doc(fig: &Figure, editable: bool) -> String {
                 s.push_str("/>\n");
             }
             Prim::Text { at, rot, runs, family, bold, color } if !editable => {
-                let _ = writeln!(s, "<path d=\"{}\" fill=\"{}\"/>", svg_path_data(&text_outline(*at, *rot, runs, *family, *bold)), hex(*color));
+                s.push_str("<path d=\"");
+                svg_path_data(&mut s, &text_outline(*at, *rot, runs, *family, *bold));
+                let _ = writeln!(s, "\" fill=\"{}\"/>", hex(*color));
             }
             Prim::Text { at, rot, runs, family, bold, color } => {
                 let _ = write!(
@@ -570,23 +612,27 @@ pub struct Raster {
 }
 
 pub fn rasterize(fig: &Figure, px_per_pt: f32) -> Option<Raster> {
-    let svg = svg_doc(fig, false);
+    // the background is filled below, faster than as a shape
+    let svg = svg_doc(fig, false, None);
     let opt = resvg::usvg::Options { fontdb: fontdb(), ..Default::default() };
     let tree = resvg::usvg::Tree::from_str(&svg, &opt).ok()?;
+    drop(svg);
     let (w, h) = (((fig.w * px_per_pt).round() as u32).max(1), ((fig.h * px_per_pt).round() as u32).max(1));
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h)?;
+    if let Some([r, g, b]) = fig.bg {
+        pm.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, 255));
+    }
     // usvg sizes the document in CSS pixels (1 pt = 4/3 px): scale from its size
     let (sx, sy) = (w as f32 / tree.size().width(), h as f32 / tree.size().height());
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(sx, sy), &mut pm.as_mut());
-    let rgba = pm
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
-    Some(Raster { width: w, height: h, rgba })
+    if fig.bg.is_none() {
+        // straight alpha, in place (nothing to do on an opaque background)
+        for i in 0..pm.pixels().len() {
+            let c = pm.pixels()[i].demultiply();
+            pm.data_mut()[4 * i..4 * i + 4].copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+    }
+    Some(Raster { width: w, height: h, rgba: pm.take() })
 }
 
 /// PNG at `dpi`, with the resolution stored so the image is placed at its
@@ -596,37 +642,127 @@ pub fn to_png(fig: &Figure, dpi: f32) -> Result<Vec<u8>, String> {
     png_bytes(&r, dpi)
 }
 
+/// Rows of an image are encoded in bands of about this many bytes, on all
+/// cores.
+const BAND: usize = dfcore::deflate::BAND;
+
 pub fn png_bytes(r: &Raster, dpi: f32) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, r.width, r.height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let ppm = (dpi / 0.0254).round() as u32;
-        enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
-        let mut w = enc.write_header().map_err(|e| e.to_string())?;
-        w.write_image_data(&r.rgba).map_err(|e| e.to_string())?;
+    let err = |e: png::EncodingError| e.to_string();
+    let z = zlib_rows(&r.rgba, r.width as usize * 4);
+    let mut out = Vec::with_capacity(z.len() + 256);
+    let mut enc = png::Encoder::new(&mut out, r.width, r.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let ppm = (dpi / 0.0254).round() as u32;
+    enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
+    let mut w = enc.write_header().map_err(err)?;
+    for c in z.chunks(1 << 30) {
+        w.write_chunk(png::chunk::IDAT, c).map_err(err)?;
     }
+    w.finish().map_err(err)?;
     Ok(out)
+}
+
+/// The rows of an image as the zlib stream of a PNG, unfiltered (what
+/// compresses line art best).
+fn zlib_rows(data: &[u8], stride: usize) -> Vec<u8> {
+    let bands: Vec<&[u8]> = data.chunks(stride * (BAND / stride).max(1)).collect();
+    dfcore::deflate::zlib_bands(&bands, |b| {
+        let mut raw = Vec::with_capacity(b.len() + b.len() / stride);
+        for row in b.chunks(stride) {
+            raw.push(0); // filter type: none
+            raw.extend_from_slice(row);
+        }
+        raw.into()
+    })
+}
+
+/// Rows `y0..y0 + h` of a raster as an opaque image, composed on white.
+struct Rows<'a> {
+    r: &'a Raster,
+    y0: u32,
+    h: u32,
+}
+
+impl image::GenericImageView for Rows<'_> {
+    type Pixel = image::Rgb<u8>;
+    fn dimensions(&self) -> (u32, u32) {
+        (self.r.width, self.h)
+    }
+    fn get_pixel(&self, x: u32, y: u32) -> image::Rgb<u8> {
+        let i = ((self.y0 + y) as usize * self.r.width as usize + x as usize) * 4;
+        let p = &self.r.rgba[i..i + 4];
+        if p[3] == 255 {
+            return image::Rgb([p[0], p[1], p[2]]);
+        }
+        let a = p[3] as u32;
+        let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
+        image::Rgb([mix(p[0]), mix(p[1]), mix(p[2])])
+    }
 }
 
 /// JPEG at `dpi` (quality 95); transparency is composed on white.
 pub fn to_jpeg(fig: &Figure, dpi: f32) -> Result<Vec<u8>, String> {
     let r = rasterize(fig, dpi / 72.0).ok_or("could not rasterise the figure")?;
-    let rgb: Vec<u8> = r
-        .rgba
-        .chunks_exact(4)
-        .flat_map(|p| {
-            let a = p[3] as u32;
-            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
-            [mix(p[0]), mix(p[1]), mix(p[2])]
-        })
-        .collect();
-    let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
-    enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(dpi.round().clamp(1.0, 65535.0) as u16));
-    enc.encode(&rgb, r.width, r.height, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+    jpeg_bytes(&r, dpi)
+}
+
+/// The image is encoded in bands on all cores, each as a JPEG of its own,
+/// and their data joined into one scan with a restart marker between bands
+/// (ITU-T T.81, B.2.1 and F.1.2.1): the pixels are those of a single pass.
+fn jpeg_bytes(r: &Raster, dpi: f32) -> Result<Vec<u8>, String> {
+    let encode = |y0: u32, h: u32| -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+        enc.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(dpi.round().clamp(1.0, 65535.0) as u16));
+        enc.encode_image(&Rows { r, y0, h }).map_err(|e| e.to_string())?;
+        Ok(out)
+    };
+    // bands of whole 8 x 8 blocks; the restart interval counts blocks in 16 bits
+    let across = (r.width as usize).div_ceil(8);
+    let rows = (BAND / 4 / 64 / across).clamp(1, (65535 / across).max(1));
+    let band = rows as u32 * 8;
+    if r.height <= band || r.height > 65535 || r.width > 65535 {
+        return encode(0, r.height);
+    }
+    let starts: Vec<u32> = (0..r.height).step_by(band as usize).collect();
+    let parts = dfcore::par::map(&starts, |&y| encode(y, band.min(r.height - y)));
+    let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for (i, p) in parts.iter().enumerate() {
+        let (sof, sos, data) = jpeg_layout(p).ok_or("could not encode the figure")?;
+        if i == 0 {
+            // the headers of the first band, with the height of the image
+            // and the restart interval
+            let at = out.len();
+            out.extend_from_slice(&p[..sos]);
+            out[at + sof + 5..at + sof + 7].copy_from_slice(&(r.height as u16).to_be_bytes());
+            out.extend_from_slice(&[0xFF, 0xDD, 0, 4]);
+            out.extend_from_slice(&((across * rows) as u16).to_be_bytes());
+            out.extend_from_slice(&p[sos..data]);
+        } else {
+            out.extend_from_slice(&[0xFF, 0xD0 + ((i - 1) % 8) as u8]);
+        }
+        out.extend_from_slice(&p[data..p.len() - 2]);
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
     Ok(out)
+}
+
+/// Offsets of the frame header (SOF0) and scan header (SOS) markers of a
+/// baseline JPEG, and of the data that follows them up to the end marker.
+fn jpeg_layout(b: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut i = 2;
+    let mut sof = None;
+    loop {
+        let (m, n) = (*b.get(i + 1)?, u16::from_be_bytes([*b.get(i + 2)?, *b.get(i + 3)?]) as usize);
+        match m {
+            0xC0 => sof = Some(i),
+            0xDA => return (b.ends_with(&[0xFF, 0xD9]) && i + 4 + n <= b.len()).then_some((sof?, i, i + 2 + n)),
+            _ => {}
+        }
+        i += 2 + n;
+    }
 }
 
 // ------------------------------------------------------------------ PDF
@@ -651,9 +787,10 @@ fn blend(c: Rgb, bg: Option<Rgb>, alpha: f32) -> Rgb {
 /// Draw the figure on a PDF page with its top-left corner at `origin`,
 /// scaled by `scale` (used to place figures in reports).
 pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], scale: f32) {
-    let tf = |p: [f32; 2]| [origin[0] + p[0] * scale, page.flip(origin[1] + p[1] * scale)];
+    let page_h = page.flip(0.0);
+    let tf = |p: [f32; 2]| [origin[0] + p[0] * scale, page_h - (origin[1] + p[1] * scale)];
     let col = |c: Rgb| format!("{:.3} {:.3} {:.3}", c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
-    let mut ops = String::new();
+    let ops = page.ops_mut();
     if let Some(bg) = fig.bg {
         let (a, b) = (tf([0.0, fig.h]), tf([fig.w, 0.0]));
         let _ = writeln!(ops, "{} rg {:.2} {:.2} {:.2} {:.2} re f", col(bg), a[0], a[1], b[0] - a[0], b[1] - a[1]);
@@ -676,14 +813,14 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
                     uses_alpha = true;
                 }
                 if let Some(st) = stroke {
-                    stroke_ops(&mut ops, st);
+                    stroke_ops(ops, st);
                 }
                 if let Some(f) = fill {
                     let _ = write!(ops, "{} rg ", col(*f));
                 }
                 for (i, q) in pts.iter().enumerate() {
                     let q = tf(*q);
-                    let _ = write!(ops, "{:.2} {:.2} {} ", q[0], q[1], if i == 0 { "m" } else { "l" });
+                    let _ = write!(ops, "{} {} {} ", f2(q[0]), f2(q[1]), if i == 0 { "m" } else { "l" });
                 }
                 let op = match (stroke.is_some(), fill.is_some(), *closed) {
                     (true, true, _) => "b",
@@ -703,35 +840,24 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
                     uses_alpha = true;
                 }
                 if let Some(st) = stroke {
-                    stroke_ops(&mut ops, st);
+                    stroke_ops(ops, st);
                 }
                 if let Some(f) = fill {
                     let _ = write!(ops, "{} rg ", col(*f));
                 }
                 let _ = write!(
                     ops,
-                    "{:.2} {y:.2} m {:.2} {:.2} {:.2} {:.2} {x:.2} {:.2} c {:.2} {:.2} {:.2} {:.2} {:.2} {y:.2} c {:.2} {:.2} {:.2} {:.2} {x:.2} {:.2} c {:.2} {:.2} {:.2} {:.2} {:.2} {y:.2} c ",
-                    x + r,
-                    x + r,
-                    y + k,
-                    x + k,
-                    y + r,
-                    y + r,
-                    x - k,
-                    y + r,
-                    x - r,
-                    y + k,
-                    x - r,
-                    x - r,
-                    y - k,
-                    x - k,
-                    y - r,
-                    y - r,
-                    x + k,
-                    y - r,
-                    x + r,
-                    y - k,
-                    x + r
+                    "{x1} {y0} m {x1} {yp} {xp} {y1} {x0} {y1} c {xm} {y1} {x2} {yp} {x2} {y0} c {x2} {ym} {xm} {y2} {x0} {y2} c {xp} {y2} {x1} {ym} {x1} {y0} c ",
+                    x0 = f2(x),
+                    x1 = f2(x + r),
+                    x2 = f2(x - r),
+                    xp = f2(x + k),
+                    xm = f2(x - k),
+                    y0 = f2(y),
+                    y1 = f2(y + r),
+                    y2 = f2(y - r),
+                    yp = f2(y + k),
+                    ym = f2(y - k),
                 );
                 let op = match (stroke.is_some(), fill.is_some()) {
                     (true, true) => "b",
@@ -759,12 +885,12 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
                     match c {
                         Cmd::M(p) => {
                             let q = tf(p);
-                            let _ = write!(ops, "{:.2} {:.2} m ", q[0], q[1]);
+                            let _ = write!(ops, "{} {} m ", f2(q[0]), f2(q[1]));
                             (cur, start) = (q, q);
                         }
                         Cmd::L(p) => {
                             let q = tf(p);
-                            let _ = write!(ops, "{:.2} {:.2} l ", q[0], q[1]);
+                            let _ = write!(ops, "{} {} l ", f2(q[0]), f2(q[1]));
                             cur = q;
                         }
                         Cmd::Q(c, p) => {
@@ -772,7 +898,7 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
                             let (c, q) = (tf(c), tf(p));
                             let c1 = [cur[0] + 2.0 / 3.0 * (c[0] - cur[0]), cur[1] + 2.0 / 3.0 * (c[1] - cur[1])];
                             let c2 = [q[0] + 2.0 / 3.0 * (c[0] - q[0]), q[1] + 2.0 / 3.0 * (c[1] - q[1])];
-                            let _ = write!(ops, "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c ", c1[0], c1[1], c2[0], c2[1], q[0], q[1]);
+                            let _ = write!(ops, "{} {} {} {} {} {} c ", f2(c1[0]), f2(c1[1]), f2(c2[0]), f2(c2[1]), f2(q[0]), f2(q[1]));
                             cur = q;
                         }
                         Cmd::Z => {
@@ -806,21 +932,18 @@ pub fn draw_pdf(fig: &Figure, page: &mut crate::pdf::Page, origin: [f32; 2], sca
                         let sym = crate::pdf::is_symbol(ch);
                         symbol |= sym;
                         if sym != chunk_sym {
-                            flush(&mut ops, &mut chunk, chunk_sym, &mut u);
+                            flush(ops, &mut chunk, chunk_sym, &mut u);
                             chunk_sym = sym;
                         }
                         chunk.push(ch);
                     }
-                    flush(&mut ops, &mut chunk, chunk_sym, &mut u);
+                    flush(ops, &mut chunk, chunk_sym, &mut u);
                 }
                 ops.push_str("ET Q\n");
             }
         }
     }
-    page.raw(&ops, symbol);
-    if uses_alpha {
-        page.use_alpha();
-    }
+    page.uses(symbol, uses_alpha);
 }
 
 // ------------------------------------------------------------------ EMF
@@ -1168,6 +1291,76 @@ pub fn encode(fig: &Figure, format: Format, dpi: f32, title: &str) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Numbers written the short way read as the standard formatter writes
+    /// them: ties, signs, carries, and values it is not made for.
+    #[test]
+    fn numbers_as_the_standard_formatter() {
+        let check = |v: f32| {
+            assert_eq!(f2(v).to_string(), format!("{v:.2}"), "{v:e}");
+            assert_eq!(f3(v).to_string(), format!("{v:.3}"), "{v:e}");
+        };
+        for v in [0.0, -0.0, 0.004, -0.004, 0.005, 0.125, 0.375, -0.125, 0.0625, 0.9995, 9.995, 99.995, 1e9, 9.999e8, 1e20, f32::MAX, f32::MIN_POSITIVE] {
+            check(v);
+            check(-v);
+        }
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            check(v);
+        }
+        // exact ties
+        for k in -4000..4000 {
+            check(k as f32 / 16.0);
+        }
+        // every kind of bit pattern, and the range of coordinates
+        let mut x = 1u32;
+        for _ in 0..200_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            check(f32::from_bits(x));
+            check((x >> 8) as f32 / 16_777_216.0 * 2000.0 - 500.0);
+        }
+    }
+
+    /// A raster of noise and flat areas, with some transparency.
+    fn test_raster(width: u32, height: u32, alpha: bool) -> Raster {
+        let mut x = 7u32;
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for _ in 0..width {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let c = if y / 50 % 2 == 0 { x.to_be_bytes() } else { [200, 30, 90, 255] };
+                rgba.extend([c[0], c[1], c[2], if alpha { c[3] } else { 255 }]);
+            }
+        }
+        Raster { width, height, rgba }
+    }
+
+    /// PNG data packed in bands reads back as the same pixels.
+    #[test]
+    fn png_pixels_are_kept() {
+        for (w, h) in [(1, 1), (3, 2), (700, 1500), (3000, 97), (400_000, 3)] {
+            let r = test_raster(w, h, true);
+            let b = png_bytes(&r, 600.0).unwrap();
+            let img = image::load_from_memory_with_format(&b, image::ImageFormat::Png).unwrap().into_rgba8();
+            assert_eq!(img.dimensions(), (w, h));
+            assert!(img.as_raw() == &r.rgba, "{w} x {h}");
+        }
+    }
+
+    /// A JPEG joined from bands has the pixels of one encoded in one pass.
+    #[test]
+    fn jpeg_pixels_are_those_of_one_pass() {
+        for (w, h, alpha) in [(1, 1, false), (17, 9, true), (700, 1501, true), (3000, 1000, false), (8, 60_000, false), (40_000, 40, false)] {
+            let r = test_raster(w, h, alpha);
+            let mut whole = Vec::new();
+            let mut e = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut whole, 95);
+            e.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(600));
+            e.encode_image(&Rows { r: &r, y0: 0, h }).unwrap();
+            let b = jpeg_bytes(&r, 600.0).unwrap();
+            let read = |b: &[u8]| image::load_from_memory_with_format(b, image::ImageFormat::Jpeg).unwrap().into_rgb8();
+            assert!(read(&b) == read(&whole), "{w} x {h}");
+            assert_eq!(b[..20], whole[..20], "same resolution header");
+        }
+    }
 
     fn sample() -> Figure {
         let mut f = Figure::new(200.0, 120.0, Family::Serif, Some([255, 255, 255]));

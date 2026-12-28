@@ -1039,6 +1039,19 @@ pub fn ua_pinch(pr: &[(f64, f64, f64)]) -> (f64, f64) {
 
 const TQ_TITLE: &str = "T-Q diagram (counter-flow)";
 
+/// The report of every component, in the order of [`component_order`], on
+/// all cores.
+///
+/// [`component_order`]: crate::cycle::component_order
+pub fn reports(d: &CycleDiagram, inp: &CycleInputs) -> Vec<Report> {
+    let units = dfcore::units::current_ctx();
+    dfcore::par::map(&crate::cycle::component_order(d), |(id, _, _)| {
+        // the custom units are those of the calling thread
+        let _units = units.as_ref().map(dfcore::units::enter_ctx);
+        report(d, inp, *id, d.path_diagram)
+    })
+}
+
 /// Compute the report of component `id`.
 pub fn report(d: &CycleDiagram, inp: &CycleInputs, id: u32, diag: PathDiagram) -> Report {
     let fm = Fmt { inp };

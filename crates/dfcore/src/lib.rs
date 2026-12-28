@@ -13,6 +13,7 @@
 pub mod ast;
 pub mod combustion;
 pub mod compile;
+pub mod deflate;
 pub mod dffile;
 pub mod diagrams;
 pub mod dims;
@@ -24,6 +25,7 @@ pub mod liquids;
 pub mod locale;
 pub mod lookup;
 pub mod mixtures;
+pub mod par;
 pub mod parser;
 pub mod props;
 pub mod solver;

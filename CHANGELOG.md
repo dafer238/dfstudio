@@ -22,6 +22,20 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 - The `solve_bench` example (`cargo run --release -p dfcore --example
   solve_bench -- model.df`) measures the time and memory of compiling and
   solving a model.
+- **Parametric tables keep their results** when the script, the columns or
+  the rows change, with a notice above the table and its plots that they are
+  out of date and why. The notice goes away when the equations and inputs are
+  again those the table was solved for.
+- **Faster export, reports and files**, with the same output: figures have
+  the same pixels and vector content as in 1.9.1, tables the same values.
+  JPEG and PNG images are encoded, PDF pages, attached files and project
+  sections compressed, and component results of a report computed on all
+  cores; component results are computed once per report instead of twice;
+  coordinates are written without the general number formatter; images need
+  about half the memory; looking for unsaved changes no longer copies the
+  project. PNG files are several times smaller. `cargo test --release -p
+  dfapp --features bench-io bench_io -- --nocapture` measures time and
+  memory of each operation.
 - **Parametric tables give the same results on any computer**: the rows a row
   starts from depended on the number of processor cores, which changed the
   last digits. They are now solved from coarse to fine, each from the
@@ -35,10 +49,6 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   rows without a solution are much faster.
 - **Large parametric tables no longer slow the window down**: only the rows
   in view are formatted on each frame (20 000 rows: 0.4 ms instead of 12 ms).
-- **Parametric tables keep their results** when the script, the columns or
-  the rows change, with a notice above the table and its plots that they are
-  out of date and why. The notice goes away when the equations and inputs are
-  again those the table was solved for.
 
 ### Fixed
 - **Results that depend on a block that failed** were computed from its
@@ -46,6 +56,21 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   and no time is spent iterating on them.
 - **Abort when the program ends** ("double free or corruption") if another
   thread was still calculating properties, or ending, at that moment.
+- **Projects that opened empty** after an optimisation whose first points
+  had no solution: the tables, plots, cycle diagram and studies were in the
+  file but could not be read. These files now open in full.
+- **A part of a project that cannot be read** (damaged, or written by a
+  newer version) no longer empties the others. The status line names it, and
+  Save asks for a new file instead of overwriting the original.
+- **Data of a newer version** in a project was announced as kept, but lost
+  on the next save.
+- **Letters in PDF reports**: Ñ, Á, Ü, ¿, ç, €, typographic quotes and
+  other characters of Western European languages were printed as `?`.
+- **`dfstudio --report`** solves with the files attached to the project or
+  next to it (`$Include`, lookup tables) and with its initial values.
+- **Saving a script** (`.dfs`, `.txt`) no longer risks losing it if the
+  program or the disk fails halfway: the old version stays until the new one
+  is complete.
 - **Parametric rows no longer use up each other's time limit**: a row waiting
   for a gradient computed in parallel could be given another row to solve
   meanwhile, whose time counted against its own limit and whose function
