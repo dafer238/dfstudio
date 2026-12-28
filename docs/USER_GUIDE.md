@@ -682,6 +682,19 @@ The **Analysis** tab has two sub-tabs.
   table selects one, and *+ New table*, *Name*, *Duplicate* and *Delete*
   manage them. Plots choose their table in *Table* (shown when there is
   more than one).
+  The results stay when the script or the table changes, and a notice above
+  the table (and above the plots that draw it) says that they are of an
+  earlier version of the model and why: the equations or the input columns
+  changed, the inputs changed in some rows, or an output added since is not
+  computed. Run the table to update them, or undo the change: the notice goes
+  away when the equations, the unit system, the files the script reads and
+  the inputs are again those the table was solved for. Comments, layout,
+  `$Guess`, `$Units` and the script's own value of an input column do not
+  matter. Only *Clear* and *full grid* delete results. They are kept in the
+  `.df` file and when the program is closed and opened again, and follow the
+  display units. A variable that sets a `Duplicate` or `Sum` range or an
+  array index cannot be an input: those are fixed when the script is
+  compiled.
 * **Optimization** holds goal seek and optimisation; the result of each
   is shown next to its own *Run* / *Optimise* button.
   * **Goal seek / parameter matching**: conditions `Y = value` or
@@ -755,7 +768,9 @@ solution, the optimisation history, or values typed as **expressions** of
 the solution's variables (`W_PT`, `W_comp_el - W_MC - W_AC`,
 `m[5]*(h[5] - h[6])`, with `+ - * / ^`, `abs sqrt exp ln log10 min max`
 and `pi`), evaluated in the display units; the panel shows each value as
-you type. Every chart is drawn on screen from the same description as the
+you type. Variables of one quantity are all taken in the unit of the first
+one (or in that of the axis or field they are typed for), so powers in kW
+and MW can be added or drawn together. Every chart is drawn on screen from the same description as the
 exported figure, so the journal presets (IEEE, Elsevier, ...), fonts, sizes
 and colours apply to it as to the other plots, and *Export* writes it as
 SVG, PDF, EMF, PNG, JPEG or a Python (matplotlib) script.

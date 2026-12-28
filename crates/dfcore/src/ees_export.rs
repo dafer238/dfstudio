@@ -768,6 +768,14 @@ impl<'a> Ctx<'a> {
         match e {
             Expr::Num { value, unit: Some(u), span } => match parse_unit(u) {
                 Ok(un) => {
+                    if let Some(a) = self.us.angle_unit(&un) {
+                        // in the angle unit of the model, without a label
+                        let v = if un.factor == a.factor { *value } else { un.convert(*value, &a) };
+                        let orig = self.src[span.start..span.end].trim().to_string();
+                        self.notes.push((stmt_end, format!("{orig} = {} {}", num(v), a.symbol)));
+                        self.replace(span.start, span.end, num(v));
+                        return;
+                    }
                     let target = if un.dim.is_none() { String::new() } else { self.us.unit_for(un.dim).symbol };
                     if !un.is_delta() && !target.is_empty() && un.symbol.trim().eq_ignore_ascii_case(&target) {
                         return; // already in model units: `[unit]` only labels it
@@ -1348,14 +1356,14 @@ fn used_vars(e: &Expr, out: &mut Vec<String>) {
 }
 
 /// Four-quadrant arc tangent for EES, which has none: written once at the
-/// top of the export when the script uses `atan2`. In radians, as `atan2`
-/// of DeltaF Studio in either angle mode (`deg`: EES `arctan` in degrees).
+/// top of the export when the script uses `atan2`. In the angle unit of the
+/// model, as `atan2` of DeltaF Studio and `arctan` of EES.
 fn atan2_helper(deg: bool) -> String {
-    let a = if deg { "arctan(y/x)*pi/180" } else { "arctan(y/x)" };
+    let (unit, half, right) = if deg { ("degrees", "180", "90") } else { ("radians", "pi", "pi/2") };
     format!(
-        "Function atan2_df(y, x)\n  {{four-quadrant arc tangent in radians: atan2(y, x) of DeltaF Studio}}\n  atan2_df := 0\n  If (x <> 0) Then a := {a}\n  \
-         If (x > 0) Then atan2_df := a\n  If (x < 0) and (y >= 0) Then atan2_df := a + pi\n  If (x < 0) and (y < 0) Then atan2_df := a - pi\n  \
-         If (x = 0) and (y > 0) Then atan2_df := pi/2\n  If (x = 0) and (y < 0) Then atan2_df := -pi/2\nEnd\n"
+        "Function atan2_df(y, x)\n  {{four-quadrant arc tangent in {unit}: atan2(y, x) of DeltaF Studio}}\n  atan2_df := 0\n  If (x <> 0) Then a := arctan(y/x)\n  \
+         If (x > 0) Then atan2_df := a\n  If (x < 0) and (y >= 0) Then atan2_df := a + {half}\n  If (x < 0) and (y < 0) Then atan2_df := a - {half}\n  \
+         If (x = 0) and (y > 0) Then atan2_df := {right}\n  If (x = 0) and (y < 0) Then atan2_df := -{right}\nEnd\n"
     )
 }
 

@@ -454,7 +454,7 @@ pub fn curves(o: &CompositeOpts, inp: &PlotInputs) -> (Vec<Curve>, Vec<String>) 
     let m = &inp.analysis.model;
     let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units).axis(&tu).axis(&pu).axis(&dfcore::units::Unit::si(Dim::MASS_FLOW));
     let ci = cycle_inputs(inp);
     let b = crate::components::bases(&ci);
     let mut out = Vec::new();
@@ -493,7 +493,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
     let du = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::TempDiff, &m.unit_system);
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::POWER, crate::units_ui::Kind::Plain, &m.unit_system);
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units).axis(&du);
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, ..Default::default() };
     let (cs, warn) = if o.view == View::Chain { (Vec::new(), Vec::new()) } else { curves_cached(o, inp) };
     spec.notes.extend(warn);
