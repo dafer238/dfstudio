@@ -18,7 +18,7 @@
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational">
 </p>
 
-![DeltaF Studio: a simple recompression supercritical CO₂ cycle with motor-driven compressors, drawn as a flowsheet with live stream values, plant KPIs and the state table](docs/img/cycle-rc.png)
+![DeltaF Studio 1.10: a recompression supercritical CO₂ cycle with motor-driven compressors and a wet cooling tower, drawn as a flowsheet with the state of each stream and the plant KPIs (1127 kW net power, net efficiency 46.6 % of the heat recovered); the 1027 equations of the model are solved in 790 blocks](docs/img/cycle-rc.png)
 
 DeltaF Studio solves systems of nonlinear algebraic equations written in any
 order, the way you would write them on paper. Type an energy balance, an
@@ -53,9 +53,9 @@ orange when more equations are needed, red when it is over-specified. The
 header tells you how many degrees of freedom are still open, and which
 variables they are.
 
-[![Editing the supercritical CO₂ model: the variables panel follows each keystroke, the 172 equations solve once the model is complete, and the dependency view traces how a variable is computed](docs/img/editor-sco2.png)](https://deltafstudio.com/assets/video/editor-sco2.mp4)
+[![Editing the supercritical CO₂ model: with the turbine inlet temperature deleted, the variables panel reports one degree of freedom open and 782 variables not yet determined](docs/img/editor-sco2.png)](https://deltafstudio.com/assets/video/editor-rc.mp4)
 
-*Click the image to watch the 46-second recording.*
+*The turbine inlet temperature has just been deleted: one degree of freedom is open and 782 of the 1027 variables are pending. Click the image to watch the 20-second recording, in which the value is typed again and the model solves.*
 
 **See how your model is solved.** *Equations > Dependencies* shows the solve
 order: which equations are evaluated directly, which are solved together in a
@@ -63,7 +63,7 @@ Newton block, how many iterations each block took and its residual. When a
 model fails, the message names the block and the variables that did not
 converge.
 
-![Dependency view of the supercritical CO₂ model: how h[20] is computed, the variables it reads and its place in the solve order of 142 blocks](docs/img/dependencies-sco2.png)
+![Dependency view of the supercritical CO₂ model: the main-compressor outlet temperature T[7] is computed in block 738 of 790 from h[7] and P[7], and its solve path lists the 12 blocks it needs, with their lines in the script](docs/img/dependencies-sco2.png)
 
 **A solver you can read.** Exact derivatives (automatic differentiation of
 your equations and the analytic derivatives of the equations of state),
@@ -73,6 +73,15 @@ documented in [How DeltaF Studio solves a model](docs/HOW_IT_WORKS.md), and the
 code is open. [Verification](docs/VERIFICATION.md) lists the tests against
 IAPWS, NIST-JANAF and closed-form solutions that run on every change, and a
 model for cross-checking with EES.
+
+**Fast, light and local.** DeltaF Studio is a native program written in
+Rust, with no browser engine or separate runtime. The 1027-equation cycle at
+the top of this page, with real-fluid CO₂ properties throughout, compiles in
+11 ms and solves in about 0.3 s from a cold start (the `solve_bench` example
+on a 4-core machine). Version 1.10 solves models dominated by property calls
+1.5 to 23 times faster than 1.9.1, with the same solutions; see the
+[changelog](CHANGELOG.md). Everything runs on your computer: no account, and
+models and results never leave it.
 
 **Real-fluid properties included.** Water, CO₂, refrigerants, air and over a
 hundred other fluids and mixtures through [CoolProp](http://www.coolprop.org),
@@ -94,7 +103,7 @@ diagrams, entropy generation and exergy destruction.
 * Optimisation: Brent, Nelder–Mead or **global** differential evolution.
 * Control loops written in the model: `$Control vary P[2] to make T[4] = 540`.
 
-![Thermal efficiency of a Rankine cycle over boiler pressure and temperature, from a two-input parametric table](docs/img/plot-3d.png)
+![Power breakdown of the supercritical CO₂ cycle over turbine inlet temperature, 430 to 730 °C, from an 11-row parametric table: turbine shaft power, gross electric power, compressor and auxiliary consumption, and net power](docs/img/parametric-sco2.png)
 
 **Publication-ready output.**
 * T–s, P–h, h–s, P–v and T–h diagrams with the saturation dome and your
@@ -106,9 +115,9 @@ diagrams, entropy generation and exergy destruction.
 * A vector **PDF report** (flowsheet, KPIs, state table) written directly,
   without LaTeX or any other tool.
 
-![T–s diagram of the Rankine example with the saturation dome and isobars](docs/img/property-diagram.png)
+![T–s diagram of the supercritical CO₂ cycle in the IEEE plot style: the twelve CO₂ states, the processes between them, the isobars through the states, the saturation curve and the Widom line](docs/img/ts-sco2.png)
 
-![PDF report of the supercritical CO₂ cycle: flowsheet, KPIs and the full state table](docs/img/report-sco2.png)
+![First page of the PDF report of the supercritical CO₂ cycle: flowsheet, KPIs and the state table](docs/img/report-sco2.png)
 
 **Projects that travel.** A `.df` file holds the equations, units, studies,
 plots, flowsheet, last solution and any attached data or images in one
