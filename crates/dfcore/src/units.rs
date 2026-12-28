@@ -709,13 +709,50 @@ pub fn split_joined(tok: &str) -> Option<Vec<&str>> {
     Some(out)
 }
 
+/// A factor of a unit expression written with a small `m` that is read as
+/// mega: (as written, unit read, unit without prefix). `mPa` in `mPa-s` is
+/// milli (see [`parse_unit`]) and is not reported.
+pub fn read_as_mega(text: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    const T: &[(&str, &str, &str)] = &[("mPa", "MPa", "Pa"), ("mW", "MW", "W"), ("mJ", "MJ", "J"), ("mWh", "MWh", "Wh")];
+    let ctx = current_ctx();
+    let fs = factors(text, ctx.as_deref().map(|c| &c.declared)).ok()?;
+    if is_viscosity_mpa(&fs) {
+        return None;
+    }
+    let hit = T.iter().find(|(w, ..)| fs.iter().any(|(b, _)| b == w) && !ctx.as_deref().is_some_and(|c| c.declared.contains(*w)))?;
+    Some(*hit)
+}
+
+/// `mPa-s`, the millipascal second: both factors to the first power.
+fn is_viscosity_mpa(fs: &[(String, i32)]) -> bool {
+    fs.iter().any(|(b, e)| b == "mPa" && *e == 1) && fs.iter().any(|(b, e)| b == "s" && *e == 1)
+}
+
+/// Powers written after the unit without `^`, as in ISO 80000-1 text without
+/// superscripts: `kJ kg-1 K-1` → `kJ kg^-1 K^-1`. A `-` after a letter and
+/// before a whole number is the sign of a power, as no unit is a number.
+fn signed_powers(t: &str) -> String {
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::with_capacity(t.len() + 4);
+    for i in 0..c.len() {
+        if c[i] == '-' && i > 0 && c[i - 1].is_alphabetic() {
+            let n = c[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
+            if n > 0 && c.get(i + 1 + n).is_none_or(|d| !d.is_alphanumeric() && !matches!(d, '.' | '^' | '_')) {
+                out.push('^');
+            }
+        }
+        out.push(c[i]);
+    }
+    out
+}
+
 /// Split a unit expression into (factor text, exponent) pairs, the exponent
 /// negative in the denominator. `**` is a power, as `^`; unit names written
 /// together that are not a `declared` custom unit are split ([`split_joined`]).
 fn factors(text: &str, declared: Option<&BTreeSet<String>>) -> Result<Vec<(String, i32)>, String> {
     let t = text.trim();
     // protect negative exponents (m^-1) from the '-' factor separator
-    let cleaned: String = t.replace("**", "^").replace("^-", "^~").chars().filter(|c| *c != '(' && *c != ')').collect();
+    let cleaned: String = signed_powers(t).replace("**", "^").replace("^-", "^~").chars().filter(|c| *c != '(' && *c != ')').collect();
     let mut parts = cleaned.splitn(2, '/');
     let num = parts.next().unwrap_or("");
     let den = parts.next().unwrap_or("");
@@ -782,7 +819,14 @@ fn parse_with(text: &str, strict: bool) -> Result<Unit, String> {
     let mut dim = Dim::NONE;
     let mut nfactors = 0;
     let mut single: Option<f64> = None;
-    for (base, exp) in factors(t, ctx.as_deref().map(|c| &c.declared))? {
+    let fs = factors(t, ctx.as_deref().map(|c| &c.declared))?;
+    // `mPa-s` is the usual unit of viscosity, the millipascal second: the
+    // capital P after a small m can only be milli there (no fluid is
+    // measured in MPa·s). `mPa` alone is read as MPa, as units ignore case.
+    if is_viscosity_mpa(&fs) {
+        factor = 1e-9;
+    }
+    for (base, exp) in fs {
         let (f, o, d) = match classify(&base, ctx.as_deref(), strict)? {
             Token::Builtin(a) => (a.factor, a.offset, a.dim),
             Token::Custom { factor, root } => (factor, 0.0, Dim::custom(&root)),
@@ -1001,6 +1045,13 @@ impl UnitSystem {
             PressUnit::Psia => "psia",
         };
         parse_unit(s).unwrap()
+    }
+
+    /// Unit of an angle: radians, or degrees in the `deg` angle mode; `None`
+    /// for a unit that is not an angle.
+    pub fn angle_unit(&self, u: &Unit) -> Option<Unit> {
+        let is_angle = u.dim.is_none() && matches!(u.symbol.trim().to_lowercase().as_str(), "deg" | "degree" | "degrees" | "rad");
+        is_angle.then(|| Unit { symbol: if self.degrees { "deg" } else { "rad" }.into(), factor: if self.degrees { std::f64::consts::PI / 180.0 } else { 1.0 }, ..Unit::none() })
     }
 
     /// The unit in which quantities of dimension `dim` are expressed in this

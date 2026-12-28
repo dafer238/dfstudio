@@ -981,6 +981,17 @@ impl CycleInputs<'_> {
     pub fn delta_t_unit(&self) -> dfcore::units::Unit {
         crate::units_ui::dim_unit(self.unit_prefs, dfcore::units::Dim::TEMP, crate::units_ui::Kind::TempDiff, &self.analysis.model.unit_system)
     }
+    /// What a table of results depends on besides the solution and the
+    /// diagram: the units, the decimals and the script (fluids).
+    fn hash_view(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let mut du: Vec<_> = self.display_units.iter().collect();
+        du.sort();
+        du.hash(h);
+        serde_json::to_string(&self.unit_prefs).unwrap_or_default().hash(h);
+        self.script.hash(h);
+        crate::numfmt::decimals().hash(h);
+    }
     /// (display name, value, unit) of a variable in display units.
     fn value(&self, name: &str) -> Option<(String, f64, String)> {
         let m = &self.analysis.model;
@@ -1027,7 +1038,12 @@ impl CycleInputs<'_> {
     /// The four numbers of a cross label (no names, no units).
     fn cross_values(&self, d: &CycleDiagram, k: i64) -> [String; 4] {
         let b = self.cross_bases(d);
-        std::array::from_fn(|i| b[i].as_ref().and_then(|b| self.value(&format!("{b}[{k}]"))).map(|v| fmt_sig(v.1)).unwrap_or_default())
+        // in the units of the legend, which are all the reader sees
+        let units = self.cross_units(d);
+        let m = &self.analysis.model;
+        std::array::from_fn(|i| {
+            b[i].as_ref().and_then(|b| self.value(&format!("{b}[{k}]"))).map(|v| fmt_sig(crate::studies_ui::to_shared(m, v.1, &v.2, &units[i]))).unwrap_or_default()
+        })
     }
     /// Units of the four quadrants (legend).
     fn cross_units(&self, d: &CycleDiagram) -> [String; 4] {
@@ -1131,7 +1147,10 @@ pub fn state_table_with(d: &CycleDiagram, inp: &CycleInputs, num: fn(f64) -> Str
     let shown = |base: &str| d.state_vars.iter().any(|v| v.eq_ignore_ascii_case(base));
     let model_col = |base: &str| -> (String, String, Vec<String>) {
         let unit = states.iter().find_map(|k| inp.value(&format!("{base}[{k}]"))).map(|v| v.2).unwrap_or_default();
-        let vals = states.iter().map(|k| inp.value(&format!("{base}[{k}]")).map(|v| num(v.1)).unwrap_or_else(|| "—".into())).collect();
+        // every state in the unit of the column
+        let m = &inp.analysis.model;
+        let vals =
+            states.iter().map(|k| inp.value(&format!("{base}[{k}]")).map(|v| num(crate::studies_ui::to_shared(m, v.1, &v.2, &unit))).unwrap_or_else(|| "—".into())).collect();
         (inp.base_display(base), unit, vals)
     };
     let mut cols: Vec<(String, String, Vec<String>)> = d.state_vars.iter().map(|v| model_col(v)).collect();
@@ -1478,6 +1497,7 @@ impl CycleUi {
         inp.analysis.gen.hash(&mut h);
         inp.analysis.solution.as_ref().map(|s| s.elapsed_ms.to_bits()).hash(&mut h);
         serde_json::to_string(&(&d.comps, &d.links, d.t0, d.path_diagram)).unwrap_or_default().hash(&mut h);
+        inp.hash_view(&mut h);
         let key = h.finish();
         if let Some((k, i, r)) = &self.cache {
             if *k == key && *i == id {
@@ -1891,11 +1911,7 @@ impl CycleUi {
         inp.analysis.gen.hash(&mut h);
         inp.analysis.solution.as_ref().map(|s| s.elapsed_ms.to_bits()).hash(&mut h);
         serde_json::to_string(&(&d.links, &d.state_vars)).unwrap_or_default().hash(&mut h);
-        let mut du: Vec<_> = inp.display_units.iter().collect();
-        du.sort();
-        du.hash(&mut h);
-        inp.script.hash(&mut h);
-        crate::numfmt::decimals().hash(&mut h);
+        inp.hash_view(&mut h);
         let key = h.finish();
         if let Some((k, t)) = &self.table_cache {
             if *k == key {
@@ -3301,6 +3317,13 @@ mod tests {
         });
         let du = HashMap::new();
         let inp = CycleInputs { analysis: &a, display_units: &du, unit_prefs: None, script: "" };
+        // the results follow a change of the units without a new solution
+        let mut prefs = crate::units_ui::UnitPrefs::default();
+        prefs.quantities.insert("power".into(), "MW".into());
+        let units = |r: &crate::components::Report| r.sections.iter().flat_map(|s| s.rows.iter().map(|r| r.unit.clone())).collect::<Vec<_>>();
+        let kw = units(&ui.report(&d, &inp, boil));
+        let mw = units(&ui.report(&d, &CycleInputs { analysis: &a, display_units: &du, unit_prefs: Some(&prefs), script: "" }, boil));
+        assert!(kw.iter().any(|u| u == "kW") && mw.iter().any(|u| u == "MW"), "{kw:?} {mw:?}");
         let l3 = inp.state_lines(&d, 3);
         assert_eq!(l3, vec!["T = 550 C", "P = 150 bar", "h = 3450 kJ/kg", "m = 50 kg/s"]);
         // state table: m, P, T, h, s, x first, then dT_sat, rho, cp from CoolProp

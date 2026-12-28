@@ -42,6 +42,19 @@ pub fn script_value(model: &Model, v: VarId) -> Option<f64> {
     (d != 0.0).then(|| -r0 / d)
 }
 
+/// An error if a study would vary a variable whose value the script uses to
+/// lay out its equations (see [`Model::structural`]): the ranges and indices
+/// would keep the value of the script, and the results would be wrong.
+fn check_varied(model: &Model, inputs: &[VarId]) -> Result<(), String> {
+    match inputs.iter().find(|v| model.structural.contains(v)) {
+        Some(v) => Err(format!(
+            "{} sets a Duplicate or Sum range or an array index, which are fixed when the script is compiled, so it cannot be varied: change its value in the script",
+            model.vars[*v as usize].display
+        )),
+        None => Ok(()),
+    }
+}
+
 /// A reusable evaluator: fix `inputs`, solve the rest.
 pub struct Study<'m> {
     pub model: &'m Model,
@@ -138,6 +151,14 @@ pub fn parametric_with(
     warm: Option<&[f64]>,
     progress: Option<&ParamHandle>,
 ) -> Result<Vec<Solution>, String> {
+    // an input kept at its value in the script changes nothing
+    let varied: Vec<VarId> = inputs
+        .iter()
+        .enumerate()
+        .filter(|(k, v)| model.structural.contains(v) && script_value(model, **v).is_none_or(|c| rows.iter().any(|r| (r[*k] - c).abs() > 1e-9 * c.abs().max(1.0))))
+        .map(|(_, v)| *v)
+        .collect();
+    check_varied(model, &varied)?;
     let study = Study::new(model, inputs, opts, warm)?;
     let report = |f: &mut dyn FnMut(&mut ParamProgress)| {
         if let Some(p) = progress {
@@ -332,6 +353,7 @@ pub struct GoalResult {
 /// varied variable); if that is not structurally square or does not
 /// converge, falls back to an outer safeguarded secant loop.
 pub fn goal_seek(model: &Model, vary: VarId, target_var: VarId, target: f64, opts: &SolveOptions, warm: Option<&[f64]>) -> Result<GoalResult, String> {
+    check_varied(model, &[vary])?;
     let x0 = warm.map(|w| w[vary as usize]).filter(|v| v.is_finite()).or_else(|| script_value(model, vary)).unwrap_or(opts.default_guess);
     // simultaneous
     let inactive = constant_eqs_of(model, vary);
@@ -446,6 +468,7 @@ pub struct OptResult {
 
 pub fn optimize(model: &Model, spec: &OptSpec, opts: &SolveOptions, warm: Option<&[f64]>) -> Result<OptResult, String> {
     let inputs: Vec<VarId> = spec.vars.iter().map(|v| v.0).collect();
+    check_varied(model, &inputs)?;
     let study = Study::new(model, &inputs, opts, warm)?;
     let lo: Vec<f64> = spec.vars.iter().map(|v| v.1).collect();
     let hi: Vec<f64> = spec.vars.iter().map(|v| v.2).collect();
@@ -790,6 +813,7 @@ pub fn match_targets(model: &Model, vary: &[VarId], targets: &[VarId], tvals: &[
     if vary.len() != targets.len() || targets.len() != tvals.len() || vary.is_empty() {
         return Err("matching needs as many varied variables as targets".into());
     }
+    check_varied(model, vary)?;
     let vary = vary.to_vec();
     let targets = targets.to_vec();
     let mut inactive = Vec::new();

@@ -3,8 +3,9 @@
 
 use crate::ast::FuncDef;
 use crate::tape::{Op, Scratch, Tape};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// What an argument of an external function must physically be. A variable
@@ -170,12 +171,34 @@ pub struct CompiledFunc {
     pub body: Vec<IStmt>,
 }
 
+/// Number of a compiled function, never reused while the program runs (unlike
+/// the address of its cell), so that results remembered for one function are
+/// never returned for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FuncId(u64);
+
+impl Default for FuncId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        FuncId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Late-bound function cell so functions can call each other in any order.
 #[derive(Debug, Default)]
 pub struct FuncCell {
+    pub id: FuncId,
     pub name: String,
     pub def: OnceLock<CompiledFunc>,
     pub source: Option<FuncDef>,
+    /// Whether a call is costly (see [`ExtFn::costly`]), found on first use.
+    costly: OnceLock<bool>,
+}
+
+impl FuncCell {
+    pub fn new(name: String, source: Option<FuncDef>) -> FuncCell {
+        FuncCell { name, source, ..Default::default() }
+    }
 }
 
 impl std::fmt::Debug for dyn ExtFn {
@@ -185,6 +208,14 @@ impl std::fmt::Debug for dyn ExtFn {
 }
 
 const MAX_STEPS: usize = 10_000_000;
+
+/// Deepest nesting of function calls. A function that calls itself without
+/// end would otherwise overflow the stack, which aborts the program.
+const MAX_DEPTH: usize = 200;
+
+/// Results remembered per thread (one per function), to bound the memory
+/// taken by functions of models no longer in use.
+const MAX_CACHED: usize = 1024;
 
 struct Interp {
     steps: usize,
@@ -318,7 +349,10 @@ impl Interp {
 }
 
 thread_local! {
-    static PROC_CACHE: RefCell<HashMap<usize, (Vec<f64>, Vec<f64>, Vec<String>)>> = RefCell::new(HashMap::new());
+    static PROC_CACHE: RefCell<HashMap<FuncId, (Vec<f64>, Vec<f64>, Vec<String>)>> = RefCell::new(HashMap::new());
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Functions whose `costly` is being found (they may call each other).
+    static VISITING: RefCell<Vec<FuncId>> = const { RefCell::new(Vec::new()) };
     static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -342,22 +376,34 @@ pub fn call_func(cell: &Arc<FuncCell>, args: &[f64]) -> Result<Vec<f64>, String>
     if args.len() != f.nparams {
         return Err(format!("'{}' expects {} arguments, got {}", f.name, f.nparams, args.len()));
     }
-    let key = Arc::as_ptr(cell) as usize;
+    let key = cell.id;
     if let Some((hit, ws)) = PROC_CACHE.with(|c| c.borrow().get(&key).filter(|(a, ..)| a.as_slice() == args).map(|(_, o, w)| (o.clone(), w.clone()))) {
         ws.into_iter().for_each(warn);
         return Ok(hit);
     }
+    if DEPTH.get() >= MAX_DEPTH {
+        return Err(format!("'{}': calls nested more than {MAX_DEPTH} deep (a function that calls itself without end?)", f.name));
+    }
     let mut locals = vec![f64::NAN; f.nslots];
     locals[..args.len()].copy_from_slice(args);
     let mut it = Interp { steps: 0, scratch: Scratch::default(), arrays: vec![HashMap::new(); f.narrays], warnings: Vec::new() };
-    it.run(&f.body, &mut locals)?;
+    DEPTH.set(DEPTH.get() + 1);
+    let r = it.run(&f.body, &mut locals);
+    DEPTH.set(DEPTH.get() - 1);
+    r?;
     let out: Vec<f64> = f.out_slots.iter().map(|s| locals[*s as usize]).collect();
     if let Some(k) = out.iter().position(|v| v.is_nan()) {
         return Err(format!("'{}' did not assign output #{}", f.name, k + 1));
     }
     let ws = std::mem::take(&mut it.warnings);
     ws.iter().cloned().for_each(warn);
-    PROC_CACHE.with(|c| c.borrow_mut().insert(key, (args.to_vec(), out.clone(), ws)));
+    PROC_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= MAX_CACHED {
+            c.clear();
+        }
+        c.insert(key, (args.to_vec(), out.clone(), ws));
+    });
     Ok(out)
 }
 
@@ -390,7 +436,24 @@ impl ExtFn for UserFn {
         &self.label
     }
     fn costly(&self) -> bool {
-        self.cell.def.get().is_some_and(|d| has_loop(&d.body, 0))
+        if let Some(c) = self.cell.costly.get() {
+            return *c;
+        }
+        let Some(d) = self.cell.def.get() else { return false };
+        let id = self.cell.id;
+        if VISITING.with(|v| v.borrow().contains(&id)) {
+            return false; // a recursive call: decided by the rest of the body
+        }
+        VISITING.with(|v| v.borrow_mut().push(id));
+        let c = has_loop(&d.body, 0);
+        let top = VISITING.with(|v| {
+            v.borrow_mut().pop();
+            v.borrow().is_empty()
+        });
+        if top {
+            let _ = self.cell.costly.set(c);
+        }
+        c
     }
     fn eval(&self, args: &[f64]) -> Result<f64, String> {
         Ok(call_func(&self.cell, args)?[self.index])
