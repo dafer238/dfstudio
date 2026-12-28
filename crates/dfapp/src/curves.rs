@@ -19,10 +19,15 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
+/// A count of the uses, and each value with the use it was last wanted in.
+type Uses<K, V> = (u64, HashMap<K, (u64, V)>);
+/// Bubble curve, dew curve and warnings.
+type Envelope = (Curve, Curve, Vec<String>);
+
 /// Results by key, the least recently used half dropped when full.
 pub struct Memo<K, V> {
     cap: usize,
-    map: Mutex<(u64, HashMap<K, (u64, V)>)>,
+    map: Mutex<Uses<K, V>>,
     #[cfg(test)]
     epoch: std::sync::atomic::AtomicU64,
 }
@@ -139,9 +144,9 @@ pub fn region(what: &'static str, fluid: &str, x: Key, y: Key, to: [f64; 2], f: 
 
 /// Bubble and dew curves of a binary mixture ([`crate::vle::curves`]) and
 /// the warnings, kept.
-pub fn mixture(o: &crate::vle::VleOpts, at_si: f64) -> Arc<(Curve, Curve, Vec<String>)> {
+pub fn mixture(o: &crate::vle::VleOpts, at_si: f64) -> Arc<Envelope> {
     type K = (String, String, u8, u64, usize);
-    static M: LazyLock<Memo<K, Arc<(Curve, Curve, Vec<String>)>>> = LazyLock::new(|| Memo::new(32));
+    static M: LazyLock<Memo<K, Arc<Envelope>>> = LazyLock::new(|| Memo::new(32));
     M.get((o.a.clone(), o.b.clone(), o.mode as u8, at_si.to_bits(), o.points), || Arc::new(crate::vle::curves(o, at_si)))
 }
 
