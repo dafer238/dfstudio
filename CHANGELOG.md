@@ -6,6 +6,25 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Changed
+- **Lighter interface**: the window is drawn again only when something
+  changes (before, it was redrawn without pause, also with nobody at the
+  keyboard). The curves of the property, psychrometric and mixture diagrams
+  are kept between solutions and computed on several threads, and the tables
+  of variables and arrays, the routes of the cycle diagram and the
+  dependency graph are no longer worked out again in every frame. What is
+  drawn does not change. The `ui_bench` benchmark (`cargo test --release -p
+  dfapp --features uibench ui_bench -- --ignored --nocapture`) times a frame
+  of each part of the interface.
+
+### Fixed
+- An idle window kept a processor core busy.
+- Closing the program could end in a crash (after the project had been
+  saved or the changes discarded): the analysis thread freed its CoolProp
+  states while the library was being unloaded.
+- The Dependencies view could show the tables of an earlier model when a
+  new analysis took the place in memory of an old one.
+
 ## [1.9.1] - 2026-12-10
 
 ### Added

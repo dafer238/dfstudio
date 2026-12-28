@@ -4,12 +4,12 @@
 //! self-contained Python (matplotlib) script for publication-quality output.
 
 use crate::analysis::Analysis;
+use crate::curves;
 use crate::editor::fmt_num;
 use crate::figplot::{owned, Lbl, PatchSpec, PlotSpec, SeriesSpec, TextSpec};
 use crate::plotstyle::{PlotStyle, SCREEN_PX_PER_PT};
 use crate::studies_ui::{conv, ParamTable, StudiesUi};
 use crate::varname::{self, Seg};
-use dfcore::diagrams;
 use dfcore::props::{backend, coolprop_fluid, Key, PROPERTY_FUNCTIONS};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke, Vec2};
 use egui_plot::{AxisHints, GridMark, HPlacement, HoverPosition, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotUi, Points, Polygon, VLine};
@@ -1058,11 +1058,11 @@ fn supercritical_curves(def: &PlotDef, fluid: &str, xk: Key, yk: Key, t_hi: f64,
     let p_hi = p_hi.min(pmax).max(pc * 1.2);
     let at = |t: f64, p: f64| -> Option<[f64; 2]> {
         if xk == Key::T && yk == Key::P {
-            return Some(to_disp(&[t, p]));
+            return Some([t, p]);
         }
         let r = backend::state_point(fluid, [Key::P, Key::T], [p, t], &[Key::T, Key::P, Key::H, Key::S, Key::V]).ok()?;
         let st = [r[0], r[1], r[2], r[3], r[4]];
-        st.iter().all(|v| v.is_finite()).then(|| to_disp(&[pick5(&st, xk), pick5(&st, yk)]))
+        st.iter().all(|v| v.is_finite()).then(|| [pick5(&st, xk), pick5(&st, yk)])
     };
     let n = 60;
     let lin = |a: f64, b: f64, i: usize| a + (b - a) * i as f64 / n as f64;
@@ -1070,18 +1070,25 @@ fn supercritical_curves(def: &PlotDef, fluid: &str, xk: Key, yk: Key, t_hi: f64,
     if def.supercritical {
         // T_c up to p_hi, p_hi across to t_hi, t_hi down to P_c, P_c back to T_c
         let (t0, p0) = (tc * (1.0 + 1e-5), pc * (1.0 + 1e-5));
-        let mut poly = Vec::new();
-        poly.extend((0..=n).filter_map(|i| at(t0, geo(p0, p_hi, i))));
-        poly.extend((1..=n).filter_map(|i| at(lin(t0, t_hi, i), p_hi)));
-        poly.extend((1..=n).filter_map(|i| at(t_hi, geo(p_hi, p0, i))));
-        poly.extend((1..n).filter_map(|i| at(lin(t_hi, t0, i), p0)));
-        out.supercritical = poly;
+        let poly = curves::region("supercritical", fluid, xk, yk, [t_hi, p_hi], || {
+            let mut edge: Vec<[f64; 2]> = Vec::new();
+            edge.extend((0..=n).map(|i| [t0, geo(p0, p_hi, i)]));
+            edge.extend((1..=n).map(|i| [lin(t0, t_hi, i), p_hi]));
+            edge.extend((1..=n).map(|i| [t_hi, geo(p_hi, p0, i)]));
+            edge.extend((1..n).map(|i| [lin(t_hi, t0, i), p0]));
+            curves::par_map(&edge, |e| at(e[0], e[1])).into_iter().flatten().collect()
+        });
+        out.supercritical = poly.iter().map(to_disp).collect();
     }
     if def.widom {
         // the c_p maximum fades out a few times P_c above the critical point
         let p_top = p_hi.min(3.0 * pc);
         let t_top = (2.0 * tc).min(tmax);
-        out.widom = (0..=n).map(|i| geo(pc * 1.002, p_top, i)).filter_map(|p| cp_peak(fluid, p, tc, t_top).and_then(|t| at(t, p))).collect();
+        let line = curves::region("widom", fluid, xk, yk, [t_top, p_top], || {
+            let ps: Vec<f64> = (0..=n).map(|i| geo(pc * 1.002, p_top, i)).collect();
+            curves::par_map(&ps, |&p| cp_peak(fluid, p, tc, t_top).and_then(|t| at(t, p))).into_iter().flatten().collect()
+        });
+        out.widom = line.iter().map(to_disp).collect();
         if out.widom.len() < 2 {
             out.warnings.push("Widom line: no c_p maximum found above the critical pressure.".into());
             out.widom.clear();
@@ -1143,7 +1150,7 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
         out.warnings.push(format!("Fluid '{}': {e}", def.fluid));
         return out;
     }
-    match diagrams::dome(&fluid, xk, yk, 90) {
+    match curves::dome(&fluid, xk, yk, 90) {
         Ok(d) => {
             out.liquid = d.liquid.iter().map(to_disp).collect();
             out.vapor = d.vapor.iter().map(to_disp).collect();
@@ -1165,6 +1172,7 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
     let mapped = [(Key::T, &def.map.t), (Key::P, &def.map.p), (Key::H, &def.map.h), (Key::S, &def.map.s), (Key::V, &def.map.v)];
     let mut states: HashMap<i64, [f64; 5]> = HashMap::new();
     let mut avail = Vec::new();
+    let mut mappable: Vec<(i64, Vec<(Key, f64)>)> = Vec::new();
     for &k in &idx {
         let mut known = Vec::new();
         for (key, base) in mapped {
@@ -1180,7 +1188,11 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
         if known.len() < 2 {
             continue;
         }
-        match state_si(&fluid, &known) {
+        mappable.push((k, known));
+    }
+    let evaluated = curves::par_map(&mappable, |(_, known)| state_si(&fluid, known));
+    for ((k, _), st) in mappable.into_iter().zip(evaluated) {
+        match st {
             Some(st) => {
                 states.insert(k, st);
                 avail.push(k);
@@ -1212,8 +1224,9 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
             }
         }
         let pu = shown(Key::P.dim());
-        for p in distinct.into_iter().take(12) {
-            let c = diagrams::isoline(&fluid, Key::P, p, xk, yk, tmin + 0.01, t1, 90);
+        distinct.truncate(12);
+        let lines = curves::par_map(&distinct, |p| curves::isobar(&fluid, *p, xk, yk, tmin + 0.01, t1, 90));
+        for (p, c) in distinct.into_iter().zip(lines) {
             out.isobars.push((format!("{} {}", crate::charts::auto_num(pu.from_si(p)), pu.symbol), c.iter().map(to_disp).collect()));
         }
     }
@@ -1224,34 +1237,45 @@ fn compute_property(def: &PlotDef, inp: &PlotInputs) -> PropData {
     supercritical_curves(def, &fluid, xk, yk, t_top, p_top, &mut out, &to_disp);
 
     // process paths: isobaric when the pressures agree within 0.5 %, else straight
-    for chain in parse_order(&def.order, &avail) {
+    let chains = parse_order(&def.order, &avail);
+    // the physical processes between consecutive states (components.rs)
+    let steps: Vec<(i64, i64)> = if def.processes { chains.iter().flat_map(|c| c.windows(2).map(|w| (w[0], w[1]))).collect() } else { Vec::new() };
+    let mut processes = curves::par_map(&steps, |&(i, j)| {
+        let st = |k: i64| {
+            let x = states.get(&k)?;
+            Some(crate::components::St { k, fluid: Some(fluid.clone()), m: f64::NAN, t: x[0], p: x[1], h: x[2], s: x[3], h_off: 0.0 })
+        };
+        Some(curves::process(&st(i)?, &st(j)?, xk, yk, 60))
+    })
+    .into_iter();
+    for chain in chains {
         let mut path: Vec<[f64; 2]> = Vec::new();
         for w in chain.windows(2) {
+            let process = processes.next().flatten();
             let (Some(a), Some(b)) = (states.get(&w[0]), states.get(&w[1])) else {
                 out.warnings.push(format!("Path {}→{}: state not available.", w[0], w[1]));
                 continue;
             };
-            if def.processes {
-                // the physical process between the two states (components.rs)
-                let st = |k: i64, x: &[f64; 5]| crate::components::St { k, fluid: Some(fluid.clone()), m: f64::NAN, t: x[0], p: x[1], h: x[2], s: x[3], h_off: 0.0 };
-                let (sa, sb) = (st(w[0], a), st(w[1], b));
-                let kind = crate::components::classify(&sa, &sb);
-                let mut c = crate::components::path(&sa, &sb, xk, yk, kind.proc_(), 60);
-                if c.len() < 2 {
+            if let Some((kind, c)) = process {
+                let straight = [xy(a), xy(b)];
+                let c: &[[f64; 2]] = if c.len() < 2 {
                     out.warnings.push(format!("Process {}→{}: could not be computed; drawn as a straight line.", w[0], w[1]));
-                    c = vec![xy(a), xy(b)];
-                }
+                    &straight
+                } else {
+                    &c
+                };
                 let mid = to_disp(&c[c.len() / 2]);
                 out.process_labels.push((mid, format!("{}-{} {}", w[0], w[1], kind.label(b[2] - a[2]))));
                 path.extend(c.iter().map(to_disp));
                 continue;
             }
             let seg: Vec<[f64; 2]> = if (a[1] - b[1]).abs() <= 0.005 * a[1].abs().max(b[1].abs()) {
-                let mut c = diagrams::isobaric_path(&fluid, 0.5 * (a[1] + b[1]), a[3], b[3], xk, yk, 50);
+                let c = curves::isobaric_path(&fluid, 0.5 * (a[1] + b[1]), a[3], b[3], xk, yk, 50);
                 if c.len() < 2 {
-                    c = vec![xy(a), xy(b)];
+                    vec![xy(a), xy(b)]
+                } else {
+                    c.to_vec()
                 }
-                c
             } else {
                 vec![xy(a), xy(b)]
             };

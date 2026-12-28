@@ -15,7 +15,8 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const EXAMPLE: &str = include_str!("../../../examples/rankine.dfs");
@@ -322,8 +323,52 @@ enum Pending {
     Close,
 }
 
+/// The rows of a table of variables, kept until something they show changes
+/// (sorting the names and writing the values takes far longer than drawing
+/// the few rows in view).
+struct VarRows {
+    of: Weak<Analysis>,
+    units_rev: u64,
+    decimals: u8,
+    filter: String,
+    roles: RoleFilter,
+    /// Variables shown, in order, with their value and unit.
+    idx: Vec<usize>,
+    vals: Vec<String>,
+    units: Vec<String>,
+}
+
+/// The arrays side by side, kept as [`VarRows`].
+struct ArrayRows {
+    of: Weak<Analysis>,
+    units_rev: u64,
+    decimals: u8,
+    bases: Vec<String>,
+    /// Name shown and unit (of the first element) of each array.
+    heads: Vec<(String, String)>,
+    /// Variable of each array and index.
+    cell: HashMap<(String, i64), usize>,
+    idxs: Vec<i64>,
+    /// Values of each array as shown.
+    cols: Vec<Vec<String>>,
+}
+
+/// Checks of the project against the saved one after the last input: the
+/// last ones find what a frame drawn after the input still changed.
+const CHECKS_AFTER_INPUT: u8 = 5;
+/// eframe stores the session at most every 30 s, and only after a frame.
+const STORE_SESSION_AFTER: Duration = Duration::from_secs(31);
+
 pub struct DfApp {
     pub s: Settings,
+    /// Window title last asked for.
+    title_shown: String,
+    /// Comparisons with the saved project left to do ([`Self::track_changes`]).
+    checks_left: u8,
+    /// Something may have changed since eframe last stored the session.
+    session_dirty: bool,
+    var_rows: HashMap<&'static str, Rc<VarRows>>,
+    array_rows: Option<Rc<ArrayRows>>,
     /// The project differs from its last save (or, for a new project, from
     /// an empty one): `*` in the title and a note in the status bar.
     modified: bool,
@@ -410,6 +455,8 @@ pub struct DfApp {
     /// Display unit of every variable (per variable over per quantity), and
     /// what it was computed from.
     units: HashMap<String, String>,
+    /// Counts the times `units` was computed.
+    units_rev: u64,
     units_src: Option<(Option<Arc<Analysis>>, UnitPrefs, HashMap<String, String>)>,
     /// File > Open recent.
     recent: crate::recent::Recent,
@@ -439,6 +486,11 @@ impl DfApp {
         };
         let mut app = DfApp {
             s,
+            title_shown: String::new(),
+            checks_left: CHECKS_AFTER_INPUT,
+            session_dirty: true,
+            var_rows: HashMap::new(),
+            array_rows: None,
             modified: false,
             pending: None,
             allow_close: false,
@@ -478,6 +530,7 @@ impl DfApp {
             fresh: false,
             saved_hash: 0,
             units: HashMap::new(),
+            units_rev: 0,
             units_src: None,
             changed_at: None,
             last_check: None,
@@ -608,11 +661,19 @@ impl DfApp {
     /// saves once the project has been unchanged for 3 s after an edit.
     fn track_changes(&mut self, ctx: &egui::Context, now: bool) {
         let t = Instant::now();
+        // an idle window: nothing to compare, and no reason to draw it again
+        if !now && self.checks_left == 0 && self.changed_at.is_none() {
+            return;
+        }
         if !now && self.last_check.is_some_and(|c| t - c < Duration::from_millis(250)) {
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
         self.last_check = Some(t);
+        self.checks_left = self.checks_left.saturating_sub(1);
+        if self.checks_left > 0 {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         self.modified = self.state_hash() != self.saved_hash;
         if !self.modified || !self.auto_save || self.s.path.is_none() {
             self.changed_at = None;
@@ -628,6 +689,25 @@ impl DfApp {
             _ => {}
         }
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Note whether this frame can change the project: it has input (other
+    /// than the pointer passing over the window), or something that works in
+    /// the background is running.
+    fn note_activity(&mut self, ctx: &egui::Context) {
+        let input = ctx.input(|i| {
+            i.pointer.any_down()
+                || i.pointer.any_released()
+                || !i.raw.dropped_files.is_empty()
+                || i.raw.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone))
+        });
+        if input || self.worker.busy || self.studies.running.is_some() || self.last_edit.is_some() || self.pending.is_some() {
+            self.checks_left = CHECKS_AFTER_INPUT;
+            self.session_dirty = true;
+        }
+        if self.session_dirty {
+            ctx.request_repaint_after(STORE_SESSION_AFTER);
+        }
     }
 
     /// Do `act`, which replaces or closes the project, at once when the
@@ -1773,6 +1853,7 @@ impl DfApp {
             Some(a) => effective_units(&a.model, &self.s.display_units, &self.s.unit_prefs),
             None => self.s.display_units.clone(),
         };
+        self.units_rev += 1;
         self.units_src = Some((self.analysis.clone(), self.s.unit_prefs.clone(), self.s.display_units.clone()));
     }
 
@@ -2002,32 +2083,33 @@ impl DfApp {
         });
         ui.separator();
         // pending first, then over, then the rest
-        let f = self.var_filter.to_lowercase();
-        let rf = self.role_filter;
-        let keep = |r: Role| match rf {
-            RoleFilter::All => true,
-            RoleFilter::Inputs => r == Role::Input,
-            RoleFilter::Calculated => r == Role::Calculated,
-            RoleFilter::Problems => matches!(r, Role::Pending | Role::Over),
-        };
-        let mut idx: Vec<usize> = (0..a.model.vars.len()).filter(|i| (f.is_empty() || a.model.vars[*i].name.contains(&f)) && keep(roles[*i])).collect();
-        let rank = |s: VarStatus| match s {
+        let rank = |i: usize| match a.plan.structure.var_status[i] {
             VarStatus::UnderDetermined => 0,
             VarStatus::OverDetermined => 1,
             _ => 2,
         };
-        idx.sort_by(|x, y| rank(st.var_status[*x]).cmp(&rank(st.var_status[*y])).then(natord(&a.model.vars[*x].name, &a.model.vars[*y].name)));
-        self.var_table(ui, &a, &idx, "vars_side");
+        let rows = self.var_rows(&a, "vars_side", &self.var_filter, self.role_filter, rank);
+        self.var_table(ui, &a, &rows, "vars_side");
     }
 
-    fn var_table(&mut self, ui: &mut egui::Ui, a: &Arc<Analysis>, idx: &[usize], salt: &str) {
-        let dark = ui.visuals().dark_mode;
-        let st = &a.plan.structure;
-        let mut jump: Option<u32> = None;
-        let mut pick: Option<Option<u32>> = None;
-        let focus = self.focus_id(a);
-        // View > Variable names > Show raw names too: a column with the name as written
-        let both = crate::varname::both();
+    /// Rows of the table `salt`: the variables with `filter` in their name
+    /// and a role in `roles`, by `rank` and then by name.
+    fn var_rows(&self, a: &Arc<Analysis>, salt: &'static str, filter: &str, roles: RoleFilter, rank: impl Fn(usize) -> u8) -> Rc<VarRows> {
+        let filter = filter.to_lowercase();
+        let decimals = crate::numfmt::decimals();
+        if let Some(r) = self.var_rows.get(salt) {
+            if r.of.as_ptr() == Arc::as_ptr(a) && r.units_rev == self.units_rev && r.decimals == decimals && r.filter == filter && r.roles == roles {
+                return r.clone();
+            }
+        }
+        let keep = |i: usize| match roles {
+            RoleFilter::All => true,
+            RoleFilter::Inputs => Role::of(a, i) == Role::Input,
+            RoleFilter::Calculated => Role::of(a, i) == Role::Calculated,
+            RoleFilter::Problems => matches!(Role::of(a, i), Role::Pending | Role::Over),
+        };
+        let mut idx: Vec<usize> = (0..a.model.vars.len()).filter(|&i| (filter.is_empty() || a.model.vars[i].name.contains(&filter)) && keep(i)).collect();
+        idx.sort_by_cached_key(|&i| (rank(i), natkey(&a.model.vars[i].name)));
         // values in display units, aligned on the decimal point
         let (vals, units): (Vec<String>, Vec<String>) = idx
             .iter()
@@ -2040,6 +2122,19 @@ impl DfApp {
             })
             .unzip();
         let vals = crate::numfmt::align(&vals);
+        Rc::new(VarRows { of: Arc::downgrade(a), units_rev: self.units_rev, decimals, filter, roles, idx, vals, units })
+    }
+
+    fn var_table(&mut self, ui: &mut egui::Ui, a: &Arc<Analysis>, rows: &Rc<VarRows>, salt: &'static str) {
+        self.var_rows.insert(salt, rows.clone());
+        let VarRows { idx, vals, units, .. } = &**rows;
+        let dark = ui.visuals().dark_mode;
+        let st = &a.plan.structure;
+        let mut jump: Option<u32> = None;
+        let mut pick: Option<Option<u32>> = None;
+        let focus = self.focus_id(a);
+        // View > Variable names > Show raw names too: a column with the name as written
+        let both = crate::varname::both();
         ui.push_id(salt, |ui| {
             let mut tb = TableBuilder::new(ui)
                 .striped(true)
@@ -2163,7 +2258,7 @@ impl DfApp {
                 (f.is_empty() || v.name.contains(&f)) && (self.init_all || iterative(i) || self.s.init.contains_key(&v.name))
             })
             .collect();
-        idx.sort_by(|x, y| natord(&m.vars[*x].name, &m.vars[*y].name));
+        idx.sort_by_cached_key(|&i| natkey(&m.vars[i].name));
         let mut status: Option<String> = None;
         let mut changed = false;
         ui.horizontal(|ui| {
@@ -2389,16 +2484,18 @@ impl DfApp {
             }
         });
         ui.separator();
-        let f = self.sol_filter.to_lowercase();
-        let mut idx: Vec<usize> = (0..a.model.vars.len()).filter(|i| f.is_empty() || a.model.vars[*i].name.contains(&f)).collect();
-        idx.sort_by(|x, y| natord(&a.model.vars[*x].name, &a.model.vars[*y].name));
-        self.var_table(ui, &a, &idx, "vars_solution");
+        let rows = self.var_rows(&a, "vars_solution", &self.sol_filter, RoleFilter::All, |_| 0);
+        self.var_table(ui, &a, &rows, "vars_solution");
     }
 
-    fn arrays_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(a) = self.analysis.clone() else {
-            return;
-        };
+    /// Contents of the arrays table.
+    fn array_rows(&self, a: &Arc<Analysis>) -> Rc<ArrayRows> {
+        let decimals = crate::numfmt::decimals();
+        if let Some(r) = &self.array_rows {
+            if r.of.as_ptr() == Arc::as_ptr(a) && r.units_rev == self.units_rev && r.decimals == decimals {
+                return r.clone();
+            }
+        }
         let m = &a.model;
         let mut bases: Vec<String> = Vec::new();
         let mut cell: HashMap<(String, i64), usize> = HashMap::new();
@@ -2414,11 +2511,45 @@ impl DfApp {
         }
         idxs.sort_unstable();
         idxs.dedup();
+        let disp: HashMap<String, String> = m.vars.iter().filter(|v| v.index.len() == 1).map(|v| (v.base.clone(), v.display.split('[').next().unwrap_or("").to_string())).collect();
+        let heads = bases
+            .iter()
+            .map(|b| {
+                // unit of the first element
+                let unit = idxs.iter().find_map(|k| cell.get(&(b.clone(), *k))).map(|&i| self.display(a, i, 0.0).1).unwrap_or_default();
+                (disp[b].clone(), unit)
+            })
+            .collect();
+        // each column in display units, aligned on the decimal point (empty
+        // where an array has no such index)
+        let cols: Vec<Vec<String>> = bases
+            .iter()
+            .map(|b| {
+                let c: Vec<String> = idxs
+                    .iter()
+                    .map(|k| match (cell.get(&(b.clone(), *k)), &a.solution) {
+                        (Some(&i), Some(sol)) if sol.known[i] => crate::numfmt::fmt(self.display(a, i, sol.x[i]).0),
+                        (Some(_), _) => "—".into(),
+                        (None, _) => String::new(),
+                    })
+                    .collect();
+                crate::numfmt::align(&c)
+            })
+            .collect();
+        Rc::new(ArrayRows { of: Arc::downgrade(a), units_rev: self.units_rev, decimals, bases, heads, cell, idxs, cols })
+    }
+
+    fn arrays_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(a) = self.analysis.clone() else {
+            return;
+        };
+        let rows = self.array_rows(&a);
+        self.array_rows = Some(rows.clone());
+        let ArrayRows { bases, heads, cell, idxs, cols, .. } = &*rows;
         if bases.is_empty() {
             ui.label("No arrays in this model.");
             return;
         }
-        let disp: HashMap<String, String> = m.vars.iter().filter(|v| v.index.len() == 1).map(|v| (v.base.clone(), v.display.split('[').next().unwrap_or("").to_string())).collect();
         // export: the table as shown (display units), full precision
         let du = &self.units;
         let table = |sep: char| -> String {
@@ -2430,16 +2561,15 @@ impl DfApp {
                 }
             };
             let mut out = String::from("i");
-            for b in &bases {
-                let unit = idxs.iter().find_map(|k| cell.get(&(b.clone(), *k))).map(|&i| display_in(du, &a, i, 0.0).1).unwrap_or_default();
-                let h = if unit.is_empty() { disp[b].clone() } else { format!("{} [{unit}]", disp[b]) };
+            for (name, unit) in heads {
+                let h = if unit.is_empty() { name.clone() } else { format!("{name} [{unit}]") };
                 out.push(sep);
                 out += &q(&h);
             }
             out.push('\n');
-            for k in &idxs {
+            for k in idxs {
                 out += &k.to_string();
-                for b in &bases {
+                for b in bases {
                     out.push(sep);
                     if let (Some(&i), Some(sol)) = (cell.get(&(b.clone(), *k)), &a.solution) {
                         if sol.known[i] {
@@ -2472,38 +2602,20 @@ impl DfApp {
         if let Some(st) = status {
             self.status = st;
         }
-        // each column in display units, aligned on the decimal point (empty
-        // where an array has no such index)
-        let cols: Vec<Vec<String>> = bases
-            .iter()
-            .map(|b| {
-                let c: Vec<String> = idxs
-                    .iter()
-                    .map(|k| match (cell.get(&(b.clone(), *k)), &a.solution) {
-                        (Some(&i), Some(sol)) if sol.known[i] => crate::numfmt::fmt(self.display(&a, i, sol.x[i]).0),
-                        (Some(_), _) => "—".into(),
-                        (None, _) => String::new(),
-                    })
-                    .collect();
-                crate::numfmt::align(&c)
-            })
-            .collect();
         egui::ScrollArea::horizontal().show(ui, |ui| {
             let mut tb = TableBuilder::new(ui).striped(true).column(Column::exact(50.0));
-            for _ in &bases {
+            for _ in bases {
                 tb = tb.column(Column::initial(105.0).at_least(60.0).resizable(true));
             }
             tb.header(36.0, |mut h| {
                 h.col(|ui| {
                     ui.strong("i");
                 });
-                for b in &bases {
-                    // unit of the first element
-                    let unit = idxs.iter().find_map(|k| cell.get(&(b.clone(), *k))).map(|&i| self.display(&a, i, 0.0).1).unwrap_or_default();
+                for (name, unit) in heads {
                     h.col(|ui| {
                         ui.vertical(|ui| {
-                            crate::varname::label(ui, &disp[b], RichText::new(&disp[b]).strong(), Some(ui.visuals().strong_text_color()));
-                            crate::varname::unit_label(ui, &unit);
+                            crate::varname::label(ui, name, RichText::new(name).strong(), Some(ui.visuals().strong_text_color()));
+                            crate::varname::unit_label(ui, unit);
                         });
                     });
                 }
@@ -2515,7 +2627,7 @@ impl DfApp {
                     row.col(|ui| {
                         ui.label(k.to_string());
                     });
-                    for c in &cols {
+                    for c in cols {
                         row.col(|ui| {
                             if !c[r].is_empty() {
                                 ui.label(RichText::new(&c[r]).monospace());
@@ -2549,7 +2661,7 @@ impl DfApp {
                     act = Some(DepAction::Focus(None));
                 }
                 let mut idx: Vec<usize> = (0..m.vars.len()).collect();
-                idx.sort_by(|x, y| natord(&m.vars[*x].name, &m.vars[*y].name));
+                idx.sort_by_cached_key(|&i| natkey(&m.vars[i].name));
                 for i in idx {
                     if ui.selectable_label(focus == Some(i as u32), RichText::new(&m.vars[i].display).monospace()).clicked() {
                         act = Some(DepAction::Focus(Some(i as u32)));
@@ -2691,6 +2803,7 @@ impl eframe::App for DfApp {
         self.s.font_size = self.editor.font_size;
         eframe::set_value(storage, "dfstudio", &self.s);
         eframe::set_value(storage, crate::recent::KEY, &self.recent);
+        self.session_dirty = false;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2741,7 +2854,13 @@ impl eframe::App for DfApp {
                 ctx.request_repaint_after(wait - t.elapsed());
             }
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
+        // only a new title: every command to the window asks for another frame,
+        // and one per frame keeps an idle application drawing without end
+        let title = self.title();
+        if title != self.title_shown {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title_shown = title;
+        }
         // shortcuts
         let (f2, ctrl_s, ctrl_o, ctrl_n, fmt_key) = ctx.input_mut(|i| {
             (
@@ -2776,7 +2895,11 @@ impl eframe::App for DfApp {
             }
         }
         self.unsaved_window(&ctx);
+        self.note_activity(&ctx);
         self.track_changes(&ctx, false);
+        if self.title() != self.title_shown {
+            ctx.request_repaint();
+        }
 
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -3360,25 +3483,27 @@ pub fn dot(ui: &mut egui::Ui, c: Color32) -> egui::Response {
 
 /// Natural ordering so that t[2] < t[10].
 pub fn natord(a: &str, b: &str) -> std::cmp::Ordering {
-    let key = |s: &str| {
-        let mut out: Vec<(String, i64)> = Vec::new();
-        let mut txt = String::new();
-        let mut num = String::new();
-        for c in s.chars() {
-            if c.is_ascii_digit() {
-                num.push(c);
-            } else {
-                if !num.is_empty() {
-                    out.push((std::mem::take(&mut txt), num.parse().unwrap_or(0)));
-                    num.clear();
-                }
-                txt.push(c);
+    natkey(a).cmp(&natkey(b))
+}
+
+/// Sort key of the natural ordering (texts and the numbers after them).
+pub fn natkey(s: &str) -> Vec<(String, i64)> {
+    let mut out: Vec<(String, i64)> = Vec::new();
+    let mut txt = String::new();
+    let mut num = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else {
+            if !num.is_empty() {
+                out.push((std::mem::take(&mut txt), num.parse().unwrap_or(0)));
+                num.clear();
             }
+            txt.push(c);
         }
-        out.push((txt, num.parse().unwrap_or(-1)));
-        out
-    };
-    key(a).cmp(&key(b))
+    }
+    out.push((txt, num.parse().unwrap_or(-1)));
+    out
 }
 
 /// First letter in upper case ("block 60 ..." -> "Block 60 ...").
@@ -3386,3 +3511,11 @@ fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
+
+#[cfg(all(test, feature = "uibench"))]
+#[path = "uibench.rs"]
+mod uibench;
+
+#[cfg(test)]
+#[path = "ui_tests.rs"]
+mod ui_tests;

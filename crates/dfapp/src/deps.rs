@@ -17,12 +17,13 @@ use crate::varname::Seg;
 use dfcore::VarStatus;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Dependency tables of one analysis.
 pub struct Deps {
-    /// Identity of the analysis these tables were built from.
-    src: usize,
+    /// The analysis these tables were built from (a weak reference, so that
+    /// no later analysis can take its address).
+    src: Weak<Analysis>,
     /// Variables read by each block (computed elsewhere).
     pub block_inputs: Vec<Vec<u32>>,
     /// Blocks reading each variable.
@@ -83,11 +84,11 @@ impl Deps {
             }
             block_inputs.push(inp);
         }
-        Deps { src: Arc::as_ptr(a) as usize, block_inputs, var_users, var_eqs, level }
+        Deps { src: Arc::downgrade(a), block_inputs, var_users, var_eqs, level }
     }
 
     pub fn is_for(&self, a: &Arc<Analysis>) -> bool {
-        self.src == Arc::as_ptr(a) as usize
+        self.src.as_ptr() == Arc::as_ptr(a)
     }
 
     /// Breadth-first search up and down the block graph from `v`; `depth`
@@ -184,7 +185,8 @@ impl Default for GraphState {
 
 #[derive(PartialEq, Clone)]
 struct LayoutKey {
-    src: usize,
+    /// Generation and address of the analysis.
+    src: (u64, usize),
     focus: Option<u32>,
     show_all: bool,
     depth: usize,
@@ -327,7 +329,7 @@ pub fn graph(ui: &mut egui::Ui, a: &Arc<Analysis>, d: &Deps, focus: Option<u32>,
     let st = &a.plan.structure;
     let dark = ui.visuals().dark_mode;
     let rel = focus.map(|f| d.related(a, f, if gs.depth == 0 { None } else { Some(gs.depth) }));
-    let key = LayoutKey { src: Arc::as_ptr(a) as usize, focus: if gs.show_all { None } else { focus }, show_all: gs.show_all, depth: gs.depth };
+    let key = LayoutKey { src: (a.gen, Arc::as_ptr(a) as usize), focus: if gs.show_all { None } else { focus }, show_all: gs.show_all, depth: gs.depth };
     if gs.layout.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
         let nodes: Vec<u32> = match (&rel, gs.show_all) {
             (Some(r), false) => {
@@ -384,6 +386,9 @@ pub fn graph(ui: &mut egui::Ui, a: &Arc<Analysis>, d: &Deps, focus: Option<u32>,
                 weak,
             );
         }
+        // what is out of view is left out (with room for names wider than
+        // their box)
+        let view = painter.clip_rect();
         // edges
         for &(v, rv) in &lay.nodes {
             let Some(b) = st.var_block[v as usize] else {
@@ -404,6 +409,10 @@ pub fn graph(ui: &mut egui::Ui, a: &Arc<Analysis>, d: &Deps, focus: Option<u32>,
                 let p3 = rv.left_center();
                 let dx = ((p3.x - p0.x) * 0.5).max(20.0 * z);
                 let pts = [p0, p0 + Vec2::new(dx, 0.0), p3 - Vec2::new(dx, 0.0), p3];
+                // a Bézier curve stays inside the hull of its points
+                if !Rect::from_points(&pts).expand(4.0 * z).intersects(view) {
+                    continue;
+                }
                 painter.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(w * z.max(0.5), col)));
             }
         }
@@ -427,7 +436,10 @@ pub fn graph(ui: &mut egui::Ui, a: &Arc<Analysis>, d: &Deps, focus: Option<u32>,
             painter.rect_filled(rr, 3.0 * z, bg);
             painter.rect(rr, 3.0 * z, fill, stroke, egui::StrokeKind::Inside);
             let tc = if ro == 0 { weak.gamma_multiply(0.5) } else { ui.visuals().text_color() };
-            crate::varname::paint(&painter, rr.center(), egui::Align2::CENTER_CENTER, &[crate::varname::Seg::Name(&m.vars[v as usize].display)], font.clone(), tc);
+            let name = &m.vars[v as usize].display;
+            if rr.expand2(Vec2::new(FONT * z * name.len() as f32, NODE_H * z)).intersects(view) {
+                crate::varname::paint(&painter, rr.center(), egui::Align2::CENTER_CENTER, &[crate::varname::Seg::Name(name)], font.clone(), tc);
+            }
             if hover.is_some_and(|h| rr.contains(h)) {
                 hovered = Some(v);
             }

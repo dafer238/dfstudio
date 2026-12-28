@@ -7,12 +7,12 @@
 //! T and one of w, RH or h) are drawn over it, joined in the given order.
 
 use crate::charts::fmt_val;
+use crate::curves::humid_air as ha;
 use crate::expr::Scope;
 use crate::figplot::{owned, Lbl, PlotSpec, SeriesSpec, TextSpec};
 use crate::figure::HAlign;
 use crate::plots::{LineKind, Marker, PlotDef, PlotInputs};
 use crate::plotstyle::PlotStyle;
-use dfcore::props::backend::ha_props_si as ha;
 use dfcore::units::Dim;
 use eframe::egui::{self, RichText};
 
@@ -185,7 +185,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let (t0, t1) = (o.t_range[0].min(o.t_range[1]), o.t_range[0].max(o.t_range[1]));
     let rect = [t0, t1, 0.0, o.w_max.max(1e-4)];
     let disp = |c: &[[f64; 2]]| -> Vec<[f64; 2]> { c.iter().map(|q| [tu.from_si(q[0]), q[1] * wk]).collect() };
-    let ws = |t: f64, r: f64| ha("W", "T", t, "P", p, "R", r).unwrap_or(f64::NAN);
+    let ws = |t: f64, r: f64| ha("W", [("T", t), ("P", p), ("R", r)]).unwrap_or(f64::NAN);
     let n = 80;
     let tg: Vec<f64> = (0..=n).map(|k| t0 + (t1 - t0) * k as f64 / n as f64).collect();
     let aux = st.ink().aux;
@@ -241,32 +241,32 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             if !w_top.is_finite() {
                 continue;
             }
-            let c: Vec<[f64; 2]> = (0..=10).map(|k| w_top * (1.0 - k as f64 / 10.0)).filter_map(|w| ha("T", "B", twb, "P", p, "W", w).ok().map(|t| [t, w])).collect();
+            let c: Vec<[f64; 2]> = (0..=10).map(|k| w_top * (1.0 - k as f64 / 10.0)).filter_map(|w| ha("T", [("B", twb), ("P", p), ("W", w)]).map(|t| [t, w])).collect();
             cs.push((format!("{} {}", fmt_val(tu.from_si(twb), 0), crate::varname::unit_shown(&tu.symbol)), c));
         }
         line_set(&mut spec, cs, LineKind::Dashed, [0, 114, 178], true);
     }
     if o.enthalpy {
         let mut cs = Vec::new();
-        let hmin = ha("H", "T", t0, "P", p, "W", 0.0).unwrap_or(0.0);
-        let hmax = ha("H", "T", t1, "P", p, "R", 1.0).unwrap_or(0.0);
+        let hmin = ha("H", [("T", t0), ("P", p), ("W", 0.0)]).unwrap_or(0.0);
+        let hmax = ha("H", [("T", t1), ("P", p), ("R", 1.0)]).unwrap_or(0.0);
         for h in multiples(hmin / 1000.0, hmax / 1000.0, o.h_step.max(1.0)) {
             let hs = h * 1000.0;
-            let Ok(ts) = ha("T", "H", hs, "P", p, "R", 1.0) else { continue };
+            let Some(ts) = ha("T", [("H", hs), ("P", p), ("R", 1.0)]) else { continue };
             let w_top = ws(ts, 1.0);
-            let c: Vec<[f64; 2]> = (0..=10).map(|k| w_top * k as f64 / 10.0).filter_map(|w| ha("T", "H", hs, "P", p, "W", w).ok().map(|t| [t, w])).collect();
+            let c: Vec<[f64; 2]> = (0..=10).map(|k| w_top * k as f64 / 10.0).filter_map(|w| ha("T", [("H", hs), ("P", p), ("W", w)]).map(|t| [t, w])).collect();
             cs.push((format!("{h:.0} kJ/kg"), c));
         }
         line_set(&mut spec, cs, LineKind::Dotted, [0, 158, 115], true);
     }
     if o.volume {
         let mut cs = Vec::new();
-        let vmin = ha("V", "T", t0, "P", p, "W", 0.0).unwrap_or(0.0);
-        let vmax = ha("V", "T", t1, "P", p, "R", 1.0).unwrap_or(0.0);
+        let vmin = ha("V", [("T", t0), ("P", p), ("W", 0.0)]).unwrap_or(0.0);
+        let vmax = ha("V", [("T", t1), ("P", p), ("R", 1.0)]).unwrap_or(0.0);
         for v in multiples(vmin, vmax, o.v_step.max(0.001)) {
-            let Ok(ts) = ha("T", "V", v, "P", p, "R", 1.0) else { continue };
+            let Some(ts) = ha("T", [("V", v), ("P", p), ("R", 1.0)]) else { continue };
             let w_top = ws(ts, 1.0);
-            let c: Vec<[f64; 2]> = (0..=10).map(|k| w_top * k as f64 / 10.0).filter_map(|w| ha("T", "V", v, "P", p, "W", w).ok().map(|t| [t, w])).collect();
+            let c: Vec<[f64; 2]> = (0..=10).map(|k| w_top * k as f64 / 10.0).filter_map(|w| ha("T", [("V", v), ("P", p), ("W", w)]).map(|t| [t, w])).collect();
             cs.push((format!("{v:.2} m³/kg"), c));
         }
         line_set(&mut spec, cs, LineKind::DashDot, [204, 121, 167], false);
@@ -291,9 +291,9 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                 let w = if let Some(w) = get(&o.map_w, k, Dim::NONE) {
                     Some(w)
                 } else if let Some(r) = get(&o.map_rh, k, Dim::NONE) {
-                    ha("W", "T", t, "P", pk, "R", r).ok()
+                    ha("W", [("T", t), ("P", pk), ("R", r)])
                 } else if let Some(h) = get(&o.map_h, k, Dim::SPEC_ENERGY) {
-                    ha("W", "T", t, "P", pk, "H", h).ok()
+                    ha("W", [("T", t), ("P", pk), ("H", h)])
                 } else {
                     None
                 };
@@ -336,7 +336,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             dots.tips = states
                 .iter()
                 .map(|(k, q)| {
-                    let rh = ha("R", "T", q[0], "P", p, "W", q[1]).unwrap_or(f64::NAN);
+                    let rh = ha("R", [("T", q[0]), ("P", p), ("W", q[1])]).unwrap_or(f64::NAN);
                     format!(
                         "State {k}\nT = {} {}\nw = {} {}\nRH = {} %",
                         fmt_val(tu.from_si(q[0]), -1),

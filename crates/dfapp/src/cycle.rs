@@ -10,7 +10,9 @@ use crate::pdf::{self, Align, Pdf};
 use crate::studies_ui::conv;
 use crate::varname;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 // ------------------------------------------------------------------ model
 
@@ -702,11 +704,24 @@ impl CycleDiagram {
     }
     /// World polyline of a link: stubs out of both ports and an orthogonal
     /// (Manhattan) route between them.
-    fn route(&self, l: &Link) -> Option<Vec<[f32; 2]>> {
+    fn route(&self, l: &Link, boxes: &[Bx]) -> Option<Vec<[f32; 2]>> {
         let (_, a, da) = self.comp(l.from.0)?.port(l.from.1)?;
         let (_, b, db) = self.comp(l.to.0)?.port(l.to.1)?;
-        let boxes: Vec<Bx> = self.comps.iter().filter(|c| c.kind != Kind::Label).map(|c| c.bbox()).collect();
-        Some(route(a, da, b, db, &boxes))
+        Some(route(a, da, b, db, boxes))
+    }
+    /// Boxes and routes of the diagram as it is now, computed again only
+    /// when a component or a connection has changed since the last call
+    /// (they take a search per stream, and a frame needs them many times).
+    fn geometry(&self) -> Rc<Geometry> {
+        thread_local! {
+            static LAST: RefCell<Option<Rc<Geometry>>> = const { RefCell::new(None) };
+        }
+        if let Some(g) = LAST.with_borrow(|g| g.clone()).filter(|g| g.is_of(self)) {
+            return g;
+        }
+        let g = Rc::new(Geometry::new(self));
+        LAST.set(Some(g.clone()));
+        g
     }
     fn bounds(&self) -> Option<([f32; 2], [f32; 2])> {
         let mut lo = [f32::MAX; 2];
@@ -716,8 +731,8 @@ impl CycleDiagram {
             lo = [lo[0].min(a[0]), lo[1].min(a[1])];
             hi = [hi[0].max(b[0]), hi[1].max(b[1])];
         }
-        for l in &self.links {
-            for p in self.route(l).unwrap_or_default() {
+        for route in &self.geometry().routes {
+            for p in route.iter().flatten() {
                 lo = [lo[0].min(p[0]), lo[1].min(p[1])];
                 hi = [hi[0].max(p[0]), hi[1].max(p[1])];
             }
@@ -727,6 +742,52 @@ impl CycleDiagram {
 }
 
 type Bx = ([f32; 2], [f32; 2]);
+
+/// What the box and the ports of a component depend on.
+#[derive(PartialEq)]
+struct Placed {
+    id: u32,
+    kind: Kind,
+    pos: [u32; 2],
+    rot: u8,
+    flip: bool,
+    anchors: Vec<u8>,
+}
+
+/// Boxes of the components and routes of the streams of a diagram.
+struct Geometry {
+    comps: Vec<Placed>,
+    ends: Vec<[(u32, usize); 2]>,
+    /// Boxes of the components other than text labels, by component id.
+    boxes: Vec<(u32, Bx)>,
+    /// Route of each link, in the order of the links (`None`: an end is on
+    /// no port).
+    routes: Vec<Option<Vec<[f32; 2]>>>,
+}
+
+impl Geometry {
+    fn new(d: &CycleDiagram) -> Self {
+        let boxes: Vec<(u32, Bx)> = d.comps.iter().filter(|c| c.kind != Kind::Label).map(|c| (c.id, c.bbox())).collect();
+        let only: Vec<Bx> = boxes.iter().map(|b| b.1).collect();
+        Geometry {
+            comps: d.comps.iter().map(|c| Placed { id: c.id, kind: c.kind, pos: c.pos.map(f32::to_bits), rot: c.rot, flip: c.flip, anchors: c.anchors.clone() }).collect(),
+            ends: d.links.iter().map(|l| [l.from, l.to]).collect(),
+            routes: d.links.iter().map(|l| d.route(l, &only)).collect(),
+            boxes,
+        }
+    }
+    /// Is this the geometry of `d` as it is now?
+    fn is_of(&self, d: &CycleDiagram) -> bool {
+        self.comps.len() == d.comps.len()
+            && self.ends.len() == d.links.len()
+            && self
+                .comps
+                .iter()
+                .zip(&d.comps)
+                .all(|(a, c)| a.id == c.id && a.kind == c.kind && a.pos == c.pos.map(f32::to_bits) && a.rot == c.rot && a.flip == c.flip && a.anchors == c.anchors)
+            && self.ends.iter().zip(&d.links).all(|(e, l)| *e == [l.from, l.to])
+    }
+}
 
 /// Does the axis-aligned segment p-q pass through the interior of box `b`?
 fn seg_hits_box(p: [f32; 2], q: [f32; 2], b: &Bx) -> bool {
@@ -825,7 +886,7 @@ fn route(a: [f32; 2], da: [f32; 2], b: [f32; 2], db: [f32; 2], boxes: &[Bx]) -> 
         let bad_in = (d1[0] * db[0] + d1[1] * db[1]) > -0.5;
         len + BEND * (n - 1) as f32 + 2000.0 * hits as f32 + 400.0 * (bad_out as u32 + bad_in as u32) as f32
     };
-    cands.iter().map(|c| full(c)).min_by(|x, y| score(x).total_cmp(&score(y))).unwrap()
+    cands.iter().map(|c| full(c)).map(|f| (score(&f), f)).min_by(|x, y| x.0.total_cmp(&y.0)).unwrap().1
 }
 
 /// Drop collinear middle points of a polyline.
@@ -885,13 +946,13 @@ fn label_side(d: &CycleDiagram, c: &Comp, w: f32, h: f32) -> (usize, [f32; 2]) {
         (2, [hi[0] + 5.0, my], ([hi[0] + 5.0, my - h / 2.0], [hi[0] + 5.0 + w, my + h / 2.0])),
         (3, [lo[0] - 5.0, my], ([lo[0] - 5.0 - w, my - h / 2.0], [lo[0] - 5.0, my + h / 2.0])),
     ];
-    let routes: Vec<Vec<[f32; 2]>> = d.links.iter().filter_map(|l| d.route(l)).collect();
-    let others: Vec<Bx> = d.comps.iter().filter(|o| o.id != c.id && o.kind != Kind::Label).map(|o| o.bbox()).collect();
+    let g = d.geometry();
+    let others = || g.boxes.iter().filter(|(id, _)| *id != c.id).map(|(_, b)| b);
     let overlap = |a: &Bx, b: &Bx| a.0[0] < b.1[0] && a.1[0] > b.0[0] && a.0[1] < b.1[1] && a.1[1] > b.0[1];
     let mut best = (usize::MAX, 0, cands[0].1);
     for (side, anchor, bx) in cands {
         let bx = ([bx.0[0] - 2.0, bx.0[1] - 2.0], [bx.1[0] + 2.0, bx.1[1] + 2.0]);
-        let hits = routes.iter().filter(|r| r.windows(2).any(|s| seg_hits_box(s[0], s[1], &bx))).count() + 2 * others.iter().filter(|o| overlap(o, &bx)).count();
+        let hits = g.routes.iter().flatten().filter(|r| r.windows(2).any(|s| seg_hits_box(s[0], s[1], &bx))).count() + 2 * others().filter(|o| overlap(o, &bx)).count();
         if hits < best.0 {
             best = (hits, side, anchor);
             if hits == 0 {
@@ -1024,9 +1085,9 @@ impl CycleInputs<'_> {
             CROSS_SLOTS[i].1.iter().find(|c| bases.iter().any(|b| b == *c)).map(|c| c.to_string())
         })
     }
-    /// The four numbers of a cross label (no names, no units).
-    fn cross_values(&self, d: &CycleDiagram, k: i64) -> [String; 4] {
-        let b = self.cross_bases(d);
+    /// The four numbers of a cross label (no names, no units) for the
+    /// quadrants of [`Self::cross_bases`].
+    fn cross_values(&self, b: &[Option<String>; 4], k: i64) -> [String; 4] {
         std::array::from_fn(|i| b[i].as_ref().and_then(|b| self.value(&format!("{b}[{k}]"))).map(|v| fmt_sig(v.1)).unwrap_or_default())
     }
     /// Units of the four quadrants (legend).
@@ -1039,8 +1100,9 @@ impl CycleInputs<'_> {
     }
     fn array_bases(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for v in &self.analysis.model.vars {
-            if v.index.len() == 1 && !out.contains(&v.base) {
+            if v.index.len() == 1 && seen.insert(&v.base) {
                 out.push(v.base.clone());
             }
         }
@@ -1048,7 +1110,7 @@ impl CycleInputs<'_> {
     }
     fn scalars(&self) -> Vec<String> {
         let mut v: Vec<String> = self.analysis.model.vars.iter().filter(|v| v.index.is_empty()).map(|v| v.display.clone()).collect();
-        v.sort_by(|a, b| crate::app::natord(&a.to_lowercase(), &b.to_lowercase()));
+        v.sort_by_cached_key(|a| crate::app::natkey(&a.to_lowercase()));
         v
     }
 }
@@ -2201,7 +2263,7 @@ impl CycleUi {
                         if let Some(l) = d.links.iter_mut().find(|l| l.id == id) {
                             l.label_off = Some(o);
                         }
-                    } else if let (Some(q), Some(pts)) = (pointer, d.links.iter().find(|l| l.id == id).and_then(|l| d.route(l))) {
+                    } else if let (Some(q), Some(pts)) = (pointer, d.links.iter().position(|l| l.id == id).and_then(|i| d.geometry().routes[i].clone())) {
                         let f = project_on(&pts, view.w(q));
                         if let Some(l) = d.links.iter_mut().find(|l| l.id == id) {
                             l.label_t = Some(f);
@@ -2325,8 +2387,10 @@ impl CycleUi {
                 Rect::from_two_pos(view.s(lo), view.s(hi)).expand(2.0)
             })
             .collect();
-        for l in &d.links {
-            let Some(pts) = d.route(l) else { continue };
+        let geometry = d.geometry();
+        let cross_bases = inp.cross_bases(d);
+        for (l, route) in d.links.iter().zip(&geometry.routes) {
+            let Some(pts) = route else { continue };
             let sel = self.sel == Some(Sel::Link(l.id));
             let col = if sel { Color32::from_rgb(255, 170, 0) } else { l.color.map(c32).unwrap_or(line) };
             let sp: Vec<Pos2> = pts.iter().map(|p| view.s(*p)).collect();
@@ -2340,7 +2404,7 @@ impl CycleUi {
                 painter.add(egui::Shape::convex_polygon(vec![b, b - dir * s * 1.6 + n * s * 0.7, b - dir * s * 1.6 - n * s * 0.7], col, Stroke::NONE));
             }
             if let Some(k) = l.state {
-                let (m, dir) = point_at(&pts, l.label_t.unwrap_or(0.5));
+                let (m, dir) = point_at(pts, l.label_t.unwrap_or(0.5));
                 let c = view.s(m);
                 let horizontal = dir[0].abs() > dir[1].abs();
                 // label scale: fixed screen size unless it follows the zoom
@@ -2354,7 +2418,7 @@ impl CycleUi {
                 };
                 let mut hit = Rect::from_center_size(c, Vec2::splat(2.0 * r));
                 let mut off_used = [0.0, 0.0];
-                let cross = if d.show_values && d.label_style == LabelStyle::Cross { Some(inp.cross_values(d, k)) } else { None };
+                let cross = if d.show_values && d.label_style == LabelStyle::Cross { Some(inp.cross_values(&cross_bases, k)) } else { None };
                 if let Some(v) = cross.filter(|v| v.iter().any(|x| !x.is_empty())) {
                     // cross label: P | T over m | h
                     let font = egui::FontId::proportional(11.0 * ls);
@@ -2650,7 +2714,8 @@ fn hit_comp(d: &CycleDiagram, view: &View, pos: Pos2) -> Option<u32> {
 }
 
 fn hit_link(d: &CycleDiagram, view: &View, pos: Pos2) -> Option<u32> {
-    d.links.iter().find(|l| d.route(l).is_some_and(|pts| pts.windows(2).any(|w| seg_dist(pos, view.s(w[0]), view.s(w[1])) < 5.0))).map(|l| l.id)
+    let g = d.geometry();
+    d.links.iter().zip(&g.routes).find(|(_, r)| r.as_ref().is_some_and(|pts| pts.windows(2).any(|w| seg_dist(pos, view.s(w[0]), view.s(w[1])) < 5.0))).map(|(l, _)| l.id)
 }
 
 fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -2734,8 +2799,10 @@ fn draw_flowsheet<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInp
         let t = |p: [f32; 2]| [ox + (p[0] - lo[0]) * s, oy + (p[1] - lo[1]) * s];
         let lw = (1.1 * s).clamp(0.5, 1.4);
         let mut labels = Vec::new();
-        for l in &d.links {
-            let Some(pts) = d.route(l) else { continue };
+        let geometry = d.geometry();
+        let cross_bases = inp.cross_bases(d);
+        for (l, route) in d.links.iter().zip(&geometry.routes) {
+            let Some(pts) = route else { continue };
             let tp: Vec<[f32; 2]> = pts.iter().map(|p| t(*p)).collect();
             let lc = l.color.unwrap_or(black);
             page.polyline(&tp, false, lw, Some(lc), None, None);
@@ -2779,7 +2846,7 @@ fn draw_flowsheet<C: pdf::Canvas>(page: &mut C, d: &CycleDiagram, inp: &CycleInp
                 page.circle(c, r * s, 0.6, Some(lc), Some(white));
                 page.text(c[0], c[1] + r * s * 0.38, 10.5 * f * s, &k.to_string(), false, Align::Center, black);
             };
-            let cross = if d.show_values && d.label_style == LabelStyle::Cross { Some(inp.cross_values(d, k)) } else { None };
+            let cross = if d.show_values && d.label_style == LabelStyle::Cross { Some(inp.cross_values(&cross_bases, k)) } else { None };
             if let Some(v) = cross.filter(|v| v.iter().any(|x| !x.is_empty())) {
                 let fs = 11.0 * f;
                 let pad = 3.0 * f;
@@ -3240,6 +3307,43 @@ mod tests {
         assert_eq!(Kind::Economizer.group().name, "HRSG");
         assert_eq!(Kind::AirCondenser.base(), Kind::Cooler);
         assert_eq!(crate::icons::source("hrsg").uri(), Some("bytes://../assets/icons/hrsg.svg"));
+    }
+
+    /// The kept routes are those of the diagram as it is, whatever changed.
+    #[test]
+    fn kept_routes_follow_the_diagram() {
+        let check = |d: &CycleDiagram| {
+            let g = d.geometry();
+            let boxes: Vec<Bx> = d.comps.iter().filter(|c| c.kind != Kind::Label).map(|c| c.bbox()).collect();
+            assert_eq!(g.boxes.iter().map(|b| b.1).collect::<Vec<_>>(), boxes);
+            assert_eq!(g.routes, d.links.iter().map(|l| d.route(l, &boxes)).collect::<Vec<_>>());
+            assert!(Rc::ptr_eq(&g, &d.geometry()), "kept while nothing changes");
+        };
+        let mut d = rankine_diagram();
+        check(&d);
+        d.comps[0].pos[0] += 7.0;
+        check(&d);
+        d.comps[1].rot = 1;
+        check(&d);
+        d.comps[1].flip = !d.comps[1].flip;
+        check(&d);
+        d.comps[0].anchors = vec![1];
+        check(&d);
+        d.comps[2].kind = Kind::Pipe;
+        check(&d);
+        d.links.swap(0, 1);
+        check(&d);
+        d.links[0].to = d.links[1].to;
+        check(&d);
+        d.links.pop();
+        check(&d);
+        // an end on a component that is gone: no route
+        d.comps.remove(0);
+        check(&d);
+        assert!(d.geometry().routes.iter().any(|r| r.is_none()));
+        // another diagram in between
+        check(&rankine_diagram());
+        check(&d);
     }
 
     #[test]

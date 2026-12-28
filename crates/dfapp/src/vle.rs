@@ -167,7 +167,8 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     if !v.is_finite() {
         return spec;
     }
-    let (bub, dew, warn) = curves(o, at_si);
+    let kept = crate::curves::mixture(o, at_si);
+    let (bub, dew, warn) = &*kept;
     let conv = |c: &[[f64; 2]]| -> Vec<[f64; 2]> {
         c.iter()
             .map(|p| match o.mode {
@@ -177,7 +178,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             })
             .collect()
     };
-    for (c, color, alpha, name) in [(&bub, o.bubble, o.alpha[0], "Bubble curve (liquid)"), (&dew, o.dew, o.alpha[1], "Dew curve (vapour)")] {
+    for (c, color, alpha, name) in [(bub, o.bubble, o.alpha[0], "Bubble curve (liquid)"), (dew, o.dew, o.alpha[1], "Dew curve (vapour)")] {
         let pts = conv(c);
         let mut s = SeriesSpec::line(pts.clone(), color, st.line_pt * 1.3);
         s.alpha = alpha;
@@ -200,7 +201,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
                 let pts: Vec<[f64; 2]> = (0..=60)
                     .filter_map(|i| {
                         let t = tmin + (tc - tmin) * i as f64 / 60.0;
-                        backend::props_si("P", "T", t.min(tc - 1e-3), "Q", 0.0, &cf).ok().map(|p| [tu.from_si(t), pu.from_si(p)])
+                        crate::curves::p_sat(&cf, t.min(tc - 1e-3)).map(|p| [tu.from_si(t), pu.from_si(p)])
                     })
                     .collect();
                 let mut s = SeriesSpec::line(pts, st.ink().aux, st.line_pt * 0.7);
@@ -223,7 +224,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
             spec.texts.push(TextSpec { at: [x, y], text: label.clone(), color: None, above: true, bold: true, rel: 0.85, pin: None });
         }
     }
-    spec.notes.extend(warn);
+    spec.notes.extend(warn.iter().cloned());
     spec
 }
 

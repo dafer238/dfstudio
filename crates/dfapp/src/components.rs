@@ -884,11 +884,11 @@ fn process_chart(fm: &Fmt, diag: PathDiagram, pairs: &[(&str, &St, &St, Proc, [u
     // dome of the main fluid (entropy and enthalpy on CoolProp's scale; the
     // offset of the first stream shifts enthalpies to the model scale)
     let off = pairs.iter().find(|p| p.1.fluid.as_deref() == Some(fluid.as_str())).map(|p| p.1.h_off).unwrap_or(0.0);
-    let dome = dfcore::diagrams::dome(&fluid, if x == Key::V { Key::V } else { x }, y, 240).ok().map(|dm| {
-        let fix = |c: Vec<[f64; 2]>| c.into_iter().map(|p| [if x == Key::H { p[0] + off } else { p[0] }, if y == Key::H { p[1] + off } else { p[1] }]).collect::<Vec<_>>();
+    let dome = crate::curves::dome(&fluid, x, y, 240).ok().map(|dm| {
+        let fix = |c: &[[f64; 2]]| c.iter().map(|p| [if x == Key::H { p[0] + off } else { p[0] }, if y == Key::H { p[1] + off } else { p[1] }]).collect::<Vec<_>>();
         [
-            ChartLine { name: "saturated liquid".into(), color: GREY, pts: tr(fix(dm.liquid)), dashed: false, markers: false },
-            ChartLine { name: "saturated vapour".into(), color: GREY, pts: tr(fix(dm.vapor)), dashed: false, markers: false },
+            ChartLine { name: "saturated liquid".into(), color: GREY, pts: tr(fix(&dm.liquid)), dashed: false, markers: false },
+            ChartLine { name: "saturated vapour".into(), color: GREY, pts: tr(fix(&dm.vapor)), dashed: false, markers: false },
         ]
     });
     let mut any = false;
@@ -1601,7 +1601,7 @@ pub fn params_ui(ui: &mut egui::Ui, d: &mut CycleDiagram, id: u32, inp: &CycleIn
     }
     let scalars: Vec<String> = {
         let mut v: Vec<String> = inp.analysis.model.vars.iter().filter(|v| v.index.is_empty()).map(|v| v.display.clone()).collect();
-        v.sort_by(|a, b| crate::app::natord(&a.to_lowercase(), &b.to_lowercase()));
+        v.sort_by_cached_key(|a| crate::app::natkey(&a.to_lowercase()));
         v
     };
     let machines: Vec<(u32, String, Kind)> =

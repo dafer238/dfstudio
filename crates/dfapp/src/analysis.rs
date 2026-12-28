@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Request {
@@ -129,13 +129,33 @@ pub struct Worker {
     /// Generation of the last request submitted, and of the last solve.
     latest: u64,
     latest_solve: u64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Closing the application: stop the thread and wait for its end. Left to
+/// itself it frees its CoolProp states while the process unloads CoolProp,
+/// and the two together corrupt the heap (a crash on closing).
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+        self.tx = channel().0; // the thread's loop ends without a sender
+        let Some(t) = self.thread.take() else { return };
+        // a long step that cannot be stopped does not hold the window back
+        let t0 = Instant::now();
+        while !t.is_finished() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if t.is_finished() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Worker {
     pub fn new(ctx: eframe::egui::Context) -> Worker {
         let (tx, rx_req) = channel::<Request>();
         let (tx_res, rx) = channel::<Analysis>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("dfstudio-analysis".into())
             .stack_size(32 << 20)
             .spawn(move || {
@@ -171,7 +191,7 @@ impl Worker {
                 }
             })
             .expect("spawn analysis thread");
-        Worker { tx, rx, busy: false, solving: false, cancel: Arc::new(AtomicBool::new(false)), progress: Default::default(), latest: 0, latest_solve: 0 }
+        Worker { tx, rx, busy: false, solving: false, cancel: Arc::new(AtomicBool::new(false)), progress: Default::default(), latest: 0, latest_solve: 0, thread: Some(thread) }
     }
 
     pub fn submit(&mut self, mut r: Request) {
@@ -378,7 +398,6 @@ pub(crate) fn run(req: Request) -> Analysis {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn request(gen: u64, text: &str, limit: f64) -> Request {
         Request {
