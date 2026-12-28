@@ -6,6 +6,8 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-28
+
 ### Fixed
 - **Parametric tables: rows far from the script's values could converge to
   another solution of the equations**, such as the trivial one with zero
@@ -1090,7 +1092,9 @@ First public release.
   needed for the latter) and portable zip; universal macOS DMG; Linux
   AppImage. Example projects included.
 
-[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.9.1...HEAD
+[Unreleased]: https://github.com/dafer238/dfstudio/compare/v1.10.1...HEAD
+[1.10.1]: https://github.com/dafer238/dfstudio/compare/v1.10.0...v1.10.1
+[1.10.0]: https://github.com/dafer238/dfstudio/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/dafer238/dfstudio/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/dafer238/dfstudio/compare/v1.8.2...v1.9.0
 [1.8.2]: https://github.com/dafer238/dfstudio/compare/v1.8.1...v1.8.2
