@@ -37,6 +37,18 @@ Results that were wrong without a message:
   the old unit under the new heading.
 - **Removing an output while its table runs** put values under the wrong
   heading.
+- **Arrays with elements in different units** (`P[1] = 1 [bar]`,
+  `P[2] = 500 [kPa]`): the Arrays table and its CSV, the exported tables, the
+  state table and cross labels of the cycle diagram and the array plots
+  wrote each element in its own unit under the heading of the first (1 and
+  500 under *bar*). Every element is now in the unit of the heading.
+- **Charts with values in different units**: in bar, waterfall, pie, Sankey
+  and distribution charts, `500 [kW]` and `2 [MW]` were drawn as 500 and 2;
+  an expression such as `W_1 + W_2` added them so. All are now taken in the
+  unit of the first. Pressures, temperatures, duties and mass flows typed in
+  the composite curves, psychrometric chart and phase diagrams are read in
+  the unit the field asks for.
+- **An angle of a model in degrees shown in radians** kept its number.
 - `T1 = 300; P1 = 5 {bar}` gave the unit to both equations.
 
 Lost data and crashes:
@@ -50,6 +62,16 @@ Lost data and crashes:
 - Parameter matching did not read the files of `$Include` and lookup tables,
   and ignored the Initial values table.
 - A failed auto-save was reported as saved.
+- The results of a component of the cycle diagram kept the old units and
+  decimals after changing them, until the next solution.
+- A 3D plot or colour bar of values that differ only in the last digits used
+  all the memory and closed the program.
+- Contour lines were missing where z is constant along a row or column of the
+  table, and came out in pieces with coordinates above about 1e7 (a pressure
+  in Pa).
+- The fluid of a script with decimal commas was not found by the property
+  diagrams, composite curves and cycle diagram, and one named in a comment
+  counted.
 
 ## [1.9.1] - 2026-12-10
 

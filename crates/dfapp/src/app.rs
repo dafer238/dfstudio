@@ -2461,9 +2461,14 @@ impl DfApp {
             ui.label("No arrays in this model.");
             return;
         }
+        // unit of each column, the first element's: every element is shown in it
+        let units: Vec<String> = bases.iter().map(|b| idxs.iter().find_map(|k| cell.get(&(b.clone(), *k))).map(|&i| self.display(&a, i, 0.0).1).unwrap_or_default()).collect();
+        let shown = |i: usize, x: f64, unit: &str| {
+            let (x, u) = self.display(&a, i, x);
+            crate::studies_ui::to_shared(m, x, &u, unit)
+        };
         let disp: HashMap<String, String> = m.vars.iter().filter(|v| v.index.len() == 1).map(|v| (v.base.clone(), v.display.split('[').next().unwrap_or("").to_string())).collect();
         // export: the table as shown (display units), full precision
-        let du = &self.units;
         let table = |sep: char| -> String {
             let q = |t: &str| {
                 if sep == ',' && (t.contains(',') || t.contains('"')) {
@@ -2473,8 +2478,7 @@ impl DfApp {
                 }
             };
             let mut out = String::from("i");
-            for b in &bases {
-                let unit = idxs.iter().find_map(|k| cell.get(&(b.clone(), *k))).map(|&i| display_in(du, &a, i, 0.0).1).unwrap_or_default();
+            for (b, unit) in bases.iter().zip(&units) {
                 let h = if unit.is_empty() { disp[b].clone() } else { format!("{} [{unit}]", disp[b]) };
                 out.push(sep);
                 out += &q(&h);
@@ -2482,11 +2486,11 @@ impl DfApp {
             out.push('\n');
             for k in &idxs {
                 out += &k.to_string();
-                for b in &bases {
+                for (b, unit) in bases.iter().zip(&units) {
                     out.push(sep);
                     if let (Some(&i), Some(sol)) = (cell.get(&(b.clone(), *k)), &a.solution) {
                         if sol.known[i] {
-                            out += &format!("{}", display_in(du, &a, i, sol.x[i]).0);
+                            out += &format!("{}", shown(i, sol.x[i], unit));
                         }
                     }
                 }
@@ -2494,6 +2498,23 @@ impl DfApp {
             }
             out
         };
+        // each column in display units, aligned on the decimal point (empty
+        // where an array has no such index)
+        let cols: Vec<Vec<String>> = bases
+            .iter()
+            .zip(&units)
+            .map(|(b, unit)| {
+                let c: Vec<String> = idxs
+                    .iter()
+                    .map(|k| match (cell.get(&(b.clone(), *k)), &a.solution) {
+                        (Some(&i), Some(sol)) if sol.known[i] => crate::numfmt::fmt(shown(i, sol.x[i], unit)),
+                        (Some(_), _) => "—".into(),
+                        (None, _) => String::new(),
+                    })
+                    .collect();
+                crate::numfmt::align(&c)
+            })
+            .collect();
         let path = self.s.path.clone();
         let mut status: Option<String> = None;
         ui.horizontal(|ui| {
@@ -2515,22 +2536,6 @@ impl DfApp {
         if let Some(st) = status {
             self.status = st;
         }
-        // each column in display units, aligned on the decimal point (empty
-        // where an array has no such index)
-        let cols: Vec<Vec<String>> = bases
-            .iter()
-            .map(|b| {
-                let c: Vec<String> = idxs
-                    .iter()
-                    .map(|k| match (cell.get(&(b.clone(), *k)), &a.solution) {
-                        (Some(&i), Some(sol)) if sol.known[i] => crate::numfmt::fmt(self.display(&a, i, sol.x[i]).0),
-                        (Some(_), _) => "—".into(),
-                        (None, _) => String::new(),
-                    })
-                    .collect();
-                crate::numfmt::align(&c)
-            })
-            .collect();
         egui::ScrollArea::horizontal().show(ui, |ui| {
             let mut tb = TableBuilder::new(ui).striped(true).column(Column::exact(50.0));
             for _ in &bases {
@@ -2540,13 +2545,11 @@ impl DfApp {
                 h.col(|ui| {
                     ui.strong("i");
                 });
-                for b in &bases {
-                    // unit of the first element
-                    let unit = idxs.iter().find_map(|k| cell.get(&(b.clone(), *k))).map(|&i| self.display(&a, i, 0.0).1).unwrap_or_default();
+                for (b, unit) in bases.iter().zip(&units) {
                     h.col(|ui| {
                         ui.vertical(|ui| {
                             crate::varname::label(ui, &disp[b], RichText::new(&disp[b]).strong(), Some(ui.visuals().strong_text_color()));
-                            crate::varname::unit_label(ui, &unit);
+                            crate::varname::unit_label(ui, unit);
                         });
                     });
                 }
@@ -3394,7 +3397,7 @@ fn display_in_model(units: &HashMap<String, String>, a: &Analysis, i: usize, x: 
     let m = &a.model;
     if let Some(u) = units.get(&m.vars[i].name) {
         if let Ok(du) = parse_unit(u) {
-            let mu = m.unit_system.unit_for(du.dim);
+            let mu = m.unit_system.angle_unit(&du).unwrap_or_else(|| m.unit_system.unit_for(du.dim));
             return (mu.convert(x, &du), u.clone());
         }
     }

@@ -27,6 +27,29 @@ pub fn conv(model: &Model, display_units: &HashMap<String, String>, v: u32) -> (
     model.display_unit(v).unwrap_or_else(|| (Unit::none(), Unit::none()))
 }
 
+/// Whether values in `a` and `b` can share a scale: the same dimension, both
+/// temperature differences or neither, both angles or neither.
+pub(crate) fn same_quantity(model: &Model, a: &Unit, b: &Unit) -> bool {
+    let angle = |u: &Unit| model.unit_system.angle_unit(u).is_some();
+    a.dim == b.dim && a.is_delta() == b.is_delta() && angle(a) == angle(b)
+}
+
+/// `x`, in unit `from`, for a column or an axis headed `to`: elements of one
+/// array may each have their own display unit (`P[1] = 1 [bar]`,
+/// `P[2] = 500 [kPa]`). Unchanged when the quantities differ.
+pub fn to_shared(model: &Model, x: f64, from: &str, to: &str) -> f64 {
+    // no unit is written for a plain number
+    let named = |u: &str| if u.is_empty() { "-".to_string() } else { u.to_string() };
+    let (from, to) = (&named(from), &named(to));
+    if from == to {
+        return x;
+    }
+    match (model.parse_unit(from), model.parse_unit(to)) {
+        (Ok(a), Ok(b)) if same_quantity(model, &a, &b) => a.convert(x, &b),
+        _ => x,
+    }
+}
+
 /// What the results of a parametric table were solved for, to tell whether
 /// they still hold.
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

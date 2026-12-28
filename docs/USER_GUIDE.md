@@ -768,7 +768,9 @@ solution, the optimisation history, or values typed as **expressions** of
 the solution's variables (`W_PT`, `W_comp_el - W_MC - W_AC`,
 `m[5]*(h[5] - h[6])`, with `+ - * / ^`, `abs sqrt exp ln log10 min max`
 and `pi`), evaluated in the display units; the panel shows each value as
-you type. Every chart is drawn on screen from the same description as the
+you type. Variables of one quantity are all taken in the unit of the first
+one (or in that of the axis or field they are typed for), so powers in kW
+and MW can be added or drawn together. Every chart is drawn on screen from the same description as the
 exported figure, so the journal presets (IEEE, Elsevier, ...), fonts, sizes
 and colours apply to it as to the other plots, and *Export* writes it as
 SVG, PDF, EMF, PNG, JPEG or a Python (matplotlib) script.

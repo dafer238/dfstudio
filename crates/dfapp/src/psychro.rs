@@ -159,7 +159,7 @@ pub fn spec(def: &PlotDef, inp: &PlotInputs, st: &PlotStyle) -> PlotSpec {
     let m = &inp.analysis.model;
     let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::PRESSURE, crate::units_ui::Kind::Plain, &m.unit_system);
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units).axis(&pu);
     let p = if o.pressure.trim().is_empty() { 101_325.0 } else { pu.to_si(scope.num(&o.pressure)) };
     let wk = if o.g_per_kg { 1000.0 } else { 1.0 };
     let mut spec = PlotSpec { title: def.title.clone(), legend: def.legend, grid: def.grid, ..Default::default() };
@@ -361,7 +361,7 @@ pub fn side(ui: &mut egui::Ui, def: &mut PlotDef, inp: &PlotInputs) {
     let m = &inp.analysis.model;
     let tu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::TEMP, crate::units_ui::Kind::Plain, &m.unit_system);
     let pu = crate::units_ui::dim_unit(inp.unit_prefs, Dim::PRESSURE, crate::units_ui::Kind::Plain, &m.unit_system);
-    let scope = Scope { analysis: inp.analysis, display_units: inp.display_units };
+    let scope = Scope::new(inp.analysis, inp.display_units).axis(&pu);
     let o = &mut def.ch.psychro;
     ui.horizontal(|ui| {
         ui.label(format!("Pressure [{}]", pu.symbol));
