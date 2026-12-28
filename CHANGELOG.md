@@ -36,6 +36,19 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
   project. PNG files are several times smaller. `cargo test --release -p
   dfapp --features bench-io bench_io -- --nocapture` measures time and
   memory of each operation.
+- **Parametric tables give the same results on any computer**: the rows a row
+  starts from depended on the number of processor cores, which changed the
+  last digits. They are now solved from coarse to fine, each from the
+  interpolation of its two solved neighbours, in an order that depends only
+  on the table, so the results are the same to the last bit on any number
+  of cores (unless a row reaches the time limit).
+- **Parametric tables: less work and memory**: the equations that no input
+  changes are solved once for the whole table, goal seek or optimisation; a
+  row that fails in a directly computed equation is not tried again from
+  other start values; rows keep only what the table needs. Tables with many
+  rows without a solution are much faster.
+- **Large parametric tables no longer slow the window down**: only the rows
+  in view are formatted on each frame (20 000 rows: 0.4 ms instead of 12 ms).
 
 ### Fixed
 - **Results that depend on a block that failed** were computed from its
@@ -58,6 +71,10 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 - **Saving a script** (`.dfs`, `.txt`) no longer risks losing it if the
   program or the disk fails halfway: the old version stays until the new one
   is complete.
+- **Parametric rows no longer use up each other's time limit**: a row waiting
+  for a gradient computed in parallel could be given another row to solve
+  meanwhile, whose time counted against its own limit and whose function
+  warnings could mix with its own.
 
 Results that were wrong without a message:
 - **Negative temperatures with a unit**: `T = -10 [C]` in a K model gave

@@ -387,11 +387,103 @@ fn Scratch_val(s: &Scratch, n: u32) -> f64 {
     crate::tape::Tape::node_value(s, n)
 }
 
+/// The blocks of a plan that do not depend on the variables a study varies,
+/// solved once and reused in every evaluation ([`solve_common`]).
+#[derive(Debug, Clone, Default)]
+pub struct Common {
+    /// Report of each solved block (`None`: solved in every evaluation).
+    blocks: Vec<Option<BlockReport>>,
+    values: Vec<(VarId, f64)>,
+    /// Scaled residual of the equations of the solved blocks.
+    residuals: Vec<Option<f64>>,
+    warnings: Vec<String>,
+}
+
+impl Common {
+    /// Number of blocks solved.
+    pub fn len(&self) -> usize {
+        self.blocks.iter().flatten().count()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Whether block `k` of the plan is one of them.
+    pub fn has(&self, k: usize) -> bool {
+        self.blocks[k].is_some()
+    }
+}
+
+/// Solve the blocks of `plan` that do not depend on `inputs`, directly or
+/// through other blocks, from the start values `x`. A block that does not
+/// converge is left, with those that depend on it, to each evaluation, which
+/// may start it from other values.
+pub fn solve_common(model: &Model, plan: &Plan, inputs: &[VarId], x: &[f64], opts: &SolveOptions) -> Common {
+    let mut out = Common { blocks: vec![None; plan.blocks.len()], residuals: vec![None; model.eqs.len()], ..Default::default() };
+    let mut x = x.to_vec();
+    let mut varies = vec![false; model.vars.len()];
+    inputs.iter().for_each(|v| varies[*v as usize] = true);
+    let mut known = plan.fixed.clone();
+    let mut ctx = Ctx::new(model);
+    crate::funcs::take_warnings();
+    for (bi, b) in plan.blocks.iter().enumerate() {
+        let depends = b.eqs.iter().any(|e| model.eqs[*e as usize].vars.iter().any(|v| varies[*v as usize]));
+        if !depends && !opts.cancelled() {
+            clamp_start(model, b, &mut x);
+            ctx.tears.clear();
+            ctx.timed_out = false;
+            let rep = match b.explicit {
+                Some(ex) => solve_explicit(&mut ctx, b, ex, &mut x),
+                None => solve_block(&mut ctx, b, &mut x, opts, &known),
+            };
+            // only the warnings at the solution count
+            crate::funcs::take_warnings();
+            let res: Option<Vec<f64>> = if rep.converged { b.eqs.iter().map(|e| ctx.resid(*e, &x)).collect() } else { None };
+            if let Some(res) = res {
+                for w in crate::funcs::take_warnings() {
+                    if !out.warnings.contains(&w) {
+                        out.warnings.push(w);
+                    }
+                }
+                for (e, r) in b.eqs.iter().zip(res) {
+                    out.residuals[*e as usize] = Some(r);
+                }
+                for v in &b.vars {
+                    known[*v as usize] = true;
+                    out.values.push((*v, x[*v as usize]));
+                }
+                out.blocks[bi] = Some(rep);
+                continue;
+            }
+        }
+        b.vars.iter().for_each(|v| varies[*v as usize] = true);
+    }
+    crate::funcs::take_warnings();
+    out
+}
+
+/// Bring the start values of a block's unknowns within their bounds.
+fn clamp_start(model: &Model, b: &PBlock, x: &mut [f64]) {
+    for &v in &b.vars {
+        if let Some((lo, hi)) = model.bounds.get(&v) {
+            x[v as usize] = x[v as usize].clamp(*lo, *hi);
+        }
+    }
+}
+
 /// Solve the model with a plan. `x` holds fixed values and initial guesses
 /// on entry and the solution on exit.
 pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOptions) -> Solution {
-    let t0 = Instant::now();
-    let mut ctx = Ctx { t0, ..Ctx::new(model) };
+    solve_with_common(model, plan, None, x, opts)
+}
+
+/// [`solve_with_plan`] with some blocks solved before ([`solve_common`],
+/// with the same model and plan).
+pub fn solve_with_common(model: &Model, plan: &Plan, common: Option<&Common>, x: &mut [f64], opts: &SolveOptions) -> Solution {
+    let mut ctx = Ctx::new(model);
+    let t0 = ctx.t0;
+    for (v, val) in common.iter().flat_map(|c| &c.values) {
+        x[*v as usize] = *val;
+    }
     let mut reports = Vec::with_capacity(plan.blocks.len());
     let mut known = plan.fixed.clone();
     let mut converged = true;
@@ -412,12 +504,12 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
             });
             continue;
         }
-        // bounds clamp of the initial guess
-        for &v in &b.vars {
-            if let Some((lo, hi)) = model.bounds.get(&v) {
-                x[v as usize] = x[v as usize].clamp(*lo, *hi);
-            }
+        if let Some(rep) = common.and_then(|c| c.blocks[bi].as_ref()) {
+            b.vars.iter().for_each(|v| known[*v as usize] = true);
+            reports.push(rep.clone());
+            continue;
         }
+        clamp_start(model, b, x);
         ctx.tears.clear();
         ctx.timed_out = false;
         if b.explicit.is_none() {
@@ -491,7 +583,10 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
             continue;
         }
         if eq.vars.iter().all(|v| known[*v as usize]) {
-            let r = ctx.resid(e as u32, x).unwrap_or(f64::NAN);
+            let r = match common.and_then(|c| c.residuals[e]) {
+                Some(r) => r,
+                None => ctx.resid(e as u32, x).unwrap_or(f64::NAN),
+            };
             residuals[e] = r;
             if r.is_nan() || r.abs() > max_res {
                 max_res = if r.is_nan() { f64::INFINITY } else { r.abs() };
@@ -522,7 +617,13 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
     if converged && msg.is_empty() {
         msg = format!("Solved {} equations in {} blocks, max residual {:.2e}", model.eqs.len(), plan.blocks.len(), max_res);
     }
+    let mut warnings = common.map(|c| c.warnings.clone()).unwrap_or_default();
     for w in crate::funcs::take_warnings() {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    }
+    for w in warnings {
         msg.push_str(&format!("\nWarning: {w}"));
     }
     Solution {
