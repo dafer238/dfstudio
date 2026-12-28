@@ -262,6 +262,11 @@ of the Newton form (Dennis and Schnabel, 1996, ch. 6; Nocedal and Wright,
    step) or f(t) < f·(1 − 10⁻⁴·t). Trial points where a property call
    fails (outside the fluid's range) are rejected like any other bad point.
    If no t is accepted, the step is discarded and the damping λ increased.
+   A trial point is given up as soon as the residuals evaluated so far make
+   f exceed the limit (or one cannot be evaluated): the equations of
+   arithmetic alone go first, then those with property calls and functions,
+   shared between the processor cores when they are costly. This saves
+   time and does not change which points are accepted.
 5. Stop when the largest scaled residual of the *original* equations
    is ≤ 1e-10 (converged); or when the iterations run out, the line search
    fails at λ = 1e6, or the iterates stagnate (relative step < 1e-15). A
@@ -442,6 +447,16 @@ state on every call. A property call with inputs (in₁, in₂) maps onto a
 CoolProp *flash* (P–T, P–h, P–s, h–s, T–x, ...). Fluid names are CoolProp
 names or aliases (`Water`, `CO2`, `R134a`, `IF97::Water`,
 `'CO2[0.9]&Argon[0.1]'`).
+
+A flash is an iterative solution of the equation of state and takes nearly
+all the time of a solve, while Newton's method needs each state several
+times (line search, Jacobian, residual of the equations as written) and
+often several properties of it. The results are therefore kept in memory
+(up to some 16 000, the oldest not in use are dropped) and shared by all threads: a
+call with exactly the same fluid and input values, to the last bit, returns
+the number CoolProp gave before. After a flash, the other common properties
+(T, P, h, s, u, density) that the model has asked for with the same kind of
+inputs are read from the same state.
 
 **Temperature with enthalpy or internal energy.** CoolProp cannot flash
 from (T, h) or (T, u). DeltaF Studio solves these by a one-dimensional search in

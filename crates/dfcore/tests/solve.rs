@@ -531,3 +531,17 @@ fn default_model_units_are_si() {
     assert!((val(&m, &s, "T") - 298.15).abs() < 1e-9);
     assert!((val(&m, &s, "P") - 2e5).abs() < 1e-6);
 }
+
+/// Variables computed from a block that failed are not solved either, in
+/// explicit blocks and in blocks that need iteration; the rest of the model
+/// is, and the message is that of the block that failed.
+#[test]
+fn results_of_a_failed_block_are_not_marked_solved() {
+    let m = compile("a = 1\nb = 2\ny = sqrt(a-b)\nx = 0*b\nz = x*y\nw = z + 1\nu + exp(u) = z + 3\nc = a + b\n", &CompileOptions::default());
+    assert!(!m.has_errors(), "{:?}", m.diagnostics);
+    let (_, s) = solve(&m, &SolveOptions::default());
+    assert!(!s.converged);
+    assert!(s.message.contains(" for y:"), "{}", s.message);
+    let known = |n: &str| s.known[m.var(n).unwrap() as usize];
+    assert_eq!(["a", "b", "x", "c", "y", "z", "w", "u"].map(known), [true, true, true, true, false, false, false, false]);
+}

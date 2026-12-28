@@ -7,12 +7,33 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 ## [Unreleased]
 
 ### Changed
+- **Faster solves, with the same results**: models dominated by property
+  calls solve faster (4.8 to 23 times on the sCO2 projects, 1.5 to 3 times on
+  small cycles; 4 cores). The solutions, the iterations
+  and the start-up are those of 1.9.1, bit by bit:
+  - a property at a state already calculated is taken from memory instead of
+    repeating CoolProp's iteration, and one flash gives every output the
+    model asks for at that state;
+  - a trial step of Newton's method is given up as soon as the residuals
+    known so far rule it out;
+  - the costly equations of a block are shared between the processor cores.
+- **Faster compilation while typing**: the molar mass of an ideal gas is
+  looked up once, not at every use (the largest sCO2 model: 62 ms to 8 ms).
+- The `solve_bench` example (`cargo run --release -p dfcore --example
+  solve_bench -- model.df`) measures the time and memory of compiling and
+  solving a model.
 - **Parametric tables keep their results** when the script, the columns or
   the rows change, with a notice above the table and its plots that they are
   out of date and why. The notice goes away when the equations and inputs are
   again those the table was solved for.
 
 ### Fixed
+- **Results that depend on a block that failed** were computed from its
+  leftover values and shown as solved. They are now marked as not solved,
+  and no time is spent iterating on them.
+- **Abort when the program ends** ("double free or corruption") if another
+  thread was still calculating properties, or ending, at that moment.
+
 Results that were wrong without a message:
 - **Negative temperatures with a unit**: `T = -10 [C]` in a K model gave
   -283.15 K instead of 263.15 K (and `-40 [F]` in a °C model, -4.44 °C instead of -40 °C); the
