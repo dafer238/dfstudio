@@ -16,6 +16,7 @@ use crate::funcs::ArgKind;
 use crate::structure::{analyze_active, EqStatus, Structure, VarStatus};
 use crate::tape::{Op, Scratch, VarId};
 use crate::units::{Dim, UnitSystem};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -174,6 +175,11 @@ struct PBlock {
     /// for each eq, position of each eq var in `vars` (or usize::MAX)
     cols: Vec<Vec<usize>>,
     explicit: Option<Explicit>,
+    /// Positions in `eqs`: first the equations of arithmetic alone, then
+    /// (from `calls` on) those with external functions, such as property
+    /// calls, which take nearly all the time (see [`trial_eval`]).
+    by_cost: Vec<u32>,
+    calls: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,7 +225,11 @@ impl Plan {
                 } else {
                     None
                 };
-                PBlock { eqs: b.eqs.clone(), vars: b.vars.clone(), cols, explicit }
+                let external = |i: &u32| model.eqs[b.eqs[*i as usize] as usize].tape.ops.iter().any(|op| matches!(op, Op::Ext(..)));
+                let (mut by_cost, ext): (Vec<u32>, Vec<u32>) = (0..b.eqs.len() as u32).partition(|i| !external(i));
+                let calls = by_cost.len();
+                by_cost.extend(ext);
+                PBlock { eqs: b.eqs.clone(), vars: b.vars.clone(), cols, explicit, by_cost, calls }
             })
             .collect();
         Plan { structure, fixed, blocks }
@@ -334,9 +344,28 @@ struct Ctx<'a> {
     /// block whose equations are costly to evaluate (e.g. an exchanger with
     /// an interior pinch search) reaches the robust start-up quickly.
     short_until: Option<Instant>,
+    /// Mean time (s) of one equation with external functions in the last
+    /// group evaluated by [`trial_eval`].
+    call_time: f64,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(model: &'a Model) -> Ctx<'a> {
+        Ctx {
+            model,
+            sc: Scratch::default(),
+            grad: Vec::new(),
+            natural: false,
+            deflate: Vec::new(),
+            deadline: None,
+            robust: false,
+            t0: Instant::now(),
+            tears: Vec::new(),
+            timed_out: false,
+            short_until: None,
+            call_time: 0.0,
+        }
+    }
     /// Whether the current iteration must stop: the user cancelled, or the
     /// solve ran out of time (the robust start-up's deadline, or the limit of
     /// a Newton run, `short_until`).
@@ -362,19 +391,7 @@ fn Scratch_val(s: &Scratch, n: u32) -> f64 {
 /// on entry and the solution on exit.
 pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOptions) -> Solution {
     let t0 = Instant::now();
-    let mut ctx = Ctx {
-        model,
-        sc: Scratch::default(),
-        grad: Vec::new(),
-        natural: false,
-        deflate: Vec::new(),
-        deadline: None,
-        robust: false,
-        t0,
-        tears: Vec::new(),
-        timed_out: false,
-        short_until: None,
-    };
+    let mut ctx = Ctx { t0, ..Ctx::new(model) };
     let mut reports = Vec::with_capacity(plan.blocks.len());
     let mut known = plan.fixed.clone();
     let mut converged = true;
@@ -413,7 +430,18 @@ pub fn solve_with_plan(model: &Model, plan: &Plan, x: &mut [f64], opts: &SolveOp
                 p.set_stage("Newton".into());
             });
         }
-        let rep = if let Some(ex) = b.explicit { solve_explicit(&mut ctx, b, ex, x) } else { solve_block(&mut ctx, b, x, opts, &known) };
+        // a block that uses a variable of an earlier block that failed: its
+        // values mean nothing, and iterating on it would only take time
+        let inputs_known = b.eqs.iter().zip(&b.cols).all(|(&e, cols)| model.eqs[e as usize].vars.iter().zip(cols).all(|(&v, &c)| c != usize::MAX || known[v as usize]));
+        let mut rep = match b.explicit {
+            Some(ex) => solve_explicit(&mut ctx, b, ex, x),
+            None if inputs_known => solve_block(&mut ctx, b, x, opts, &known),
+            None => BlockReport { size: b.vars.len(), iterations: 0, residual: f64::NAN, converged: false, explicit: false, message: None },
+        };
+        if !inputs_known {
+            rep.converged = false;
+            rep.message = Some("depends on variables that were not solved".into());
+        }
         if rep.converged {
             for &v in &b.vars {
                 known[v as usize] = true;
@@ -1975,6 +2003,85 @@ fn block_eval(ctx: &mut Ctx, b: &PBlock, x: &[f64], r: &mut [f64], jac: Option<&
     Ok(())
 }
 
+/// Work (s) in a group of equations from which it is shared between cores.
+const PARALLEL_FROM: f64 = 3e-4;
+
+/// Residuals of a block at a trial point of Newton's line search, as
+/// [`block_eval`] with the scales `sc` already set. `None` if an equation
+/// cannot be evaluated, or if the point is certain to be rejected: the sum
+/// of squares of the residuals known so far already exceeds `limit`.
+///
+/// The arithmetic equations come first, then those with external functions,
+/// in groups evaluated in parallel. `order` starts as [`PBlock::by_cost`];
+/// the equation that rejects a point moves to the front of its part, since
+/// it often rejects the next, shorter step too. The residuals are those of
+/// [`block_eval`], bit by bit.
+fn trial_eval(ctx: &mut Ctx, b: &PBlock, order: &mut [u32], x: &[f64], r: &mut [f64], sc: &[f64], limit: f64) -> Option<()> {
+    // the sum of squares is accumulated here in another order than in
+    // `norm2`: the margin covers the rounding. Deflation only multiplies the
+    // residuals by a factor >= 1.
+    let limit = limit * (1.0 + 1e-9);
+    let (model, natural) = (ctx.model, ctx.natural);
+    let eval = |i: usize, scratch: &mut Scratch| -> Option<f64> {
+        let eq = &model.eqs[b.eqs[i] as usize];
+        let v = eq.tape.eval(if natural { eq.root } else { eq.nroot }, x, scratch).ok()? / sc[i];
+        v.is_finite().then_some(v)
+    };
+    let mut sum = 0.0;
+    let mut add = |i: usize, v: f64| {
+        r[i] = v;
+        sum += v * v;
+        sum <= limit
+    };
+    let (cheap, calls) = order.split_at_mut(b.calls);
+    for k in 0..cheap.len() {
+        let i = cheap[k] as usize;
+        if !eval(i, &mut ctx.sc).is_some_and(|v| add(i, v)) {
+            cheap[..=k].rotate_right(1);
+            return None;
+        }
+    }
+    // within a rayon worker (a study solving its cases in parallel) the
+    // cores are taken; and waiting there could start another case
+    let threads = if rayon::current_thread_index().is_some() { 1 } else { rayon::current_num_threads() };
+    // the first one alone: it is the one that rejected the last point
+    let (mut k, mut size) = (0, 1);
+    while k < calls.len() {
+        let group = &calls[k..(k + size).min(calls.len())];
+        // waking the workers takes some 0.05 ms: only for calls that are not
+        // answered from memory
+        let parallel = threads > 1 && group.len() > 1 && ctx.call_time * group.len() as f64 > PARALLEL_FROM;
+        let one = |scratch: &mut Scratch, &i: &u32| {
+            let t = Instant::now();
+            let v = eval(i as usize, scratch);
+            (v, t.elapsed().as_secs_f64())
+        };
+        let vals: Vec<(Option<f64>, f64)> = if parallel {
+            let one = |scratch: &mut Scratch, i: &u32| {
+                let v = one(scratch, i);
+                // `Call Warning` messages count at the solution only
+                crate::funcs::take_warnings();
+                v
+            };
+            group.par_iter().with_max_len(1).map_init(Scratch::default, one).collect()
+        } else {
+            group.iter().map(|i| one(&mut ctx.sc, i)).collect()
+        };
+        ctx.call_time = vals.iter().map(|v| v.1).sum::<f64>() / vals.len() as f64;
+        let bad = group.iter().zip(vals).position(|(&i, (v, _))| !v.is_some_and(|v| add(i as usize, v)));
+        if let Some(j) = bad {
+            calls[..=k + j].rotate_right(1);
+            return None;
+        }
+        k += size;
+        size = (2 * size).clamp(threads, 8 * threads);
+    }
+    if !ctx.deflate.is_empty() {
+        deflate(&ctx.deflate, b, x, r, None);
+    }
+    Some(())
+}
+
 /// Apply the deflation operator `M(x) = Π_j (1/‖d_j‖² + 1)`,
 /// `d_j = (x - r_j)/s_j`, to a block's residuals `F` and Jacobian `J`:
 /// `G = M F`, `∂G = M J + F ∇Mᵀ`. `G` vanishes where `F` does, except at
@@ -2026,6 +2133,7 @@ fn newton(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions) -> Bloc
     let mut dx = vec![0.0; n];
     let mut x_old = vec![0.0; n];
     let mut r_try = vec![0.0; n];
+    let mut order = b.by_cost.clone();
     let bounds: Vec<(f64, f64)> = b.vars.iter().map(|v| ctx.model.bounds.get(v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY))).collect();
     let mut lambda = 0.0f64; // LM damping
     let mut it = 0;
@@ -2068,9 +2176,10 @@ fn newton(ctx: &mut Ctx, b: &PBlock, x: &mut [f64], opts: &SolveOptions) -> Bloc
                 let v = (x_old[k] + t * dx[k]).clamp(bounds[k].0, bounds[k].1);
                 x[b.vars[k] as usize] = v;
             }
-            if block_eval(ctx, b, x, &mut r_try, None, &mut scl).is_ok() {
+            let (armijo, decrease) = (f + 1e-4 * t * slope.min(0.0), f * (1.0 - 1e-4 * t));
+            if trial_eval(ctx, b, &mut order, x, &mut r_try, &scl, armijo.max(decrease)).is_some() {
                 let ft = norm2(&r_try);
-                if ft <= f + 1e-4 * t * slope.min(0.0) || ft < f * (1.0 - 1e-4 * t) {
+                if ft <= armijo || ft < decrease {
                     accepted = true;
                     break;
                 }
@@ -2191,19 +2300,22 @@ fn lu_solve(jac: &[f64], r: &[f64], dx: &mut [f64], n: usize) -> bool {
 fn lm_step(jac: &[f64], r: &[f64], dx: &mut [f64], n: usize, lambda: f64) {
     let mut a = vec![0.0; n * n];
     let mut g = vec![0.0; n];
-    for i in 0..n {
-        for j in 0..n {
-            let mut s = 0.0;
-            for k in 0..n {
-                s += jac[k * n + i] * jac[k * n + j];
+    // each sum over the rows k in ascending order, a row at a time: most
+    // entries of a row are zero and add nothing (unless the other is not
+    // finite)
+    let finite = jac.iter().all(|v| v.is_finite());
+    for (row, rk) in jac.chunks_exact(n).zip(r) {
+        for i in 0..n {
+            if row[i] == 0.0 && finite {
+                continue;
             }
-            a[i * n + j] = s;
+            for (s, v) in a[i * n..(i + 1) * n].iter_mut().zip(row) {
+                *s += row[i] * v;
+            }
         }
-        let mut s = 0.0;
-        for k in 0..n {
-            s += jac[k * n + i] * r[k];
+        for (s, v) in g.iter_mut().zip(row) {
+            *s += v * rk;
         }
-        g[i] = s;
     }
     for i in 0..n {
         a[i * n + i] += lambda * (a[i * n + i] + 1.0);
@@ -2230,19 +2342,7 @@ mod tests {
         model.eqs = perm.iter().map(|&i| slots[i].take().unwrap()).collect();
         let opts = SolveOptions::default();
         let plan = Plan::new(&model, &[]);
-        let mut ctx = Ctx {
-            model: &model,
-            sc: Scratch::default(),
-            grad: Vec::new(),
-            natural: false,
-            deflate: Vec::new(),
-            deadline: None,
-            robust: false,
-            t0: Instant::now(),
-            tears: Vec::new(),
-            timed_out: false,
-            short_until: None,
-        };
+        let mut ctx = Ctx::new(&model);
         let known = vec![false; model.vars.len()];
         let mut out = Vec::new();
         for b in plan.blocks.iter().filter(|b| b.eqs.len() > 1) {
@@ -2285,6 +2385,56 @@ mod tests {
                 continue; // not a permutation for this n
             }
             assert_eq!(sweeps(src, p), first);
+        }
+    }
+
+    /// The residuals of the line search are those of the full evaluation,
+    /// bit by bit, evaluated in one thread or several, and a point is given
+    /// up only when its norm exceeds the limit.
+    #[test]
+    fn trial_point_matches_the_full_evaluation() {
+        let src = "x1 + x2 = 5 + 0*w\nx1*x2 = exp(-x3) + 6\nh1 = enthalpy(CO2, P=80, T=40 + x3)\nh2 = enthalpy(CO2, P=90, T=50 + x1)\n\
+                   h3 = enthalpy(CO2, P=100, T=60 + x2)\nh4 = enthalpy(Water, P=2, T=150 + x3)\nh1 + h2 + h3 + h4 = 4000 + x1 + w\n\
+                   s1 = entropy(CO2, P=80, h=h1 + x2)\nw = s1 + x3/10\n";
+        let opts = CompileOptions { unit_system: Some(UnitSystem::engineering()), ..CompileOptions::default() };
+        let model = compile(src, &opts);
+        assert!(!model.has_errors(), "{:?}", model.diagnostics);
+        let plan = Plan::new(&model, &[]);
+        let b = plan.blocks.iter().max_by_key(|b| b.vars.len()).unwrap();
+        assert!(b.vars.len() - b.calls >= 4, "the block has too few property calls");
+        let n = b.vars.len();
+        for (call_time, natural) in [(0.0, false), (1.0, false), (1.0, true)] {
+            let mut ctx = Ctx { natural, call_time, ..Ctx::new(&model) };
+            let x: Vec<f64> = model.vars.iter().enumerate().map(|(k, v)| if v.name.starts_with('h') { 420.0 + k as f64 } else { 1.5 + 0.3 * k as f64 }).collect();
+            let (mut r, mut scl) = (vec![0.0; n], vec![0.0; n]);
+            block_eval(&mut ctx, b, &x, &mut r, None, &mut scl).unwrap();
+            let f = norm2(&r);
+            let mut order = b.by_cost.clone();
+            let mut rt = vec![0.0; n];
+            assert!(trial_eval(&mut ctx, b, &mut order, &x, &mut rt, &scl, f).is_some());
+            assert_eq!(r.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), rt.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            ctx.call_time = call_time;
+            assert!(trial_eval(&mut ctx, b, &mut order, &x, &mut rt, &scl, 0.999 * f).is_none());
+            // the order changes, the set of equations does not
+            let (mut p, mut q) = (order[..b.calls].to_vec(), b.by_cost[..b.calls].to_vec());
+            p.sort_unstable();
+            q.sort_unstable();
+            assert_eq!(p, q);
+        }
+    }
+
+    /// Levenberg-Marquardt step against the normal equations written out.
+    #[test]
+    fn lm_step_solves_the_damped_normal_equations() {
+        let j = [2.0, 0.0, 1.0, 0.0, 3.0, -1.0, 4.0, 0.0, 0.5];
+        let r = [1.0, -2.0, 0.5];
+        let mut dx = [0.0; 3];
+        lm_step(&j, &r, &mut dx, 3, 1e-2);
+        for i in 0..3 {
+            let a = |i: usize, k: usize| (0..3).map(|m| j[m * 3 + i] * j[m * 3 + k]).sum::<f64>();
+            let lhs: f64 = (0..3).map(|k| (a(i, k) + if i == k { 1e-2 * (a(i, i) + 1.0) } else { 0.0 }) * dx[k]).sum();
+            let g: f64 = (0..3).map(|m| j[m * 3 + i] * r[m]).sum();
+            assert!((lhs + g).abs() < 1e-12, "{lhs} {g}");
         }
     }
 }
