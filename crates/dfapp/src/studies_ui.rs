@@ -188,12 +188,21 @@ enum JobResult {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OptOutcome {
+    #[serde(deserialize_with = "or_nan")]
     pub best: Vec<f64>,
     pub objective: f64,
-    /// Best objective after each evaluation.
+    /// Best objective after each evaluation (not finite before the first
+    /// feasible point).
+    #[serde(deserialize_with = "or_nan")]
     pub history: Vec<f64>,
     pub evaluations: usize,
     pub message: String,
+}
+
+/// JSON has no infinity or NaN: they are written as `null`.
+fn or_nan<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
+    let v: Vec<Option<f64>> = serde::Deserialize::deserialize(d)?;
+    Ok(v.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect())
 }
 
 impl From<OptResult> for OptOutcome {
