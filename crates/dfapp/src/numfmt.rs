@@ -67,28 +67,44 @@ fn head_len(s: &str) -> Option<usize> {
     Some(s.chars().take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+').count())
 }
 
+/// Width of a column aligned on the decimal point: the longest integer part
+/// and the longest rest of its numbers, in characters.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColumnWidth {
+    head: usize,
+    tail: usize,
+}
+
+/// Head and tail of a number; `None` for text.
+fn parts(s: &str) -> Option<(usize, usize)> {
+    head_len(s).map(|h| (h, s.chars().count() - h))
+}
+
+impl ColumnWidth {
+    /// Make room for the cell `s`.
+    pub fn add(&mut self, s: &str) {
+        if let Some((h, t)) = parts(s) {
+            self.head = self.head.max(h);
+            self.tail = self.tail.max(t);
+        }
+    }
+    /// The cell `s` padded to the column. Text is kept as it is.
+    pub fn pad(&self, s: &str) -> String {
+        match parts(s) {
+            Some((h, t)) => format!("{}{s}{}", " ".repeat(self.head.saturating_sub(h)), " ".repeat(self.tail.saturating_sub(t))),
+            None => s.to_string(),
+        }
+    }
+}
+
 /// The cells of a column padded with spaces so that, in a monospace font,
 /// their decimal points (or the end of the integer part) line up and the
 /// numbers end at the same place: `300.150`, `  1.234e-8`. Text cells are
 /// kept as they are.
 pub fn align<S: AsRef<str>>(cells: &[S]) -> Vec<String> {
-    let parts: Vec<Option<(usize, usize)>> = cells
-        .iter()
-        .map(|c| {
-            let s = c.as_ref();
-            head_len(s).map(|h| (h, s.chars().count() - h))
-        })
-        .collect();
-    let head = parts.iter().flatten().map(|p| p.0).max().unwrap_or(0);
-    let tail = parts.iter().flatten().map(|p| p.1).max().unwrap_or(0);
-    cells
-        .iter()
-        .zip(&parts)
-        .map(|(c, p)| match p {
-            Some((h, t)) => format!("{}{}{}", " ".repeat(head - h), c.as_ref(), " ".repeat(tail - t)),
-            None => c.as_ref().to_string(),
-        })
-        .collect()
+    let mut w = ColumnWidth::default();
+    cells.iter().for_each(|c| w.add(c.as_ref()));
+    cells.iter().map(|c| w.pad(c.as_ref())).collect()
 }
 
 /// Split a cell into its integer part and the rest (decimal point,

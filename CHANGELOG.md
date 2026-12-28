@@ -6,6 +6,27 @@ All notable changes to DeltaF Studio (formerly DF Studio) are listed here. The f
 
 ## [Unreleased]
 
+### Changed
+- **Parametric tables give the same results on any computer**: the rows a row
+  starts from depended on the number of processor cores, which changed the
+  last digits. They are now solved from coarse to fine, each from the
+  interpolation of its two solved neighbours, in an order that depends only
+  on the table, so the results are the same to the last bit on any number
+  of cores (unless a row reaches the time limit).
+- **Parametric tables: less work and memory**: the equations that no input
+  changes are solved once for the whole table, goal seek or optimisation; a
+  row that fails in a directly computed equation is not tried again from
+  other start values; rows keep only what the table needs. Tables with many
+  rows without a solution are much faster.
+- **Large parametric tables no longer slow the window down**: only the rows
+  in view are formatted on each frame (20 000 rows: 0.4 ms instead of 12 ms).
+
+### Fixed
+- **Parametric rows no longer use up each other's time limit**: a row waiting
+  for a gradient computed in parallel could be given another row to solve
+  meanwhile, whose time counted against its own limit and whose function
+  warnings could mix with its own.
+
 ## [1.9.1] - 2026-12-10
 
 ### Added

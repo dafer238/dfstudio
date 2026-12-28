@@ -101,8 +101,11 @@ HOW_IT_WORKS.md §4).
 * Tapes are flat vectors evaluated without allocation in the hot loop.
 * The structural plan is computed once per set of fixed variables and reused
   for every row of a parametric table and every optimiser evaluation.
+  The blocks that none of the study's inputs changes are solved once.
 * Parametric rows and differential-evolution populations are solved in
-  parallel; CoolProp state objects are per thread.
+  parallel; CoolProp state objects are per thread. Parametric rows run on
+  threads of their own, not on rayon's: a rayon worker that waits inside a
+  row may start another row, against the first one's time limit.
 * The Rankine example (25 equations) solves in about 3 ms on a laptop-class
   CPU; most of the time of larger cycle models is spent inside CoolProp
   flashes.

@@ -4,8 +4,9 @@
 //! Every study works by *fixing* some variables (inputs chosen by the study)
 //! and *deactivating* the equations that set those variables to constants in
 //! the script (`P[7] = 282`). The structural plan is computed once and then
-//! reused for every evaluation, so a study evaluation costs exactly one
-//! block-wise solve.
+//! reused for every evaluation, and so are the blocks that none of the
+//! inputs changes ([`Common`]): a study evaluation costs one solve of the
+//! blocks that do change.
 //!
 //! Algorithms: Brent's bounded minimiser (Brent, *Algorithms for
 //! Minimization without Derivatives*, Prentice-Hall 1973, ch. 5),
@@ -16,11 +17,12 @@
 //! finder of Brent (1973, ch. 4) for one-dimensional goal seek.
 
 use crate::compile::Model;
-use crate::solver::{initial_values, solve_with_plan, start_values, Plan, Progress, Solution, SolveOptions};
+use crate::solver::{initial_values, solve_common, solve_with_common, solve_with_plan, start_values, Common, Plan, Progress, Solution, SolveOptions};
 use crate::tape::{Scratch, VarId};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Equations whose only variable is `v` (e.g. `x = 5 [bar]`).
@@ -49,6 +51,8 @@ pub struct Study<'m> {
     pub inputs: Vec<VarId>,
     pub base: Vec<f64>,
     pub opts: SolveOptions,
+    /// The blocks that no input changes, solved once.
+    common: Common,
 }
 
 impl<'m> Study<'m> {
@@ -73,7 +77,8 @@ impl<'m> Study<'m> {
             return Err(format!("{} degree(s) of freedom remain with these inputs (undetermined: {})", st.dof, pending.join(", ")));
         }
         let base = start_values(model, opts, warm).0;
-        Ok(Study { model, plan, inputs: inputs.to_vec(), base, opts: opts.clone() })
+        let common = solve_common(model, &plan, inputs, &base, opts);
+        Ok(Study { model, plan, inputs: inputs.to_vec(), base, opts: opts.clone(), common })
     }
 
     /// Solve with `vals` for the inputs, starting from `x` (updated in place).
@@ -86,7 +91,14 @@ impl<'m> Study<'m> {
         for (k, v) in self.inputs.iter().enumerate() {
             x[*v as usize] = vals[k];
         }
-        solve_with_plan(self.model, &self.plan, x, opts)
+        solve_with_common(self.model, &self.plan, Some(&self.common), x, opts)
+    }
+
+    /// Whether an evaluation that failed fails from any start values: no
+    /// block up to the first that failed is solved by iteration.
+    fn fails_from_any_start(&self, s: &Solution) -> bool {
+        let first = s.blocks.iter().position(|b| !b.converged).map_or(s.blocks.len(), |k| k + 1);
+        s.blocks[..first].iter().enumerate().all(|(k, b)| b.explicit || self.common.has(k))
     }
 
     pub fn eval(&self, vals: &[f64]) -> Solution {
@@ -96,6 +108,24 @@ impl<'m> Study<'m> {
 }
 
 // ------------------------------------------------------------------ parametric
+
+/// A solved row of a parametric table: what the table needs of its
+/// [`Solution`], without the reports and residuals of every block.
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub x: Vec<f64>,
+    /// Which variables hold a computed (or fixed) value.
+    pub known: Vec<bool>,
+    pub converged: bool,
+    pub max_residual: f64,
+    pub message: String,
+}
+
+impl From<Solution> for Row {
+    fn from(s: Solution) -> Row {
+        Row { x: s.x, known: s.known, converged: s.converged, max_residual: s.max_residual, message: s.message }
+    }
+}
 
 /// Live state of a running parametric table ([`parametric_with`]).
 #[derive(Debug, Default)]
@@ -110,26 +140,33 @@ pub struct ParamProgress {
     /// state of its solver.
     pub running: Vec<(usize, Instant, Progress)>,
     /// Solutions of the rows finished so far, in row order.
-    pub finished: Vec<Option<Solution>>,
+    pub finished: Vec<Option<Arc<Row>>>,
 }
 
 pub type ParamHandle = Arc<Mutex<ParamProgress>>;
 
 /// Solve one row per entry of `rows` (values of `inputs`, in model units).
-pub fn parametric(model: &Model, inputs: &[VarId], rows: &[Vec<f64>], opts: &SolveOptions, warm: Option<&[f64]>) -> Result<Vec<Solution>, String> {
+pub fn parametric(model: &Model, inputs: &[VarId], rows: &[Vec<f64>], opts: &SolveOptions, warm: Option<&[f64]>) -> Result<Vec<Arc<Row>>, String> {
     parametric_with(model, inputs, rows, opts, warm, None)
 }
 
 /// [`parametric`], reporting each row as it starts and finishes to
-/// `progress`. Rows are split into contiguous chunks solved in parallel, one
-/// per thread. Inside a chunk each row starts from the solution of the one
-/// before (continuation) or, after two converged rows, from the linear
-/// extrapolation of the last two (a first-order predictor, as in
-/// continuation methods; Allgower & Georg, *Introduction to Numerical
-/// Continuation Methods*, SIAM 2003, ch. 2), tried with a short Newton run
-/// only. A row that fails from there is solved again from the previous row,
-/// then from the base point. Once `opts.cancel` is set, the rows not yet
-/// started are returned unsolved.
+/// `progress`.
+///
+/// The rows are solved from coarse to fine ([`schedule`]): first a few rows
+/// spread over the table, from the base point, then the row halfway between
+/// each two solved ones, and so on. A row between two others on a line of
+/// the input space starts from the linear interpolation of their solutions
+/// (continuation with a first-order predictor; Allgower & Georg,
+/// *Introduction to Numerical Continuation Methods*, SIAM 2003, ch. 2),
+/// otherwise from the nearer one. These starts, and the base point, are first
+/// tried with a short Newton run only; a row that fails from all of them is
+/// solved again with the robust start-up.
+///
+/// Where a row starts from depends only on its position in the table, never
+/// on the number of threads or on which row finishes first, so neither do
+/// the results. Once `opts.cancel` is set, the rows not yet started are
+/// returned unsolved.
 pub fn parametric_with(
     model: &Model,
     inputs: &[VarId],
@@ -137,7 +174,7 @@ pub fn parametric_with(
     opts: &SolveOptions,
     warm: Option<&[f64]>,
     progress: Option<&ParamHandle>,
-) -> Result<Vec<Solution>, String> {
+) -> Result<Vec<Arc<Row>>, String> {
     let study = Study::new(model, inputs, opts, warm)?;
     let report = |f: &mut dyn FnMut(&mut ParamProgress)| {
         if let Some(p) = progress {
@@ -151,74 +188,229 @@ pub fn parametric_with(
         p.started = Some(Instant::now());
         p.finished = vec![None; rows.len()];
     });
-    let nthreads = rayon::current_num_threads().max(1);
-    let chunk = rows.len().div_ceil(nthreads).max(1);
-    let out: Vec<Vec<Solution>> = rows
-        .par_chunks(chunk)
-        .enumerate()
-        .map(|(ci, rs)| {
-            let mut x = study.base.clone();
-            let mut res = Vec::with_capacity(rs.len());
-            // the last two converged rows of the chunk: (inputs, solution)
-            let mut last: Vec<(&[f64], Vec<f64>)> = Vec::new();
-            for (k, r) in rs.iter().enumerate() {
-                let row = ci * chunk + k;
-                if opts.cancelled() {
-                    res.push(study.eval_from(r, &mut x));
-                    continue;
-                }
-                let live: Progress = Default::default();
-                let ropts = SolveOptions { progress: Some(live.clone()), ..opts.clone() };
-                report(&mut |p| p.running.push((row, Instant::now(), live.clone())));
-                let mut sol = None;
-                if let [(ra, xa), (rb, xb)] = &last[..] {
-                    if let Some(mut xp) = predict(ra, xa, rb, xb, r) {
-                        let quick = SolveOptions { robust_seconds: 0.0, max_iter: 20, ..ropts.clone() };
-                        let s = study.eval_with(r, &mut xp, &quick);
-                        if s.converged {
-                            x = xp;
-                            sol = Some(s);
-                        }
-                    }
-                }
-                let mut sol = sol.unwrap_or_else(|| study.eval_with(r, &mut x, &ropts));
-                if !sol.converged && !opts.cancelled() {
-                    // retry from the base point
-                    let mut x2 = study.base.clone();
-                    let s2 = study.eval_with(r, &mut x2, &ropts);
-                    if s2.converged {
-                        x = x2;
-                        sol = s2;
-                    } else {
-                        x = study.base.clone();
-                    }
-                }
-                if sol.converged {
-                    if last.len() == 2 {
-                        last.remove(0);
-                    }
-                    last.push((r.as_slice(), x.clone()));
-                } else {
-                    last.clear();
-                }
-                report(&mut |p| {
-                    p.running.retain(|(i, ..)| *i != row);
-                    p.done += 1;
-                    p.failed += usize::from(!sol.converged);
-                    p.finished[row] = Some(sol.clone());
-                });
-                res.push(sol);
-            }
-            res
-        })
-        .collect();
-    let mut sols: Vec<Solution> = out.into_iter().flatten().collect();
-    retry_from_neighbours(&study, rows, opts, &mut sols, &report);
-    Ok(sols)
+    let scale = InputScale::new(rows);
+    let steps = schedule(rows.len());
+    let deps: Vec<Vec<usize>> = {
+        let mut at = vec![0; rows.len()];
+        steps.iter().enumerate().for_each(|(k, s)| at[s.row] = k);
+        steps.iter().map(|s| s.between.iter().flat_map(|(a, b)| [at[*a], at[*b]]).collect()).collect()
+    };
+    let solved: Vec<OnceLock<Tried>> = rows.iter().map(|_| OnceLock::new()).collect();
+    run_jobs(&deps, &|k| {
+        let Step { row, between } = steps[k];
+        let live: Progress = Default::default();
+        let ropts = SolveOptions { progress: Some(live.clone()), ..opts.clone() };
+        if !opts.cancelled() {
+            report(&mut |p| p.running.push((row, Instant::now(), live.clone())));
+        }
+        let near = between.map(|(a, b)| [a, b].map(|i| (i, &solved[i].get().expect("solved before").row)));
+        let t = solve_row(&study, rows, row, near, &scale, &ropts);
+        report(&mut |p| {
+            p.running.retain(|(i, ..)| *i != row);
+            p.done += 1;
+            p.failed += usize::from(!t.row.converged);
+            p.finished[row] = Some(t.row.clone());
+        });
+        let _ = solved[row].set(t);
+    });
+    let mut out: Vec<Tried> = solved.into_iter().map(|c| c.into_inner().expect("every row is solved")).collect();
+    retry_from_neighbours(&study, rows, opts, &scale, &mut out, &report);
+    Ok(out.into_iter().map(|t| t.row).collect())
 }
 
 /// Applies an update to the live progress of a table, if any.
 type Report<'a> = dyn Fn(&mut dyn FnMut(&mut ParamProgress)) + Sync + 'a;
+
+/// A row to solve and, but for the first rows, the two rows around it that
+/// are solved before.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Step {
+    row: usize,
+    between: Option<(usize, usize)>,
+}
+
+/// Rows solved from the base point, at most (and one more: the last row).
+const FIRST_ROWS: usize = 16;
+
+/// The order in which the `n` rows of a table are solved: every `stride`-th
+/// row and the last, then the rows halfway between them, and so on.
+fn schedule(n: usize) -> Vec<Step> {
+    let Some(last) = n.checked_sub(1) else { return Vec::new() };
+    let stride = n.div_ceil(FIRST_ROWS).next_power_of_two().max(2);
+    let mut out: Vec<Step> = (0..last).step_by(stride).chain([last]).map(|row| Step { row, between: None }).collect();
+    let mut h = stride / 2;
+    while h > 0 {
+        out.extend((h..last).step_by(2 * h).map(|row| Step { row, between: Some((row - h, (row + h).min(last))) }));
+        h /= 2;
+    }
+    out
+}
+
+/// Run job `k` for every `k`, on as many threads as rayon uses, each once
+/// the jobs in `deps[k]` (all smaller than `k`) are done; the first ready job
+/// goes first.
+///
+/// Not on rayon's own threads: a job that waits there for a parallel part of
+/// its own (the gradient of a costly function) may be given another job
+/// meanwhile, which then counts against the time limit of the first.
+fn run_jobs(deps: &[Vec<usize>], job: &(dyn Fn(usize) + Sync)) {
+    struct Queue {
+        ready: BTreeSet<usize>,
+        waits: Vec<usize>,
+        left: usize,
+        /// Threads waiting for a job.
+        idle: usize,
+        /// A job panicked: the others stop (the panic is passed on).
+        broken: bool,
+    }
+    struct Guard<'a>(&'a Mutex<Queue>, &'a Condvar);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).broken = true;
+                self.1.notify_all();
+            }
+        }
+    }
+    let n = deps.len();
+    let mut next = vec![Vec::new(); n];
+    for (k, d) in deps.iter().enumerate() {
+        d.iter().for_each(|i| next[*i].push(k));
+    }
+    let waits: Vec<usize> = deps.iter().map(|d| d.len()).collect();
+    let ready = (0..n).filter(|k| waits[*k] == 0).collect();
+    let queue = Mutex::new(Queue { ready, waits, left: n, idle: 0, broken: false });
+    let wake = Condvar::new();
+    let work = || {
+        let _guard = Guard(&queue, &wake);
+        let lock = || queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = lock();
+        loop {
+            if q.left == 0 || q.broken {
+                return;
+            }
+            let Some(k) = q.ready.pop_first() else {
+                q.idle += 1;
+                q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                q.idle -= 1;
+                continue;
+            };
+            drop(q);
+            job(k);
+            q = lock();
+            q.left -= 1;
+            let mut new = 0;
+            for &m in &next[k] {
+                q.waits[m] -= 1;
+                if q.waits[m] == 0 {
+                    q.ready.insert(m);
+                    new += 1;
+                }
+            }
+            // this thread takes one of the new jobs itself
+            if q.left == 0 {
+                wake.notify_all();
+            } else {
+                (1..new.min(q.idle + 1)).for_each(|_| wake.notify_one());
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..rayon::current_num_threads().min(n) {
+            s.spawn(work);
+        }
+        work();
+    });
+}
+
+/// Distances between rows: over the inputs, each scaled by its range in the
+/// table.
+struct InputScale(Vec<f64>);
+
+impl InputScale {
+    fn new(rows: &[Vec<f64>]) -> InputScale {
+        let nin = rows.first().map_or(0, |r| r.len());
+        InputScale(
+            (0..nin)
+                .map(|k| {
+                    let (lo, hi) = rows.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| (lo.min(r[k]), hi.max(r[k])));
+                    if hi > lo && (hi - lo).is_finite() {
+                        hi - lo
+                    } else {
+                        1.0
+                    }
+                })
+                .collect(),
+        )
+    }
+    /// Squared distance.
+    fn dist(&self, a: &[f64], b: &[f64]) -> f64 {
+        a.iter().zip(b).zip(&self.0).map(|((a, b), s)| ((a - b) / s).powi(2)).sum()
+    }
+}
+
+/// A row and what was tried for it.
+struct Tried {
+    row: Arc<Row>,
+    /// Distance of the nearest converged row it was started from.
+    from: f64,
+    /// It fails whatever the start values.
+    hopeless: bool,
+}
+
+/// Solve row `i`, given the two solved rows around it (`None`: from the base
+/// point only).
+fn solve_row(study: &Study, rows: &[Vec<f64>], i: usize, near: Option<[(usize, &Arc<Row>); 2]>, scale: &InputScale, opts: &SolveOptions) -> Tried {
+    let r = &rows[i];
+    let mut from = f64::INFINITY;
+    let mut starts: Vec<Vec<f64>> = Vec::new();
+    if let Some([(ia, a), (ib, b)]) = near {
+        let [da, db] = [ia, ib].map(|k| scale.dist(r, &rows[k]));
+        let nearest = match (a.converged, b.converged) {
+            (true, true) => Some(if db < da { (db, b) } else { (da, a) }),
+            (true, false) => Some((da, a)),
+            (false, true) => Some((db, b)),
+            (false, false) => None,
+        };
+        if a.converged && b.converged {
+            starts.extend(interpolate(&rows[ia], &a.x, &rows[ib], &b.x, r));
+        }
+        if let Some((d, s)) = nearest {
+            from = d;
+            starts.push(s.x.clone());
+        }
+    }
+    let nearest = (from < f64::INFINITY).then(|| starts.last().cloned()).flatten();
+    let done = |s: Solution, hopeless: bool| Tried { row: Arc::new(s.into()), from, hopeless };
+    if nearest.is_some() {
+        starts.push(study.base.clone());
+        let quick = SolveOptions { robust_seconds: 0.0, max_iter: opts.max_iter.min(20), ..opts.clone() };
+        for mut x in starts {
+            let s = study.eval_with(r, &mut x, &quick);
+            if s.converged || opts.cancelled() {
+                return done(s, false);
+            }
+            if study.fails_from_any_start(&s) {
+                return done(s, true);
+            }
+        }
+    }
+    // with the robust start-up, from the nearest row, then from the base point
+    let mut failed: Option<Solution> = None;
+    for mut x in nearest.into_iter().chain([study.base.clone()]) {
+        let s = study.eval_with(r, &mut x, opts);
+        if s.converged || opts.cancelled() {
+            return done(s, false);
+        }
+        let hopeless = study.fails_from_any_start(&s);
+        let s = failed.take().unwrap_or(s);
+        if hopeless {
+            return done(s, true);
+        }
+        failed = Some(s);
+    }
+    done(failed.expect("tried from the base point"), false)
+}
 
 /// Passes of [`retry_from_neighbours`] at most.
 const RETRY_PASSES: usize = 3;
@@ -226,95 +418,86 @@ const RETRY_PASSES: usize = 3;
 /// Second pass of [`parametric_with`]: each row that did not converge is
 /// solved again from the solution of the nearest converged row (inputs
 /// scaled by their range over the table), in parallel, and again while a
-/// pass converges new rows. In a grid of two or more inputs the rows are
-/// solved in chunks that each begin far from the base point or from the
-/// last row of the chunk before; a row that fails there usually converges
-/// from a neighbour (natural-parameter continuation; Allgower & Georg,
-/// *Introduction to Numerical Continuation Methods*, SIAM 2003, ch. 1). A
-/// row is tried again only from a neighbour closer than the last one, and
-/// for at most [`RETRY_PASSES`] passes, so that rows that have no solution
-/// (an infeasible region) do not cost the table much more time.
-fn retry_from_neighbours(study: &Study, rows: &[Vec<f64>], opts: &SolveOptions, sols: &mut [Solution], report: &Report) {
-    let nin = rows.first().map_or(0, |r| r.len());
-    let span: Vec<f64> = (0..nin)
-        .map(|k| {
-            let (lo, hi) = rows.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| (lo.min(r[k]), hi.max(r[k])));
-            if hi > lo && (hi - lo).is_finite() {
-                hi - lo
-            } else {
-                1.0
-            }
-        })
-        .collect();
-    let dist = |a: &[f64], b: &[f64]| a.iter().zip(b).zip(&span).map(|((a, b), s)| ((a - b) / s).powi(2)).sum::<f64>();
-    // distance of the neighbour each row was last tried from
-    let mut tried = vec![f64::INFINITY; rows.len()];
+/// pass converges new rows. In a grid of two or more inputs the rows solved
+/// first may lie far from the base point, and those around a row in the
+/// table may be far from it over the inputs; a row that fails there usually
+/// converges from a neighbour (natural-parameter continuation; Allgower &
+/// Georg, *Introduction to Numerical Continuation Methods*, SIAM 2003,
+/// ch. 1). A row is tried again only from a neighbour closer than the last
+/// one, and for at most [`RETRY_PASSES`] passes, so that rows that have no
+/// solution (an infeasible region) do not cost the table much more time.
+fn retry_from_neighbours(study: &Study, rows: &[Vec<f64>], opts: &SolveOptions, scale: &InputScale, sols: &mut [Tried], report: &Report) {
     for _ in 0..RETRY_PASSES {
         if opts.cancelled() {
             return;
         }
-        let jobs: Vec<(usize, usize)> = (0..rows.len())
-            .filter(|i| !sols[*i].converged)
-            .filter_map(|i| (0..rows.len()).filter(|j| sols[*j].converged).min_by(|a, b| dist(&rows[i], &rows[*a]).total_cmp(&dist(&rows[i], &rows[*b]))).map(|j| (i, j)))
-            .filter(|&(i, j)| {
-                let d = dist(&rows[i], &rows[j]);
-                let closer = d < tried[i] * (1.0 - 1e-9);
-                if closer {
-                    tried[i] = d;
-                }
-                closer
+        let failed: Vec<usize> = (0..rows.len()).filter(|i| !sols[*i].row.converged && !sols[*i].hopeless).collect();
+        let good: Vec<usize> = (0..rows.len()).filter(|i| sols[*i].row.converged).collect();
+        let nearest = |i: usize| {
+            good.iter().map(|j| (*j, scale.dist(&rows[i], &rows[*j]))).fold(None, |m: Option<(usize, f64)>, c| match m {
+                Some(m) if c.1.total_cmp(&m.1).is_ge() => Some(m),
+                _ => Some(c),
             })
-            .collect();
+        };
+        let jobs: Vec<(usize, usize, f64)> =
+            failed.into_par_iter().filter_map(|i| nearest(i).map(|(j, d)| (i, j, d))).filter(|(i, _, d)| *d < sols[*i].from * (1.0 - 1e-9)).collect();
         if jobs.is_empty() {
             return;
         }
-        let new: Vec<(usize, Solution)> = jobs
-            .par_iter()
-            .filter_map(|&(i, j)| {
-                if opts.cancelled() {
-                    return None;
-                }
-                let live: Progress = Default::default();
-                let ropts = SolveOptions { progress: Some(live.clone()), ..opts.clone() };
-                report(&mut |p| p.running.push((i, Instant::now(), live.clone())));
-                let mut x = sols[j].x.clone();
-                let s = study.eval_with(&rows[i], &mut x, &ropts);
-                report(&mut |p| {
-                    p.running.retain(|(r, ..)| *r != i);
-                    if s.converged {
-                        p.failed = p.failed.saturating_sub(1);
-                        p.finished[i] = Some(s.clone());
-                    }
-                });
-                s.converged.then_some((i, s))
-            })
-            .collect();
-        if new.is_empty() {
-            return;
+        for (i, _, d) in &jobs {
+            sols[*i].from = *d;
         }
-        for (i, s) in new {
-            sols[i] = s;
+        let new: Vec<OnceLock<Arc<Row>>> = jobs.iter().map(|_| OnceLock::new()).collect();
+        let done: &[Tried] = sols;
+        run_jobs(&vec![Vec::new(); jobs.len()], &|k| {
+            if opts.cancelled() {
+                return;
+            }
+            let (i, j, _) = jobs[k];
+            let live: Progress = Default::default();
+            let ropts = SolveOptions { progress: Some(live.clone()), ..opts.clone() };
+            report(&mut |p| p.running.push((i, Instant::now(), live.clone())));
+            let mut x = done[j].row.x.clone();
+            let s: Arc<Row> = Arc::new(study.eval_with(&rows[i], &mut x, &ropts).into());
+            report(&mut |p| {
+                p.running.retain(|(r, ..)| *r != i);
+                if s.converged {
+                    p.failed = p.failed.saturating_sub(1);
+                    p.finished[i] = Some(s.clone());
+                }
+            });
+            if s.converged {
+                let _ = new[k].set(s);
+            }
+        });
+        let mut any = false;
+        for ((i, ..), s) in jobs.iter().zip(new) {
+            if let Some(s) = s.into_inner() {
+                sols[*i].row = s;
+                any = true;
+            }
+        }
+        if !any {
+            return;
         }
     }
 }
 
-/// Linear extrapolation to the inputs `r` from two solved rows: the
-/// solution at `rb` plus `t` times its change from `ra`, with `t` the
-/// projection of `r - rb` on `rb - ra`; `None` unless `r` lies ahead of `rb`
-/// on that line within two steps (a predictor further out is not tried).
-fn predict(ra: &[f64], xa: &[f64], rb: &[f64], xb: &[f64], r: &[f64]) -> Option<Vec<f64>> {
+/// Linear interpolation to the inputs `r` between two solved rows; `None`
+/// unless `r` lies between `ra` and `rb` on the line through them.
+fn interpolate(ra: &[f64], xa: &[f64], rb: &[f64], xb: &[f64], r: &[f64]) -> Option<Vec<f64>> {
     let d: Vec<f64> = rb.iter().zip(ra).map(|(b, a)| b - a).collect();
     let dd: f64 = d.iter().map(|v| v * v).sum();
     if dd == 0.0 || !dd.is_finite() {
         return None;
     }
-    let t = r.iter().zip(rb).zip(&d).map(|((r, b), d)| (r - b) * d).sum::<f64>() / dd;
-    // the new row on the same line: the off-line part of r - rb is small
-    let off: f64 = r.iter().zip(rb).zip(&d).map(|((r, b), d)| (r - b - t * d).powi(2)).sum::<f64>();
-    if !(t > 0.0 && t <= 2.0) || off > 1e-12 * dd.max(1.0) {
+    let t = r.iter().zip(ra).zip(&d).map(|((r, a), d)| (r - a) * d).sum::<f64>() / dd;
+    // off the line, relative to the distance of the two rows
+    let off: f64 = r.iter().zip(ra).zip(&d).map(|((r, a), d)| (r - a - t * d).powi(2)).sum::<f64>();
+    if !(t > 0.0 && t < 1.0) || off > 1e-12 * dd {
         return None;
     }
-    Some(xb.iter().zip(xa).map(|(b, a)| if b.is_finite() && a.is_finite() { b + t * (b - a) } else { *b }).collect())
+    Some(xa.iter().zip(xb).map(|(a, b)| if a.is_finite() && b.is_finite() { a + t * (b - a) } else { *a }).collect())
 }
 
 // ------------------------------------------------------------------ goal seek
@@ -910,4 +1093,56 @@ pub fn goal_seek_multi(model: &Model, vary: &[VarId], targets: &[(VarId, f64)], 
     let vals: Vec<f64> = targets.iter().map(|t| t.1).collect();
     let (_, sol, log) = match_targets(model, vary, &tv, &vals, opts, warm)?;
     Ok(GoalMultiResult { values: vary.iter().map(|v| sol.x[*v as usize]).collect(), solution: sol, method: log.join("; ") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn schedule_solves_each_row_once_after_its_neighbours() {
+        assert!(schedule(0).is_empty());
+        assert_eq!(schedule(1), [Step { row: 0, between: None }]);
+        for n in 1..700 {
+            let mut done = vec![false; n];
+            let mut first = 0;
+            for s in schedule(n) {
+                assert!(!done[s.row], "{n} rows: row {} twice", s.row);
+                match s.between {
+                    Some((a, b)) => assert!(a < s.row && s.row < b && done[a] && done[b], "{n} rows: {s:?}"),
+                    None => first += 1,
+                }
+                done[s.row] = true;
+            }
+            assert!(done.iter().all(|d| *d), "{n} rows");
+            assert!(first <= FIRST_ROWS + 1);
+        }
+    }
+
+    #[test]
+    fn jobs_wait_for_those_they_depend_on() {
+        let deps: Vec<Vec<usize>> = (0..500).map(|k| if k < 3 { vec![] } else { vec![k / 2, k - 3] }).collect();
+        let clock = AtomicUsize::new(0);
+        let ended: Vec<OnceLock<usize>> = deps.iter().map(|_| OnceLock::new()).collect();
+        run_jobs(&deps, &|k| {
+            deps[k].iter().for_each(|d| assert!(ended[*d].get().is_some(), "job {k} before {d}"));
+            ended[k].set(clock.fetch_add(1, Ordering::Relaxed)).unwrap();
+        });
+        assert!(ended.iter().all(|e| e.get().is_some()));
+        run_jobs(&[], &|_| unreachable!());
+        // a job that panics ends the run instead of leaving threads waiting
+        let r = std::panic::catch_unwind(|| run_jobs(&deps, &|k| assert!(k != 40, "expected in this test")));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn interpolation_only_between_rows_on_a_line() {
+        let (a, b) = ([0.0, 0.0], [2.0, 4.0]);
+        let at = |r: &[f64]| interpolate(&a, &[10.0, f64::NAN], &b, &[20.0, 1.0], r);
+        assert_eq!(at(&[1.0, 2.0]).unwrap()[0], 15.0);
+        assert!(at(&[1.0, 2.0]).unwrap()[1].is_nan());
+        assert!(at(&[1.0, 2.1]).is_none() && at(&[3.0, 6.0]).is_none() && at(&[0.0, 0.0]).is_none());
+        assert!(interpolate(&a, &[1.0], &a, &[1.0], &a).is_none());
+    }
 }

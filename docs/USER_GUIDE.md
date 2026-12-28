@@ -671,9 +671,9 @@ The **Analysis** tab has two sub-tabs.
 
 * **Parametric table**: choose input columns (each row fixes them; their
   `x = constant` equations are disabled automatically) and output columns,
-  fill rows (linear spacing), run. Rows are solved in parallel (one block
-  of consecutive rows per processor core), each starting from the row
-  before. While the table runs, rows appear as they are solved, and the line
+  fill rows (linear spacing), run. Rows are solved in parallel: first a few
+  spread over the table, then those between them, each starting from its
+  solved neighbours. While the table runs, rows appear as they are solved, and the line
   next to the spinner gives the rows done and those being solved and, for a
   row that takes longer than a second, its block, method and residual;
   **Stop** ends the run (rows not started stay empty). *Copy (TSV)* exports

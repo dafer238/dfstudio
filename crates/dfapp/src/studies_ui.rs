@@ -3,10 +3,11 @@
 use crate::analysis::Analysis;
 use crate::app::natord;
 use crate::editor::fmt_num;
+use crate::numfmt::ColumnWidth;
 use crate::varname;
-use dfcore::studies::{goal_seek_multi, optimize, parametric, parametric_with, GoalMultiResult, OptMethod, OptResult, OptSpec};
+use dfcore::studies::{goal_seek_multi, optimize, parametric, parametric_with, GoalMultiResult, OptMethod, OptResult, OptSpec, Row};
 use dfcore::units::{parse_unit, Unit};
-use dfcore::{Model, Solution, SolveOptions};
+use dfcore::{Model, SolveOptions};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
@@ -249,6 +250,38 @@ pub struct StudiesUi {
     /// The table's previous results are to be cleared when the new run
     /// reports its first state.
     param_reset: bool,
+    /// Widths of the output columns of the table drawn last, and the
+    /// [`results_key`] of the results they are for.
+    out_widths: Option<(u64, Vec<ColumnWidth>)>,
+}
+
+/// Changes when a value of the results, the number of columns or the number
+/// format changes (a hash of the values' bits).
+fn results_key(results: &[Option<Vec<f64>>], cols: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut add = |v: u64| h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+    add(crate::numfmt::decimals() as u64);
+    add(cols as u64);
+    for r in results {
+        match r {
+            Some(r) => {
+                add(r.len() as u64 + 1);
+                r.iter().for_each(|x| add(x.to_bits()));
+            }
+            None => add(0),
+        }
+    }
+    h
+}
+
+fn column_widths(results: &[Option<Vec<f64>>], cols: usize) -> Vec<ColumnWidth> {
+    let mut w = vec![ColumnWidth::default(); cols];
+    for r in results.iter().flatten() {
+        for (w, x) in w.iter_mut().zip(r) {
+            w.add(&crate::numfmt::fmt(*x));
+        }
+    }
+    w
 }
 
 fn rayon_threads() -> usize {
@@ -258,7 +291,7 @@ fn rayon_threads() -> usize {
 type ParamOut = (Vec<Option<u32>>, Vec<Option<(Unit, Unit)>>);
 
 /// Output values of a solved row, in display units (NaN where not known).
-fn row_values(s: &Solution, outputs: &[Option<u32>], conv: &[Option<(Unit, Unit)>]) -> Vec<f64> {
+fn row_values(s: &Row, outputs: &[Option<u32>], conv: &[Option<(Unit, Unit)>]) -> Vec<f64> {
     outputs
         .iter()
         .zip(conv)
@@ -555,11 +588,13 @@ impl StudiesUi {
         let unit_of = |name: &str| m.var(name).map(|v| conv(m, du, v).1.symbol).unwrap_or_default();
         let mut remove_in: Option<usize> = None;
         let mut remove_out: Option<usize> = None;
-        // output columns aligned on the decimal point (empty while a run
-        // has no value)
-        let outs: Vec<Vec<String>> = (0..t.outputs.len())
-            .map(|k| crate::numfmt::align(&t.results.iter().map(|v| v.as_ref().and_then(|v| v.get(k)).map(|x| crate::numfmt::fmt(*x)).unwrap_or_default()).collect::<Vec<_>>()))
-            .collect();
+        // output columns are aligned on the decimal point: their widths come
+        // from every row, the text only from the rows in view
+        let key = results_key(&t.results, t.outputs.len());
+        if self.out_widths.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.out_widths = Some((key, column_widths(&t.results, t.outputs.len())));
+        }
+        let widths = self.out_widths.as_ref().map(|(_, w)| w.as_slice()).unwrap_or_default();
         egui::ScrollArea::horizontal().show(ui, |ui| {
             let mut tb = TableBuilder::new(ui).striped(true).column(Column::exact(44.0));
             for _ in 0..t.inputs.len() + t.outputs.len() {
@@ -618,8 +653,8 @@ impl StudiesUi {
                     for k in 0..t.outputs.len() {
                         row.col(|ui| {
                             // a run finishing after a column was added has fewer values
-                            if let Some(c) = outs[k].get(i).filter(|c| !c.is_empty()) {
-                                ui.label(RichText::new(c).monospace());
+                            if let Some(x) = t.results.get(i).and_then(|v| v.as_ref()).and_then(|v| v.get(k)) {
+                                ui.label(RichText::new(widths[k].pad(&crate::numfmt::fmt(*x))).monospace());
                             }
                         });
                     }
@@ -673,9 +708,9 @@ impl StudiesUi {
             line += &format!(" · {:.1} s", t0.elapsed().as_secs_f64());
         }
         let hover = format!(
-            "Rows are solved in parallel on {} threads: the table is split into one block of consecutive rows per thread, and each row \
-             starts from the solution of the row before it (after two rows, from their linear extrapolation). A row that does not \
-             converge is tried again from the model's solution. Finished rows appear in the table as they are solved.\n\
+            "Rows are solved in parallel on {} threads: first rows spread over the table, from the model's solution, then the rows \
+             between them, each from the interpolation of its two neighbours. A row that does not converge is tried again from the \
+             nearest row and from the model's solution. Finished rows appear in the table as they are solved.\n\
              The line shows the row solved longest: its block, method and residual. Each row's robust start-up is limited to {:.0} s \
              (Solve > Time limit).",
             rayon_threads(),
@@ -1028,6 +1063,62 @@ mod tests {
             ui_state.parametric_table(ui, a, t, 0, &HashMap::new());
         });
         out.textures_delta.clear();
+    }
+
+    /// Time of a frame of a large table: `cargo test --release -p dfapp
+    /// large_table_frame -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn large_table_frame() {
+        let a = Arc::new(crate::analysis::run(crate::analysis::Request {
+            gen: 1,
+            text: "x = 2\ny = 3*x\nz = x + y\n".into(),
+            opts: dfcore::CompileOptions::default(),
+            solve: true,
+            solve_opts: SolveOptions::default(),
+            warm: None,
+            fallback: None,
+            init: Default::default(),
+        }));
+        for n in [100, 2000, 20_000] {
+            let mut t = ParamTable { inputs: vec!["x".into()], outputs: vec!["y".into(), "z".into()], cells: (0..n).map(|i| vec![i.to_string()]).collect(), ..Default::default() };
+            t.solve_now(&a, &HashMap::new()).unwrap();
+            let ctx = egui::Context::default();
+            let mut ui_state = StudiesUi::default();
+            let mut ms: Vec<f64> = (0..60)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    let mut out = ctx
+                        .run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 860.0))), ..Default::default() }, |ui| {
+                            ui_state.parametric_table(ui, &a, &mut t, 0, &HashMap::new())
+                        });
+                    out.textures_delta.clear();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!("{n} rows: median frame {:.2} ms", ms[ms.len() / 2]);
+        }
+    }
+
+    /// The column widths kept between frames follow the results and the
+    /// number format, and pad as aligning the whole column does.
+    #[test]
+    fn output_widths_follow_the_results() {
+        let mut r = vec![Some(vec![1.5, -2.0]), None, Some(vec![1234.25, f64::NAN]), Some(vec![2e-9])];
+        let w = column_widths(&r, 2);
+        for (k, w) in w.iter().enumerate() {
+            let cells: Vec<String> = r.iter().map(|v| v.as_ref().and_then(|v| v.get(k)).map(|x| crate::numfmt::fmt(*x)).unwrap_or_default()).collect();
+            assert_eq!(crate::numfmt::align(&cells), cells.iter().map(|c| w.pad(c)).collect::<Vec<_>>());
+        }
+        let key = results_key(&r, 2);
+        assert_eq!(key, results_key(&r.clone(), 2));
+        assert_ne!(key, results_key(&r, 1));
+        r[1] = Some(vec![0.0, 0.0]);
+        let filled = results_key(&r, 2);
+        assert_ne!(key, filled);
+        r[1] = Some(vec![0.0, 1.0]);
+        assert_ne!(filled, results_key(&r, 2));
     }
 
     /// Adding an output to a table with results (from a run, or loaded
