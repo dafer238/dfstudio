@@ -84,7 +84,9 @@ pub fn to_df(s: &Settings, studies: &StudyResults, analysis: Option<&Analysis>, 
         if t.rows() == 0 || t.results.iter().all(|r| r.is_none()) {
             continue;
         }
-        let mut columns: Vec<(String, String)> = t.inputs.iter().chain(&t.outputs).map(|n| (n.clone(), unit(n))).collect();
+        let mut columns: Vec<(String, String)> = t.inputs.iter().map(|n| (n.clone(), unit(n))).collect();
+        // the unit the values are in, also while the script has an error
+        columns.extend(t.outputs.iter().enumerate().map(|(j, n)| (n.clone(), t.shown.get(j).filter(|u| !u.is_empty()).cloned().unwrap_or_else(|| unit(n)))));
         columns.push(("converged".into(), String::new()));
         let mut data = Vec::with_capacity(t.rows() * columns.len());
         for r in 0..t.rows() {
@@ -137,6 +139,9 @@ pub fn fingerprint(s: &Settings, studies: &StudyResults, files: &[Artifact]) -> 
     st.cycle.offset = [0.0; 2];
     st.cycle.zoom = 1.0;
     st.plots.sel = 0;
+    // what the results were solved for: follows them, not an edit of its own
+    st.table.solved = None;
+    st.tables.iter_mut().for_each(|t| t.solved = None);
     serde_json::to_string(&st).unwrap_or_default().hash(&mut h);
     for t in &s.tables {
         for r in &t.results {
@@ -188,8 +193,9 @@ pub fn apply_df(f: DfFile, s: &mut Settings) -> (Vec<Artifact>, StudyResults) {
         let out_idx: Vec<Option<usize>> = t.outputs.iter().map(|o| col(o)).collect();
         let conv_idx = col("converged");
         if tab.rows == t.rows() {
-            t.results = (0..tab.rows).map(|r| Some(out_idx.iter().map(|j| j.map(|j| tab.data[r * ncol + j]).unwrap_or(f64::NAN)).collect())).collect();
-            t.converged = (0..tab.rows).map(|r| conv_idx.map(|j| tab.data[r * ncol + j] != 0.0).unwrap_or(true)).collect();
+            let results = (0..tab.rows).map(|r| Some(out_idx.iter().map(|j| j.map(|j| tab.data[r * ncol + j]).unwrap_or(f64::NAN)).collect())).collect();
+            let converged = (0..tab.rows).map(|r| conv_idx.map(|j| tab.data[r * ncol + j] != 0.0).unwrap_or(true)).collect();
+            t.set_results(results, converged, out_idx.iter().map(|j| j.map(|j| tab.columns[j].1.clone()).unwrap_or_default()).collect());
         }
     }
     (f.files, studies)

@@ -56,7 +56,7 @@ fn to_unit_system(us: &dfcore::UnitSystem, v: f64, from: &str) -> f64 {
     }
     match parse_unit(from) {
         Ok(u) if !u.dim.is_none() => u.convert(v, &us.unit_for(u.dim)),
-        Ok(u) => u.to_si(v),
+        Ok(u) => us.angle_unit(&u).map_or_else(|| u.to_si(v), |a| u.convert(v, &a)),
         Err(_) => v,
     }
 }
@@ -82,9 +82,104 @@ pub fn apply_init(model: &mut Model, init: &std::collections::BTreeMap<String, I
             if let Some(h) = e.upper {
                 hi = c(h);
             }
+            // a lower bound above the upper one (often while one of them is
+            // being typed) holds no value: ignored, as clamping to it fails
+            if !(lo <= hi) {
+                continue;
+            }
             model.bounds.insert(v, (lo, hi));
             model.auto_bounds.remove(&v);
         }
+    }
+}
+
+/// The system of equations of a script as a list of hashes, one per token:
+/// comments, layout, letter case, and directives that only guide or present
+/// the solution (`$Guess`, `$Units`) are left out, so that they do not make
+/// results out of date. Undoing an edit gives the same signature back.
+#[derive(Default)]
+pub struct SystemSig {
+    /// Unit system, bounds, and files the script reads.
+    base: u64,
+    /// Byte range and hash of each token.
+    toks: Vec<(usize, usize, u64)>,
+}
+
+fn hash_of(x: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+impl SystemSig {
+    fn new(text: &str, model: &Model, files: &dfcore::compile::Files, init: &std::collections::BTreeMap<String, InitEntry>) -> SystemSig {
+        use dfcore::lexer::Tok;
+        let us = dfcore::UnitSystem { name: String::new(), ..model.unit_system.clone() };
+        let bounds: Vec<String> = init.iter().filter(|(_, e)| e.lower.is_some() || e.upper.is_some()).map(|(n, e)| format!("{n} {:?} {:?} {}", e.lower, e.upper, e.unit)).collect();
+        let mut base = hash_of((serde_json::to_string(&us).unwrap_or_default(), bounds));
+        let lexed = dfcore::lexer::lex(text).tokens;
+        let mut toks = Vec::with_capacity(lexed.len());
+        let is_table_fn = |n: &str| n.eq_ignore_ascii_case("lookup") || n.get(..11).is_some_and(|h| h.eq_ignore_ascii_case("interpolate"));
+        let reads_tables = lexed.iter().any(|t| matches!(&t.tok, Tok::Ident(n) if is_table_fn(n)));
+        let mut read = |name: &str| {
+            if let Some(t) = files.read(name) {
+                base = hash_of((base, t));
+            }
+        };
+        for (k, t) in lexed.iter().enumerate() {
+            let h = match &t.tok {
+                Tok::Newline | Tok::Semicolon | Tok::Eof => continue,
+                Tok::Directive(n, a) => {
+                    let n = n.trim_start_matches('$').to_lowercase();
+                    if matches!(n.as_str(), "guess" | "units" | "tabstops" | "warnings" | "checkunits" | "arrays") {
+                        continue;
+                    }
+                    if n == "include" {
+                        read(a.split(['{', '"']).next().unwrap_or("").split("//").next().unwrap_or(""));
+                    }
+                    hash_of((n, a.split_whitespace().collect::<Vec<_>>()))
+                }
+                Tok::Ident(n) => {
+                    // the table of `interpolate(data, ...)` without quotes
+                    if reads_tables && k >= 2 && lexed[k - 1].tok == Tok::LParen && matches!(&lexed[k - 2].tok, Tok::Ident(f) if is_table_fn(f)) {
+                        read(n);
+                    }
+                    hash_of(("id", n.to_lowercase()))
+                }
+                Tok::Str(s) => {
+                    if reads_tables {
+                        read(s);
+                    }
+                    hash_of(("str", s))
+                }
+                Tok::Num(v) => hash_of(("num", v.to_bits())),
+                other => hash_of(format!("{other:?}")),
+            };
+            toks.push((t.span.start, t.span.end, h));
+        }
+        SystemSig { base, toks }
+    }
+}
+
+impl Analysis {
+    /// Signature of the system solved when `inputs` are fixed by a study.
+    /// Their own `x = value` equations are not part of it.
+    pub fn system_key(&self, inputs: &[String]) -> u64 {
+        let mut skip: Vec<(usize, usize)> = Vec::new();
+        for v in inputs.iter().filter_map(|n| self.model.var(n)) {
+            for e in dfcore::studies::constant_eqs_of(&self.model, v) {
+                let s = self.model.eqs[e as usize].span;
+                // an equation of a Duplicate block sets other variables too
+                if self.model.eqs.iter().filter(|q| q.span.start == s.start).count() == 1 {
+                    skip.push((s.start, s.end));
+                }
+            }
+        }
+        let mut names: Vec<&String> = inputs.iter().collect();
+        names.sort();
+        let toks: Vec<u64> = self.sig.toks.iter().filter(|(a, b, _)| !skip.iter().any(|(s, e)| a >= s && b <= e)).map(|t| t.2).collect();
+        hash_of((self.sig.base, names, toks))
     }
 }
 
@@ -112,6 +207,13 @@ pub struct Analysis {
     /// Value each variable started from in the last solve, and its source.
     pub start: Vec<f64>,
     pub start_src: Vec<StartSource>,
+    /// Files the script names, and the Initial values table, as compiled
+    /// (to compile a variant of the script).
+    pub files: dfcore::compile::Files,
+    pub init: Arc<std::collections::BTreeMap<String, InitEntry>>,
+    /// What the equations of the script are, to tell whether results
+    /// computed from another version of it still hold.
+    pub sig: SystemSig,
 }
 
 pub struct Worker {
@@ -262,6 +364,7 @@ pub(crate) fn run(req: Request) -> Analysis {
     let t1 = Instant::now();
     let mut plan = Plan::new(&model, &[]);
     let mut control_log = Vec::new();
+    let sig = SystemSig::new(&req.text, &model, &req.opts.files, &req.init);
     let to_x =
         |w: &HashMap<String, (f64, String)>| -> Vec<f64> { model.vars.iter().map(|v| w.get(&v.name).map(|(x, u)| to_model_units(&model, *x, u)).unwrap_or(f64::NAN)).collect() };
     let warm: Option<Vec<f64>> = req.warm.as_deref().map(to_x);
@@ -372,6 +475,9 @@ pub(crate) fn run(req: Request) -> Analysis {
         control_log,
         start,
         start_src,
+        files: req.opts.files,
+        init: req.init,
+        sig,
     }
 }
 

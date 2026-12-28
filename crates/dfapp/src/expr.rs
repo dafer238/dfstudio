@@ -2,7 +2,8 @@
 //! composite curve): a number, a variable of the solution (`W_net`,
 //! `h[3]`) or an arithmetic expression of them (`W_PT - W_MC`,
 //! `T_0*(s[2] - s[1])*m[1]`), evaluated on the solution in the display
-//! units of each variable.
+//! units. Variables of one quantity are all taken in the unit of the first
+//! (`W_1` in kW and `W_2` in MW are added in kW).
 //!
 //! Grammar (precedence climbing): `+ -` < `* /` < unary `-` < `^` (right
 //! associative); functions `abs, sqrt, exp, ln, log10, min, max`;
@@ -10,16 +11,34 @@
 //! to the value.
 
 use crate::analysis::Analysis;
+use dfcore::units::Unit;
 use std::collections::HashMap;
 
 /// Where the variables of an expression come from.
 pub struct Scope<'a> {
     pub analysis: &'a Analysis,
     pub display_units: &'a HashMap<String, String>,
+    /// Unit each quantity is evaluated in: the axis' when it has one
+    /// ([`Scope::axis`]), else that of the first variable of the quantity.
+    /// The values of a chart share a scale and the terms of a sum an unit,
+    /// whatever unit each variable is shown in on its own.
+    units: std::cell::RefCell<Vec<Unit>>,
+}
+
+impl<'a> Scope<'a> {
+    pub fn new(analysis: &'a Analysis, display_units: &'a HashMap<String, String>) -> Self {
+        Scope { analysis, display_units, units: Default::default() }
+    }
+    /// Evaluate variables of `unit`'s quantity in `unit`.
+    pub fn axis(self, unit: &Unit) -> Self {
+        self.units.borrow_mut().push(unit.clone());
+        self
+    }
 }
 
 impl Scope<'_> {
-    /// Value of a variable in its display unit, and that unit.
+    /// Value of a variable and its unit: its display unit, or the one this
+    /// scope already uses for the quantity.
     pub fn var(&self, name: &str) -> Result<(f64, String), String> {
         let m = &self.analysis.model;
         let Some(v) = m.var(name) else { return Err(format!("unknown variable '{name}'")) };
@@ -27,7 +46,14 @@ impl Scope<'_> {
         if !sol.known[v as usize] {
             return Err(format!("'{name}' is not solved"));
         }
-        let (mu, du) = crate::studies_ui::conv(m, self.display_units, v);
+        let (mu, mut du) = crate::studies_ui::conv(m, self.display_units, v);
+        if !du.dim.is_none() {
+            let mut units = self.units.borrow_mut();
+            match units.iter().find(|u| crate::studies_ui::same_quantity(m, u, &du)) {
+                Some(u) => du = u.clone(),
+                None => units.push(du.clone()),
+            }
+        }
         Ok((mu.convert(sol.x[v as usize], &du), du.symbol))
     }
 
@@ -250,7 +276,7 @@ mod tests {
     fn arithmetic_and_variables() {
         let a = solved("a = 2\nb = 3\nx[1] = 5\n");
         let du = HashMap::new();
-        let s = Scope { analysis: &a, display_units: &du };
+        let s = Scope::new(&a, &du);
         assert_eq!(s.eval("1 + 2*3").unwrap().0, 7.0);
         assert_eq!(s.eval("-2^2").unwrap().0, -4.0);
         assert_eq!(s.eval("2^3^2").unwrap().0, 512.0);

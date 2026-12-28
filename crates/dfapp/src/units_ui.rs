@@ -576,6 +576,16 @@ mod tests {
         assert_eq!(prefs.unit_for(Dim::TEMP, Kind::TempDiff, &m.unit_system).as_deref(), Some("dC"));
     }
 
+    /// An angle of a model in degrees, shown in radians and in degrees.
+    #[test]
+    fn angle_of_a_degrees_model() {
+        let a = analyse("$UnitSystem SI C kPa kJ mass deg\nang = 30 [deg]\n");
+        for (u, x) in [("rad", std::f64::consts::FRAC_PI_6), ("deg", 30.0)] {
+            let du = HashMap::from([("ang".to_string(), u.to_string())]);
+            close(shown(&a, &du, "ang"), x, u);
+        }
+    }
+
     /// *Units per quantity > Dimensionless* shows every unitless, - or %
     /// value per unit or in percent; angles are not touched, nor do presets
     /// change the choice.

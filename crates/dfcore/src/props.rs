@@ -1292,6 +1292,15 @@ pub mod backend {
             if fracs.len() != comps.len() {
                 return Err(format!("fluid '{fluid}': every component needs a fraction"));
             }
+            // CoolProp takes the fractions as given, and its mixture model is
+            // wrong without a message when they do not add up to 1
+            let sum: f64 = fracs.iter().sum();
+            if !(sum > 0.0 && sum.is_finite()) || fracs.iter().any(|x| *x < 0.0) {
+                return Err(format!("fluid '{fluid}': the fractions must be positive"));
+            }
+            if (sum - 1.0).abs() > 1e-12 {
+                fracs.iter_mut().for_each(|x| *x /= sum);
+            }
             let cp = COOLPROP.exclusive_access();
             unsafe { cp.AbstractState_set_fractions(h, fracs.as_ptr(), fracs.len() as c_long, &mut err, buf.as_mut_ptr() as *mut c_char, BUF as c_long) };
             if err != 0 {
